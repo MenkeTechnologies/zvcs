@@ -230,10 +230,13 @@ pub(crate) fn update_queued(
                                         continue;
                                     }
                                 };
+                                // `s_update_ref()`'s `check_old`, false only for a tag update; see below.
+                                let mut check_old = true;
                                 let (mode, reflog_message) = if local_id == remote_id {
                                     (Mode::NoChangeNeeded, "no update will be performed")
                                 } else if let Some(gix_ref::Category::Tag) = existing_name.category() {
                                     if spec.allow_non_fast_forward() {
+                                        check_old = false;
                                         (Mode::Forced, "updating tag")
                                     } else if is_implicit_tag {
                                         // Automatic tag following never proposes a tag that is
@@ -284,12 +287,22 @@ pub(crate) fn update_queued(
                                         continue;
                                     }
                                 };
-                                (
-                                    mode,
-                                    reflog_message,
-                                    existing_name,
-                                    PreviousValue::MustExistAndMatch(existing_target),
-                                )
+                                // ```c
+                                // r = s_update_ref("updating tag", ref, transaction, 0);
+                                // ```
+                                //
+                                // (`update_local_ref()`, builtin/fetch.c:1002-1006.) A tag is updated with
+                                // `check_old` 0, so `ref_transaction_update()` gets no old value: the
+                                // reference-transaction hook sees the null id on the left, and a tag
+                                // `--prune` deleted a moment ago is written afresh where a branch, whose
+                                // updates do pass `check_old`, fails to lock. A written edit comes back
+                                // from the store with the value it replaced as its expectation.
+                                let previous_value = if check_old {
+                                    PreviousValue::MustExistAndMatch(existing_target)
+                                } else {
+                                    PreviousValue::Any
+                                };
+                                (mode, reflog_message, existing_name, previous_value)
                             }
                             Err(crate::reference::peel::Error::ToId(gix_ref::peel::to_id::Error::FollowToObject(
                                 gix_ref::peel::to_object::Error::Follow(_),

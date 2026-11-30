@@ -4573,6 +4573,18 @@ fn fetch_one(
             Some(Change::Update { expected, new, .. }) => {
                 let old = match expected {
                     PreviousValue::MustExistAndMatch(Target::Object(id)) => Some(*id),
+                    // A tag update carries no old value to check (`s_update_ref(..., 0)`,
+                    // builtin/fetch.c:1002-1006), and the store hands a written one back with
+                    // the value it replaced, so an edit still without one was either not
+                    // written, and the ref holds what it held, or written over a tag `--prune`
+                    // deleted first. Its row carries the `ref->old_oid` `get_ref_map()` read
+                    // before the prune either way (:630-652).
+                    PreviousValue::Any => pruned_values.get(&local_full).copied().or_else(|| {
+                        repo.try_find_reference(local_full.as_ref())
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.target().try_id().map(ToOwned::to_owned))
+                    }),
                     _ => None,
                 };
                 let new = match new {

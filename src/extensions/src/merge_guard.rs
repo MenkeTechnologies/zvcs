@@ -283,6 +283,85 @@ pub(crate) fn verify_two_way_recursing(
     preserve_ignored: bool,
     subs: Option<&crate::porcelain::submodule_move::Recursion>,
 ) -> Result<Clobber> {
+    verify_two_way_core(repo, old_tree, new_tree, index, initial_checkout, preserve_ignored, subs, None)
+}
+
+/// [`verify_two_way`] for the `checkout()` `merge_switch_to_result()` runs after a merge that
+/// renormalized (merge-ort.c:4604-4645), which happens with the attribute direction merge-ort set,
+/// `GIT_ATTR_CHECKOUT` (merge-ort.c:5084-5085), still in force.
+///
+/// `ie_match_stat()` hashes a racily clean file (read-cache.c:434-439) through `convert_to_git()`
+/// with attr.c's stack as it stands: its root frame is `attr_root` when the merge built one, and
+/// otherwise the first such comparison builds it from `o->src_index`, then the worktree
+/// (attr.c:852-855). The second value is whether any file was compared, since a stack built here
+/// is the one the checkout goes on to use.
+pub(crate) fn verify_two_way_checkout_direction(
+    repo: &gix::Repository,
+    old_tree: ObjectId,
+    new_tree: ObjectId,
+    index: &gix::index::File,
+    attr_root: Option<Option<ObjectId>>,
+) -> Result<(Clobber, bool)> {
+    let compare = CheckoutCompare::new(repo, index, attr_root)?;
+    let clobber = verify_two_way_core(repo, old_tree, new_tree, index, false, false, None, Some(&compare))?;
+    Ok((clobber, compare.compared.get()))
+}
+
+/// The content comparison of [`verify_two_way_checkout_direction`].
+pub(crate) struct CheckoutCompare<'a> {
+    index: &'a gix::index::File,
+    filter: std::cell::RefCell<Option<crate::porcelain::convert_to_git::WorktreeFilter>>,
+    compared: std::cell::Cell<bool>,
+}
+
+impl<'a> CheckoutCompare<'a> {
+    pub(crate) fn new(repo: &gix::Repository, index: &'a gix::index::File, attr_root: Option<Option<ObjectId>>) -> Result<Self> {
+        let filter = crate::porcelain::convert_to_git::WorktreeFilter::with_attributes(
+            repo,
+            crate::merge_apply::checkout_attribute_stack(repo, index, attr_root)?,
+        )?;
+        Ok(CheckoutCompare {
+            index,
+            filter: std::cell::RefCell::new(Some(filter)),
+            compared: std::cell::Cell::new(false),
+        })
+    }
+
+    /// `verify_uptodate_1()` of the entry at `path` when `ie_match_stat()` has to read the file
+    /// (unpack-trees.c:2240-2245, read-cache.c:434-439): `Some(true)` when it is up to date. `None`
+    /// leaves the verdict to the stat comparison.
+    pub(crate) fn uptodate(&self, repo: &gix::Repository, path: &BString) -> Option<bool> {
+        use gix::index::entry::Flags;
+        let entry = self.index.entry_by_path(path.as_bstr())?;
+        if entry.flags.intersects(Flags::UPTODATE | Flags::SKIP_WORKTREE) {
+            return None;
+        }
+        let full = repo.workdir_path(path.as_bstr())?;
+        if !crate::index_racy::ie_match_stat_compares_data(repo, self.index, entry, &full) {
+            return None;
+        }
+        self.compared.set(true);
+        let mut filter = self.filter.borrow_mut();
+        Some(!crate::index_racy::compare_data(repo, &mut filter, path.as_bstr(), &full, &entry.id))
+    }
+
+    /// Whether any file was hashed, which builds attr.c's stack when the merge did not.
+    pub(crate) fn compared(&self) -> bool {
+        self.compared.get()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_two_way_core(
+    repo: &gix::Repository,
+    old_tree: ObjectId,
+    new_tree: ObjectId,
+    index: &gix::index::State,
+    initial_checkout: bool,
+    preserve_ignored: bool,
+    subs: Option<&crate::porcelain::submodule_move::Recursion>,
+    checkout_compare: Option<&CheckoutCompare<'_>>,
+) -> Result<Clobber> {
     let old = flatten(repo, old_tree)?;
     let new = flatten(repo, new_tree)?;
     let mut clobber = Clobber::default();
@@ -372,6 +451,11 @@ pub(crate) fn verify_two_way_recursing(
     let uptodate = |path: &BString, mode: Mode| {
         if let (Some(entry), Some(check)) = (skipped.get(path), &skip_check) {
             return !check.rejects(repo, entry, path.as_bstr());
+        }
+        if mode != Mode::COMMIT {
+            if let Some(uptodate) = checkout_compare.and_then(|compare| compare.uptodate(repo, path)) {
+                return uptodate;
+            }
         }
         mode == Mode::COMMIT || !(is_dir(path) || worktree.modified.contains(path))
     };

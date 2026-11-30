@@ -75,6 +75,13 @@ pub struct Options {
     /// Called once for every entry whose checkout has concluded, written or failed, so a caller can report
     /// progress per entry as it happens. Entries marked `SKIP_WORKTREE` are passed over without a call.
     pub on_entry: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// The `.gitattributes` blobs to read attributes from, sorted by path, instead of those of the
+    /// index being checked out.
+    ///
+    /// The attribute stack `check_updates()` converts with is attr.c's, which keeps the frames an
+    /// earlier lookup built for as long as the direction stays (attr.c:682-691, 950-1006), so a
+    /// caller that knows which files those were names them here.
+    pub attribute_id_mappings: Option<Vec<(bstr::BString, gix_index::hash::ObjectId)>>,
 }
 
 /// The error returned by the [checkout()][crate::checkout()] function.

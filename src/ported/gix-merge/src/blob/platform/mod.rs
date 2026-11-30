@@ -101,6 +101,8 @@ impl Platform {
             },
             options,
             renormalize_attr_stack: None,
+            attr_index_root: None,
+            renormalize_attr_root: None,
         }
     }
 }

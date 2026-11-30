@@ -57,21 +57,27 @@ where
         None,
     );
 
+    let state = stack::State::for_checkout(
+        options.overwrite_existing,
+        options.validate,
+        std::mem::take(&mut options.attributes),
+    );
+    let path_cache = match options.attribute_id_mappings.take() {
+        Some(id_mappings) => {
+            let case = if options.fs.ignore_case {
+                gix_worktree::glob::pattern::Case::Fold
+            } else {
+                gix_worktree::glob::pattern::Case::Sensitive
+            };
+            Stack::new(dir, state, case, Vec::with_capacity(512), id_mappings)
+        }
+        None => Stack::from_state_and_ignore_case(dir, options.fs.ignore_case, state, index, paths),
+    };
     let mut ctx = chunk::Context {
         buf: Vec::new(),
         on_entry: options.on_entry.clone(),
         options: (&options).into(),
-        path_cache: Stack::from_state_and_ignore_case(
-            dir,
-            options.fs.ignore_case,
-            stack::State::for_checkout(
-                options.overwrite_existing,
-                options.validate,
-                std::mem::take(&mut options.attributes),
-            ),
-            index,
-            paths,
-        ),
+        path_cache,
         filters: options.filters,
         objects,
     };

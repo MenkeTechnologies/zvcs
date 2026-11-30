@@ -30,7 +30,10 @@ pub(super) fn install_attr_index(
         return Ok(());
     };
     let mut stack = template.clone();
-    let mappings = attr_index_blob(objects, trees)?
+    let root = attr_index_blob(objects, trees)?;
+    blob_merge.attr_index_root = root;
+    let mappings = root
+        .flatten()
         .map(|id| (BString::from(GITATTRIBUTES_FILE), id))
         .into_iter()
         .collect();
@@ -53,10 +56,13 @@ pub(super) fn install_attr_index(
 /// file when there is one, nothing when the first side has one, and the second side's otherwise.
 /// Nothing found reads the worktree's file instead. A tree or a submodule is not read as
 /// attributes (read-cache.c:3502-3507).
+///
+/// `None` when no tree has the path, so `strmap_get()` finds no `merged_info` and the index stays
+/// empty (merge-ort.c:2067-2069).
 fn attr_index_blob(
     objects: &impl gix_object::FindObjectOrHeader,
     trees: [&gix_hash::oid; 3],
-) -> Result<Option<ObjectId>, Error> {
+) -> Result<Option<Option<ObjectId>>, Error> {
     let mut names: [Option<(EntryMode, ObjectId)>; 3] = [None; 3];
     let mut buf = Vec::new();
     for (name, tree) in names.iter_mut().zip(trees) {
@@ -96,5 +102,8 @@ fn attr_index_blob(
         None if filemask & 2 != 0 => None,
         None => names[2],
     };
-    Ok(found.filter(|(mode, _)| mode.is_blob_or_symlink()).map(|(_, id)| id))
+    if names.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    Ok(Some(found.filter(|(mode, _)| mode.is_blob_or_symlink()).map(|(_, id)| id)))
 }

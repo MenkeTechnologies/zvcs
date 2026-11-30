@@ -1368,7 +1368,7 @@ fn pick_one(
             return Ok(PickOutcome::Stopped(sequencer_failed_tail()));
         }
         state.index =
-            update_clean_worktree(&repo, &state.index, pick_tree, unpack.as_ref(), &[], &should_interrupt)?;
+            update_clean_worktree(&repo, &state.index, pick_tree, unpack.as_ref(), &[], None, &should_interrupt)?;
         if let Some(message) =
             held_ref_lock(advance_head(&repo, (!state.unborn).then_some(head_id), pick_id, "cherry-pick: fast-forward".into()))?
         {
@@ -1519,8 +1519,23 @@ fn pick_one(
             // before the checkout too.
             unpack = crate::unpack_sparse::SparseCheckout::begin(repo, true, crate::merge_apply::unpack_opts());
             twoway_uptodate_attr_reads(repo, &state.index, head_tree, tree_id)?;
-            let clobber =
-                crate::merge_guard::verify_two_way(repo, head_tree, tree_id, &state.index)?;
+            let clobber = match crate::merge_apply::renormalizes(repo) {
+                true => {
+                    let (clobber, compared) = crate::merge_guard::verify_two_way_checkout_direction(
+                        repo,
+                        head_tree,
+                        tree_id,
+                        &state.index,
+                        merge.renormalize_attr_root,
+                    )?;
+                    // The stack a comparison built there is the one `check_updates()` keeps.
+                    if compared && merge.renormalize_attr_root.is_none() {
+                        merge.renormalize_attr_root = Some(crate::merge_apply::index_attr_root(&state.index));
+                    }
+                    clobber
+                }
+                false => crate::merge_guard::verify_two_way(repo, head_tree, tree_id, &state.index)?,
+            };
             if !clobber.is_empty() {
                 // `setup_unpack_trees_porcelain(&unpack_opts, "merge")`: the
                 // verb in the refusal is merge-ort's, not the sequencer's, so a
@@ -1658,6 +1673,9 @@ fn pick_one(
             (tree_from_index(&repo, &state.index)?, None)
         }
     };
+    // What a renormalizing merge left attr.c's stack built with, for the checkout
+    // `merge_switch_to_result()` runs next.
+    let attr_root = merge.as_ref().and_then(|merge| merge.renormalize_attr_root);
 
     // --- stopped on conflict ------------------------------------------
     //
@@ -1665,7 +1683,7 @@ fn pick_one(
     // never reaches the point where emptiness would be decided.
     if let Some(merge) = merge.as_mut().filter(|_| !conflicted.is_empty()) {
         let mut new_index =
-            update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &conflicted, &should_interrupt)?;
+            update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &conflicted, attr_root, &should_interrupt)?;
         // The two steps below are `merge_switch_to_result()`'s, in its order
         // (merge-ort.c), and the order is the whole of what the extension ends up
         // looking like:
@@ -1773,7 +1791,7 @@ fn pick_one(
     // git leaves the result in the index and worktree and never moves HEAD;
     // a following pick reads the index it wrote as its *ours* side.
     if opts.no_commit {
-        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], &should_interrupt)?;
+        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
         return Ok(PickOutcome::Done);
     }
 
@@ -1855,7 +1873,7 @@ fn pick_one(
     //
     // (sequencer.c:2474-2479); a landing pick has it removed again by the commit.
     if super::replay_commit::should_edit(opts.edit_given, super::replay_commit::Action::Pick) {
-        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], &should_interrupt)?;
+        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
         let code = super::replay_commit::run_git_commit(
             super::replay_commit::Action::Pick,
             opts.gpg_sign,
@@ -1927,13 +1945,13 @@ fn pick_one(
     // sequencer.c:2506-2511 wrote `CHERRY_PICK_HEAD`, all of which stay behind with
     // `MERGE_MSG` and `AUTO_MERGE`.
     if let Some(refusal) = crate::commit_tree_refusal(true) {
-        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], &should_interrupt)?;
+        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
         return Ok(PickOutcome::Stopped(refusal.die()));
     }
     // `do_recursive_merge()` has written the merged index and work tree before
     // `do_commit()` runs, so they are in place ahead of the commit object, the
     // `HEAD` update and the `post-commit` hook, which reads that index.
-    state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], &should_interrupt)?;
+    state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
     // `commit_tree_extended(msg, ..., opts->gpg_sign, extra)` (sequencer.c:1685).
     // A signature gpg refused is `res = error(_("failed to write commit object"))`
     // (sequencer.c:1687-1690), which `do_pick_commit()` folds to `res = !!res`
@@ -2768,13 +2786,15 @@ fn print_diffstat(repo: &gix::Repository, old_tree: ObjectId, new_tree: ObjectId
 /// (merge-ort.c:4611-4645) or `checkout_fast_forward()` (merge.c:52-113) — so in a
 /// sparse checkout its sparse loops settle the result first
 /// ([`crate::merge_apply::sparse_checkout_update`]) with the pattern list `sparse` it loaded;
-/// `conflicts` are the paths `record_conflicted_index_entries()` turns into stages afterwards.
+/// `conflicts` are the paths `record_conflicted_index_entries()` turns into stages afterwards, and
+/// `attr_root` the root `.gitattributes` a renormalizing merge left attr.c's stack built with.
 fn update_clean_worktree(
     repo: &gix::Repository,
     old: &gix::index::File,
     new_tree_id: ObjectId,
     sparse: Option<&crate::unpack_sparse::SparseCheckout>,
     conflicts: &[BString],
+    attr_root: Option<Option<ObjectId>>,
     should_interrupt: &AtomicBool,
 ) -> Result<gix::index::File> {
     let workdir = repo
@@ -2831,10 +2851,13 @@ fn update_clean_worktree(
         }
     }
 
-    let mut opts =
-        repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
-    opts.destination_is_initially_empty = false;
-    opts.overwrite_existing = true;
+    // `unlink_entry()`, whose `schedule_dir_for_removal()` takes the directory whose last file
+    // just went with it. `check_updates()` unlinks before it writes (unpack-trees.c:462-470).
+    for path in &removals {
+        crate::merge_apply::remove_worktree_entry(repo, path.as_ref());
+    }
+
+    let opts = crate::merge_apply::check_updates_options(repo, &new_index, attr_root)?;
     let odb = repo.objects.clone().into_arc()?;
     let discard_files = gix::progress::Discard;
     let discard_bytes = gix::progress::Discard;
@@ -2847,12 +2870,6 @@ fn update_clean_worktree(
         should_interrupt,
         opts,
     )?;
-
-    // `unlink_entry()`, whose `schedule_dir_for_removal()` takes the directory whose last file
-    // just went with it.
-    for path in &removals {
-        crate::merge_apply::remove_worktree_entry(repo, path.as_ref());
-    }
 
     // Unchanged entries reuse the old stat; the ones the checkout wrote then take the fresh
     // stat (and up-to-date mark) it recorded.

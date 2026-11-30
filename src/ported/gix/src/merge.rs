@@ -130,6 +130,10 @@ pub mod tree {
         /// The rename limit inexact rename detection would have needed, or `0` if the
         /// configured one sufficed: merge-ort's `renames.needed_limit`.
         pub needed_rename_limit: usize,
+        /// The root `.gitattributes` blob attr.c's stack was bootstrapped with while the merge
+        /// renormalized, `Some(None)` for the worktree's file, or `None` when it asked for no attributes
+        /// or did not renormalize. See [`gix_merge::blob::Platform::renormalize_attr_root`].
+        pub renormalize_attr_root: Option<Option<gix_hash::ObjectId>>,
     }
 
     impl Outcome<'_> {

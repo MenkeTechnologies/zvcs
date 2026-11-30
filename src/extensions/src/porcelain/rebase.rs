@@ -5603,7 +5603,10 @@ impl<'r> Sequencer<'r> {
                     let next_is_fixup =
                         peek_command(&list, i + 1).is_some_and(|c| c.is_fixup());
                     let final_fixup = item.cmd.is_fixup() && !next_is_fixup;
-                    let step = self.pick_one_commit(&item, final_fixup)?;
+                    let step = match self.pick_one_commit(&item, final_fixup) {
+                        Err(e) if e.is::<Reschedule>() => return self.reschedule_stop(&item),
+                        other => other?,
+                    };
                     // ```c
                     // } else if (pick_res == PICK_RESULT_OK) {
                     //         record_in_rewritten(&item->commit->object.oid,
@@ -6063,7 +6066,10 @@ impl<'r> Sequencer<'r> {
                     needed_rename_limit: 0,
                 }
             }
-            None => crate::merge_apply::three_way_merge_with_options(
+            // `merge_switch_to_result()`'s `checkout()` refuses rather than overwrite a file that
+            // no longer matches the index, and the pick then fails with `PICK_RESULT_ERROR`, which
+            // reschedules it (sequencer.c:5062-5065).
+            None => match crate::merge_apply::three_way_merge_guarded(
                 repo,
                 base_tree,
                 head_tree,
@@ -6073,7 +6079,14 @@ impl<'r> Sequencer<'r> {
                 &self.should_interrupt,
                 false,
                 &self.xopts,
-            )?,
+                head_tree,
+            )? {
+                crate::merge_apply::Merged::Applied(applied) => applied,
+                crate::merge_apply::Merged::Refused(clobber) => {
+                    clobber.report("merge");
+                    return Err(Reschedule.into());
+                }
+            },
         };
         if !applied.conflicts.is_empty() {
             for line in &applied.messages {
@@ -8306,23 +8319,8 @@ fn update_clean_worktree(
         None => false,
     });
 
-    // Write the changed files into the (clean) worktree, overwriting in place.
-    let mut opts =
-        repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
-    opts.destination_is_initially_empty = false;
-    opts.overwrite_existing = true;
-    let odb = repo.objects.clone().into_arc()?;
-    crate::worktree::checkout_subset(
-        &mut subset,
-        workdir.as_path(),
-        odb,
-        &gix::progress::Discard,
-        &gix::progress::Discard,
-        should_interrupt,
-        opts,
-    )?;
-
-    // Remove files present in the old index but not the new tree.
+    // Remove files present in the old index but not the new tree, first, as
+    // `check_updates()` unlinks before it writes (unpack-trees.c:462-470).
     let new_paths: HashSet<BString> = {
         let backing = new_index.path_backing();
         new_index
@@ -8358,6 +8356,19 @@ fn update_clean_worktree(
             }
         }
     }
+
+    // Write the changed files into the (clean) worktree, overwriting in place.
+    let opts = crate::merge_apply::check_updates_options(repo, &new_index, None)?;
+    let odb = repo.objects.clone().into_arc()?;
+    crate::worktree::checkout_subset(
+        &mut subset,
+        workdir.as_path(),
+        odb,
+        &gix::progress::Discard,
+        &gix::progress::Discard,
+        should_interrupt,
+        opts,
+    )?;
 
     // Fresh stats produced by the checkout for the changed entries, carrying the content they
     // were measured from: a stat stamped on an entry naming a *different* blob claims the

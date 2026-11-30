@@ -285,7 +285,7 @@ pub fn smudge_racily_clean(repo: &gix::Repository, index: &mut gix::index::File)
 /// file that only differs from its blob by what checkout put back is not a change. Its flags are
 /// 0, so no `core.safecrlf` round-trip check runs. A file that cannot be read or converted is
 /// `match = -1`, a change.
-fn compare_data(
+pub(crate) fn compare_data(
     repo: &gix::Repository,
     filter: &mut Option<crate::porcelain::convert_to_git::WorktreeFilter>,
     rela_path: &gix::bstr::BStr,

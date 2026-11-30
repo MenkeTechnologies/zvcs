@@ -707,8 +707,20 @@ fn merge_and_apply(
     // `return`s straight away, so the collected messages are never displayed: the
     // merge did not happen, and saying `Auto-merging f` before `Aborting` would
     // claim it did.
+    let mut attr_root = merge.renormalize_attr_root;
     if let Some(worktree_tree) = guard {
-        let clobber = crate::merge_guard::verify_two_way(repo, worktree_tree, tree_id, old_index)?;
+        let clobber = match renormalizes(repo) {
+            true => {
+                let (clobber, compared) =
+                    crate::merge_guard::verify_two_way_checkout_direction(repo, worktree_tree, tree_id, old_index, attr_root)?;
+                // The stack a comparison built there is the one `check_updates()` keeps.
+                if compared && attr_root.is_none() {
+                    attr_root = Some(index_attr_root(old_index));
+                }
+                clobber
+            }
+            false => crate::merge_guard::verify_two_way(repo, worktree_tree, tree_id, old_index)?,
+        };
         if !clobber.is_empty() {
             return Ok(Merged::Refused(clobber));
         }
@@ -747,7 +759,14 @@ fn merge_and_apply(
         .emit("merge.renamelimit");
     }
 
-    let mut index = update_worktree_to_tree(repo, old_index, tree_id, &conflicts, should_interrupt)?;
+    let mut index = update_worktree_to_tree(
+        repo,
+        old_index,
+        tree_id,
+        &conflicts,
+        attr_root,
+        should_interrupt,
+    )?;
     // Every merge-shaped verb — `merge` and its strategies, `pull`, `am`, `rebase`,
     // `cherry-pick`, `revert`, `stash apply`, `checkout`'s autostash — reaches its
     // finished index through this one function and then writes it, so this is where
@@ -807,11 +826,14 @@ fn merge_and_apply(
 /// target index (with fresh stats, **unwritten**).
 ///
 /// `conflicts` are the paths `record_conflicted_index_entries()` turns into stages afterwards.
+/// `attr_root` is the root `.gitattributes` a renormalizing merge left attr.c's stack built with
+/// (see [`gix::merge::tree::Outcome::renormalize_attr_root`]).
 fn update_worktree_to_tree(
     repo: &gix::Repository,
     old: &gix::index::File,
     new_tree_id: ObjectId,
     conflicts: &[BString],
+    attr_root: Option<Option<ObjectId>>,
     should_interrupt: &AtomicBool,
 ) -> Result<gix::index::File> {
     let workdir = repo
@@ -866,10 +888,14 @@ fn update_worktree_to_tree(
         &mut removals,
     )?;
 
-    let mut opts =
-        repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
-    opts.destination_is_initially_empty = false;
-    opts.overwrite_existing = true;
+    // `check_updates()` unlinks every `CE_WT_REMOVE` entry, files tracked before the merge but
+    // absent from the new tree, before it writes anything (unpack-trees.c:462-470), so a
+    // `.gitattributes` the merge drops is gone by the time the checkout reads attributes.
+    for path in &removals {
+        remove_worktree_entry(repo, path.as_ref());
+    }
+
+    let opts = check_updates_options(repo, &new_index, attr_root)?;
     let odb = repo.objects.clone().into_arc()?;
     let discard_files = gix::progress::Discard;
     let discard_bytes = gix::progress::Discard;
@@ -882,11 +908,6 @@ fn update_worktree_to_tree(
         should_interrupt,
         opts,
     )?;
-
-    // Remove files tracked before the merge but absent from the new tree.
-    for path in &removals {
-        remove_worktree_entry(repo, path.as_ref());
-    }
 
     // Backfill stats: from the just-checked-out subset for changed paths, or from
     // the old index for entries left unchanged.
@@ -974,6 +995,96 @@ fn update_worktree_to_tree(
     new_index.inherit_sparse_index(old);
     crate::sparse_index::retarget_virtual_sparse_dirs(repo, &mut new_index, new_tree_id);
     Ok(new_index)
+}
+
+/// The checkout options of the `check_updates()` an `unpack_trees()` onto `result` ends in,
+/// writing over an existing worktree.
+///
+/// `check_updates()` reads attributes with `GIT_ATTR_CHECKOUT` (unpack-trees.c:456): from the
+/// index being checked out, `o->result` (unpack-trees.c:438), and else from the worktree
+/// (attr.c:852-855). That index is the whole target tree, not the subset of it a caller writes.
+/// `attr_root` is the root `.gitattributes` a renormalizing merge left attr.c's stack built with
+/// ([`gix::merge::tree::Outcome::renormalize_attr_root`]), `None` for every other unpack.
+pub(crate) fn check_updates_options(
+    repo: &gix::Repository,
+    result: &gix::index::State,
+    attr_root: Option<Option<ObjectId>>,
+) -> Result<gix::worktree::state::checkout::Options> {
+    let mut opts =
+        repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree)?;
+    opts.destination_is_initially_empty = false;
+    opts.overwrite_existing = true;
+    opts.attribute_id_mappings = Some(checkout_attribute_files(result, opts.fs.ignore_case, attr_root));
+    Ok(opts)
+}
+
+/// The attribute stack `GIT_ATTR_CHECKOUT` reads for `index`: its `.gitattributes` and then the
+/// worktree's (attr.c:852-855), with the root frame `attr_root` as [`checkout_attribute_files`]
+/// takes it.
+pub(crate) fn checkout_attribute_stack(
+    repo: &gix::Repository,
+    index: &gix::index::State,
+    attr_root: Option<Option<ObjectId>>,
+) -> Result<gix::worktree::Stack> {
+    let mut stack =
+        repo.attributes_only(index, gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree)?;
+    let ignore_case = repo.config_snapshot().boolean("core.ignoreCase").unwrap_or(false);
+    stack.set_id_mappings(checkout_attribute_files(index, ignore_case, attr_root));
+    Ok((*stack).clone())
+}
+
+/// The root frame `bootstrap_attr_stack()` builds from `index` under `GIT_ATTR_CHECKOUT`: its
+/// `.gitattributes`, or `None` for the worktree's (attr.c:936-938, 852-855).
+pub(crate) fn index_attr_root(index: &gix::index::State) -> Option<ObjectId> {
+    checkout_attribute_files(index, false, None)
+        .into_iter()
+        .find(|(path, _)| path.as_slice() == b".gitattributes")
+        .map(|(_, id)| id)
+}
+
+/// Whether the merge `repo` runs renormalizes: `merge.renormalize`, which `-X[no-]renormalize`
+/// has already overridden (see [`with_renormalize`]).
+pub(crate) fn renormalizes(repo: &gix::Repository) -> bool {
+    repo.config_snapshot().boolean("merge.renormalize").unwrap_or(false)
+}
+
+/// The `.gitattributes` blobs a checkout of `index` reads attributes from, sorted by path.
+///
+/// `read_attr_from_index()` reads `index` (attr.c:823-839), whose `.gitattributes` entries are
+/// selected as `id_mappings_from_index()` selects them. Its root frame is the exception when a
+/// merge renormalized and asked for attributes: `attr_root` was built then, and with the direction
+/// still `GIT_ATTR_CHECKOUT` neither `git_attr_set_direction()` (attr.c:682-691) nor
+/// `prepare_attr_stack()`, which never pops the root (attr.c:982-1006), rebuilds it. `Some(None)`
+/// is a root read from the worktree, which no mapping leaves the stack to do.
+fn checkout_attribute_files(
+    index: &gix::index::State,
+    ignore_case: bool,
+    attr_root: Option<Option<ObjectId>>,
+) -> Vec<(BString, ObjectId)> {
+    const NAME: &[u8] = b".gitattributes";
+    let backing = index.path_backing();
+    let mut files: Vec<(BString, ObjectId)> = index
+        .entries()
+        .iter()
+        .filter(|e| e.mode == Mode::FILE && matches!(e.stage_raw(), 0 | 2))
+        .filter_map(|e| {
+            let path = e.path_in(backing);
+            let basename = path.rfind_byte(b'/').map_or(&path[..], |pos| &path[pos + 1..]);
+            let is_attributes = match ignore_case {
+                true => basename.eq_ignore_ascii_case(NAME),
+                false => basename == NAME,
+            };
+            is_attributes.then(|| (path.to_owned(), e.id))
+        })
+        .collect();
+    if let Some(root) = attr_root {
+        files.retain(|(path, _)| path.as_slice() != NAME);
+        if let Some(id) = root {
+            files.push((NAME.into(), id));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+    files
 }
 
 /// The options of the `unpack_trees()` merge-ort's `checkout()` and `checkout_fast_forward()`

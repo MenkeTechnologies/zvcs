@@ -60,6 +60,15 @@ impl WorktreeFilter {
         })
     }
 
+    /// The pipeline `ce_compare_data()` hashes a file through (read-cache.c:231-245), its
+    /// `index_fd()` passing no flags, so without the round-trip check, and reading attributes from
+    /// `attrs` rather than as a check-in does.
+    pub(crate) fn with_attributes(repo: &gix::Repository, attrs: gix::worktree::Stack) -> Result<Self> {
+        let mut filter = Self::new(repo, false, false)?;
+        filter.attrs = attrs;
+        Ok(filter)
+    }
+
     /// The pipeline `diff_populate_filespec()` reads a worktree side through
     /// (diff.c:4483-4489):
     ///

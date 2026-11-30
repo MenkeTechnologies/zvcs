@@ -51,6 +51,10 @@ impl Platform {
         ) {
             return Err(Error::InvalidMode { mode });
         }
+        // `merge_3way()` initializes the attribute index and `ll_merge()` renormalizes all three
+        // versions (merge-ort.c:2121-2122, merge-ll.c:423-427).
+        self.attr_index_initialized();
+        self.attr_stack_bootstrapped();
         let entry = self
             .attr_stack
             .at_entry(rela_path, None, objects)
@@ -103,6 +107,28 @@ impl Platform {
 
 /// Renormalization
 impl Platform {
+    /// `initialize_attr_index()` (merge-ort.c:2049-2108): every entry it adds is followed by a
+    /// `get_stream_filter()`, whose `convert_attrs()` builds attr.c's stack, so a merge with a
+    /// `.gitattributes` in any of its trees bootstraps the root frame from the fake index here.
+    fn attr_index_initialized(&mut self) {
+        if self.filter_mode != pipeline::Mode::Renormalize {
+            return;
+        }
+        if let Some(root) = self.attr_index_root {
+            self.renormalize_attr_root.get_or_insert(root);
+        }
+    }
+
+    /// `renormalize_buffer()` starts with `convert_attrs()` (convert.c:1548), which bootstraps
+    /// attr.c's stack from the fake index when nothing did before.
+    fn attr_stack_bootstrapped(&mut self) {
+        if self.filter_mode != pipeline::Mode::Renormalize {
+            return;
+        }
+        let root = self.attr_index_root.flatten();
+        self.renormalize_attr_root.get_or_insert(root);
+    }
+
     /// `blob_unchanged()` (merge-ort.c:3748-3783): `true` if `side` holds what `base` holds once both
     /// went through `renormalize_buffer()` (convert.c:1542-1556), which is a conversion to the worktree
     /// form and back, with the attributes at `rela_path`.
@@ -115,12 +141,14 @@ impl Platform {
         rela_path: &BStr,
         objects: &impl gix_object::FindObjectOrHeader,
     ) -> Result<bool, Error> {
+        self.attr_index_initialized();
         if base.0 != side.0 {
             return Ok(false);
         }
         if base.1 == side.1 {
             return Ok(true);
         }
+        self.attr_stack_bootstrapped();
         let entry = self
             .attr_stack
             .at_entry(rela_path, None, objects)

@@ -1106,7 +1106,30 @@ fn revert_one(
         .into_iter()
         .collect();
 
-    let wt = scan_worktree(repo)?;
+    let mut wt = scan_worktree(repo)?;
+    // A merge that renormalized leaves the attribute direction at `GIT_ATTR_CHECKOUT`, so the
+    // racily clean files `checkout()` hashes are converted with attr.c's stack as the merge left
+    // it, or as the first of them builds it from the index (see
+    // [`crate::merge_guard::verify_two_way_checkout_direction`]).
+    let mut attr_root = merge.renormalize_attr_root;
+    if crate::merge_apply::renormalizes(repo) {
+        let index = repo.index_or_load_from_head()?;
+        let compare = crate::merge_guard::CheckoutCompare::new(repo, &index, attr_root)?;
+        for path in &changed {
+            match compare.uptodate(repo, path) {
+                Some(true) => {
+                    wt.modified.remove(path);
+                }
+                Some(false) => {
+                    wt.modified.insert(path.clone());
+                }
+                None => {}
+            }
+        }
+        if compare.compared() && attr_root.is_none() {
+            attr_root = Some(crate::merge_apply::index_attr_root(&index));
+        }
+    }
     let mut clobbered: Vec<&BString> = changed
         .iter()
         .filter(|p| wt.modified.contains(*p))
@@ -1237,7 +1260,7 @@ fn revert_one(
     // record `REVERT_HEAD` and `MERGE_MSG` before exiting 1 (`AUTO_MERGE` was
     // already written above, by the merge itself).
     if !conflicted.is_empty() {
-        let mut new_index = apply(repo, &changed_set, merged_tree, &merged)?;
+        let mut new_index = apply(repo, &changed_set, merged_tree, &merged, attr_root)?;
         merge.index_changed_after_applying_conflicts(
             &mut new_index,
             unresolved,
@@ -1305,7 +1328,7 @@ fn revert_one(
         return Ok(Step::Failed(ExitCode::from(1)));
     }
 
-    apply(repo, &changed_set, merged_tree, &merged)?;
+    apply(repo, &changed_set, merged_tree, &merged, attr_root)?;
 
     if o.no_commit {
         let git_dir = repo.git_dir();
@@ -1671,6 +1694,7 @@ fn apply(
     changed: &HashSet<BString>,
     merged_tree: ObjectId,
     merged: &Flat,
+    attr_root: Option<Option<ObjectId>>,
 ) -> Result<gix::index::File> {
     if changed.is_empty() {
         return Ok(repo.index_or_load_from_head()?.into_owned());
@@ -1680,42 +1704,8 @@ fn apply(
         .ok_or_else(|| anyhow::anyhow!("bare repository has no worktree to update"))?
         .to_owned();
 
-    // Check out just the changed paths that exist in the merged tree.
-    let mut subset = repo.index_from_tree(&merged_tree)?;
-    subset.remove_entries(|_, path, _| !changed.contains(&path.to_owned()));
-
-    // A revert that only deletes leaves nothing to check out. The checkout
-    // itself must not be called then: it takes the path storage out of the
-    // index, and `gix-index` asserts that an entry-less state has no storage
-    // left — `remove_entries` drops entries but keeps the storage.
-    let mut fresh: HashMap<BString, (ObjectId, Mode, Flags, Stat)> = HashMap::new();
-    if !subset.entries().is_empty() {
-        let should_interrupt = AtomicBool::new(false);
-        let mut opts =
-            repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
-        opts.destination_is_initially_empty = false;
-        opts.overwrite_existing = true;
-        let odb = repo.objects.clone().into_arc()?;
-        let discard_files = gix::progress::Discard;
-        let discard_bytes = gix::progress::Discard;
-        crate::worktree::checkout_subset(
-            &mut subset,
-            workdir.as_path(),
-            odb,
-            &discard_files,
-            &discard_bytes,
-            &should_interrupt,
-            opts,
-        )?;
-
-        // Fresh stats produced by that checkout, plus the entry shape to stage.
-        let backing = subset.path_backing();
-        for e in subset.entries() {
-            fresh.insert(e.path_in(backing).to_owned(), (e.id, e.mode, e.flags, e.stat));
-        }
-    }
-
-    // Delete worktree entries the revert removes. A gitlink leaves a populated
+    // Delete worktree entries the revert removes, before anything is written, as
+    // `check_updates()` does (unpack-trees.c:462-470). A gitlink leaves a populated
     // directory behind, which git reports and then leaves alone.
     for path in changed {
         if merged.contains_key(path) {
@@ -1736,6 +1726,39 @@ fn apply(
         // `src/lib.rs` leaves no `src/` behind.
         if let Some(workdir) = repo.workdir() {
             crate::worktree::prune_empty_dirs(workdir, &full);
+        }
+    }
+
+    // Check out just the changed paths that exist in the merged tree.
+    let result = repo.index_from_tree(&merged_tree)?;
+    let mut subset = result.clone();
+    subset.remove_entries(|_, path, _| !changed.contains(&path.to_owned()));
+
+    // A revert that only deletes leaves nothing to check out. The checkout
+    // itself must not be called then: it takes the path storage out of the
+    // index, and `gix-index` asserts that an entry-less state has no storage
+    // left — `remove_entries` drops entries but keeps the storage.
+    let mut fresh: HashMap<BString, (ObjectId, Mode, Flags, Stat)> = HashMap::new();
+    if !subset.entries().is_empty() {
+        let should_interrupt = AtomicBool::new(false);
+        let opts = crate::merge_apply::check_updates_options(repo, &result, attr_root)?;
+        let odb = repo.objects.clone().into_arc()?;
+        let discard_files = gix::progress::Discard;
+        let discard_bytes = gix::progress::Discard;
+        crate::worktree::checkout_subset(
+            &mut subset,
+            workdir.as_path(),
+            odb,
+            &discard_files,
+            &discard_bytes,
+            &should_interrupt,
+            opts,
+        )?;
+
+        // Fresh stats produced by that checkout, plus the entry shape to stage.
+        let backing = subset.path_backing();
+        for e in subset.entries() {
+            fresh.insert(e.path_in(backing).to_owned(), (e.id, e.mode, e.flags, e.stat));
         }
     }
 

@@ -169,6 +169,20 @@ pub struct Platform {
     /// `GIT_ATTR_CHECKOUT` (merge-ort.c:5084-5085), so an in-tree file the fake index lacks is
     /// read from the worktree (attr.c:852-855), or not at all in a bare repository (attr.c:851).
     pub renormalize_attr_stack: Option<gix_worktree::Stack>,
+    /// What the fake index the current tree merge installed in [`attr_stack`](Self::attr_stack) offers
+    /// as the root `.gitattributes`: `None` when no tree of the merge has the path, so
+    /// `initialize_attr_index()` adds no entry and calls no `get_stream_filter()` (merge-ort.c:2067-2069),
+    /// and otherwise the blob its lookup finds, `Some(None)` for none.
+    pub attr_index_root: Option<Option<gix_hash::ObjectId>>,
+    /// The root `.gitattributes` attr.c's stack was bootstrapped with while renormalizing: `None` as
+    /// long as nothing asked for attributes, otherwise the blob, `Some(None)` standing for the
+    /// worktree's file.
+    ///
+    /// `prepare_attr_stack()` builds the root frame once and never pops it (attr.c:950-1006), and the
+    /// direction merge-ort set stays `GIT_ATTR_CHECKOUT` until `merge_finalize()` (merge-ort.c:4983-4984,
+    /// 5084-5085), so the checkout `merge_switch_to_result()` runs afterwards converts with this frame,
+    /// not with the attributes of the tree it checks out.
+    pub renormalize_attr_root: Option<Option<gix_hash::ObjectId>>,
 }
 
 /// The product of a [`prepare_merge()`](Platform::prepare_merge()) call to finally

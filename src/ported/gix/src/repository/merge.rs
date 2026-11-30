@@ -209,6 +209,7 @@ impl Repository {
             conflicts,
             failed_on_first_unresolved_conflict,
             needed_rename_limit,
+            renormalize_attr_root: blob_merge.renormalize_attr_root,
         })
     }
 
@@ -272,6 +273,7 @@ impl Repository {
             conflicts,
             failed_on_first_unresolved_conflict,
             needed_rename_limit,
+            renormalize_attr_root: blob_merge.renormalize_attr_root,
         };
         Ok(crate::merge::commit::Outcome {
             tree_merge,

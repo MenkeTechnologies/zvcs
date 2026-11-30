@@ -791,20 +791,21 @@ fn shell_command(command: &[u8], args: &[String]) -> Command {
 /// and never the `SHELL_PATH` wrapper `prepare_shell_cmd()` may have put in front
 /// of it.
 pub(crate) fn report_start_failure(command: &[u8], traditional: bool, err: &std::io::Error) {
+    eprint!("{}", start_failure_message(command, traditional, err));
+}
+
+/// The line [`report_start_failure`] prints, newline included, for a caller whose
+/// stderr is elsewhere: receive-pack's hooks print it into the sideband that
+/// `prepare_sideband_async()` put on `STDERR_FILENO` (builtin/receive-pack.c:549-567).
+pub(crate) fn start_failure_message(command: &[u8], traditional: bool, err: &std::io::Error) -> String {
     let shown = String::from_utf8_lossy(command);
     if locate_in_path(program_word(command, traditional)).is_none() {
         // `errno = ENOENT` (run-command.c:442) regardless of why the scan came up
         // empty, so the text is that of ENOENT and not of the spawn's own error.
         let enoent = std::io::Error::from_raw_os_error(libc::ENOENT);
-        eprintln!(
-            "error: cannot run {shown}: {}",
-            crate::external::strerror(&enoent)
-        );
+        format!("error: cannot run {shown}: {}\n", crate::external::strerror(&enoent))
     } else {
-        eprintln!(
-            "fatal: cannot exec '{shown}': {}",
-            crate::external::strerror(err)
-        );
+        format!("fatal: cannot exec '{shown}': {}\n", crate::external::strerror(err))
     }
 }
 

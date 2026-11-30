@@ -1454,7 +1454,7 @@ fn receive(repo: &mut gix::Repository, config: &Config, opts: &Opts) -> Result<E
     // The two notification hooks run after the client has been told the outcome.
     let env = hook_env(repo, &push_options, cert.as_ref());
     run_receive_hook(repo, "post-receive", &cmds, true, &env, &mut band);
-    run_post_update_hook(repo, &cmds, &env, &mut band);
+    run_post_update_hook(repo, &cmds, &mut band);
 
     // `receive.autogc`: git 2.55 no longer forks `gc --auto` here — it builds a
     // `maintenance run --auto` child through `prepare_auto_maintenance()`, whose
@@ -3860,12 +3860,64 @@ fn enter_repo_dir(repo: &gix::Repository) -> (std::path::PathBuf, std::path::Pat
     (crate::hooks::absolutize(repo.git_dir()), std::path::PathBuf::from("."))
 }
 
-/// Spawn `<hooks-dir>/<name>` with git's receive-side wiring: `GIT_DIR` set, the
-/// hook's stdout folded into its stderr (`run_hooks_opt`'s default) and the pair
-/// relayed to the pusher on band 2.
+/// One entry of `list_hooks()` (hook.c:535-553): a `hook.<friendly-name>.command`
+/// configured for the event, or the hookdir script `find_hook()` found.
+enum ListedHook {
+    Configured(gix::bstr::BString),
+    Traditional(std::path::PathBuf),
+}
+
+/// `list_hooks()` for `name`, with the disabled configured hooks `pick_next_hook()`
+/// skips (hook.c:582-587) already left out: every enabled configured hook in config
+/// order, then the hookdir script. Empty is `!hook_exists()` (hook.c:555-571).
+fn list_hooks(repo: &gix::Repository, name: &str) -> Vec<ListedHook> {
+    let configured = crate::porcelain::hook::configured_commands(repo, name).unwrap_or_default();
+    let traditional = crate::hooks::find(repo, name).ok().flatten();
+    configured
+        .into_iter()
+        .map(ListedHook::Configured)
+        .chain(traditional.map(ListedHook::Traditional))
+        .collect()
+}
+
+/// `pick_next_hook()`'s child (hook.c:611-627) for a hook started in `hook_dir`: a
+/// configured one-liner through the shell with `opt.args` on `"$@"`, or the hookdir
+/// script exec'd as `find_hook()`'s `git_path("hooks/%s")` (hook.c:26-64) under
+/// `enter_repo()`'s `GIT_DIR=.`, which is the hook's `$0`. Also the `argv[0]`
+/// `start_command()` names when it cannot start it (run-command.c:403-405, :757-762).
+fn hook_command(
+    repo: &gix::Repository,
+    name: &str,
+    hook: &ListedHook,
+    args: &[String],
+    hook_dir: &std::path::Path,
+) -> (std::process::Command, Vec<u8>) {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    match hook {
+        ListedHook::Configured(command) => (
+            crate::external::prepare_shell_cmd(std::ffi::OsStr::from_bytes(command), args),
+            command.to_vec(),
+        ),
+        ListedHook::Traditional(path) => {
+            let program = crate::hooks::exec_name(repo, name, path, hook_dir);
+            let mut cmd = std::process::Command::new(&program);
+            cmd.args(args);
+            (cmd, program.into_os_string().into_vec())
+        }
+    }
+}
+
+/// `run_hooks_opt()` (hook.c:783-839) with receive-pack's wiring: every hook
+/// [`list_hooks`] finds runs in turn in the git directory with `GIT_DIR=.`, its
+/// stdout folded into its stderr (`RUN_HOOKS_OPT_INIT`, hook.h:174) and the pair
+/// relayed to the pusher on band 2 (`prepare_sideband_async()`,
+/// builtin/receive-pack.c:549-567). Each hook is fed `stdin` afresh, as
+/// `feed_receive_hook_cb()` walks the commands again for every hook from the state
+/// `receive_hook_feed_state_alloc()` gave it (builtin/receive-pack.c:830-896).
 ///
-/// `None` when no such hook is installed; otherwise whether it exited non-zero,
-/// which is the sense every caller here wants ("declined").
+/// `None` when no hook exists; otherwise whether the ORed result is non-zero, which
+/// is the sense every caller here wants ("declined"). A hook that cannot start ends
+/// the run with 1 (`notify_start_failure()`, hook.c:638-647).
 fn spawn_hook(
     repo: &gix::Repository,
     name: &str,
@@ -3874,37 +3926,47 @@ fn spawn_hook(
     env: &HookEnv,
     band: &mut Band,
 ) -> Option<bool> {
-    let path = crate::hooks::find(repo, name).ok().flatten()?;
+    let hooks = list_hooks(repo, name);
+    if hooks.is_empty() {
+        return None;
+    }
 
     let (hook_dir, git_dir) = enter_repo_dir(repo);
-    // `find_hook()`'s `git_path("hooks/%s")` (hook.c:26-64) under `enter_repo()`'s
-    // `GIT_DIR=.`: `hooks/<name>`, or the `core.hooksPath` spelling, is the hook's `$0`.
-    let mut cmd = std::process::Command::new(crate::hooks::exec_name(repo, name, &path, &hook_dir));
-    cmd.args(args)
-        .current_dir(&hook_dir)
-        .env("GIT_DIR", &git_dir)
-        .stdin(if stdin.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::null()
-        })
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    for (k, v) in &env.set {
-        cmd.env(k, v);
-    }
+    let mut declined = false;
+    for hook in &hooks {
+        let (mut cmd, shown) = hook_command(repo, name, hook, args, &hook_dir);
+        cmd.current_dir(&hook_dir)
+            .env("GIT_DIR", &git_dir)
+            .stdin(if stdin.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (k, v) in &env.set {
+            cmd.env(k, v);
+        }
 
-    let Ok(mut child) = cmd.spawn() else {
-        band.error(&format!("cannot spawn hook '{name}'"));
-        return Some(true);
-    };
-    if let (Some(data), Some(mut sink)) = (stdin, child.stdin.take()) {
-        let _ = sink.write_all(data);
-        drop(sink);
-    }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let traditional = matches!(hook, ListedHook::Traditional(_));
+                band.write_bytes(
+                    crate::porcelain::hook::start_failure_message(&shown, traditional, &e).as_bytes(),
+                );
+                return Some(true);
+            }
+        };
+        if let (Some(data), Some(mut sink)) = (stdin, child.stdin.take()) {
+            let _ = sink.write_all(data);
+            drop(sink);
+        }
 
-    relay_child_output(&mut child, band);
-    Some(!child.wait().map(|s| s.success()).unwrap_or(false))
+        relay_child_output(&mut child, band);
+        declined |= !child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    Some(declined)
 }
 
 /// `copy_to_sideband()`: pump the child's stdout and stderr onto band 2 as they
@@ -4047,27 +4109,50 @@ fn update_worktree_to(
     // `absolute_path(get_worktree_git_dir(worktree))` (receive-pack.c:1465-1467), which
     // for the main worktree is `absolute_path(".")`: the cwd with `/.` appended
     // (abspath.c:293-316).
-    if let Ok(Some(hook)) = crate::hooks::find(repo, "push-to-checkout") {
-        let (hook_dir, _) = enter_repo_dir(repo);
-        let git_dir_env = match crate::setup::realpath(git_dir) == crate::setup::realpath(repo.git_dir()) {
-            true => hook_dir.join("."),
-            false => git_dir.to_owned(),
-        };
+    //
+    // The hooks are `list_hooks()`'s, configured ones first, run one at a time
+    // (`RUN_HOOKS_OPT_INIT_FORCE_SERIAL`, receive-pack.c:1440). A hook that cannot
+    // start reports on stderr and ends the run with 1 without setting `invoked_hook`
+    // (hook.c:638-647), so with none invoked before it `push_to_deploy()` decides.
+    let hooks = list_hooks(repo, "push-to-checkout");
+    if hooks.is_empty() {
+        return push_to_deploy(repo, worktree, new);
+    }
+    let (hook_dir, _) = enter_repo_dir(repo);
+    let git_dir_env = match crate::setup::realpath(git_dir) == crate::setup::realpath(repo.git_dir()) {
+        true => hook_dir.join("."),
+        false => git_dir.to_owned(),
+    };
+    let args = [new.to_hex().to_string()];
+    let (mut declined, mut invoked) = (false, false);
+    for hook in &hooks {
+        let (mut cmd, shown) = hook_command(repo, "push-to-checkout", hook, &args, &hook_dir);
         use std::os::fd::AsFd;
         let stdout = std::io::stderr().as_fd().try_clone_to_owned().map(std::process::Stdio::from);
-        let ok = std::process::Command::new(crate::hooks::exec_name(repo, "push-to-checkout", &hook, &hook_dir))
-            .arg(new.to_hex().to_string())
+        let status = cmd
             .current_dir(&hook_dir)
             .env("GIT_DIR", &git_dir_env)
             .env("GIT_WORK_TREE", crate::hooks::absolutize(&workdir))
             .stdin(std::process::Stdio::null())
             .stdout(stdout.unwrap_or_else(|_| std::process::Stdio::inherit()))
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        return (!ok).then(|| "push-to-checkout hook declined".to_string());
+            .status();
+        match status {
+            Ok(status) => {
+                declined |= !status.success();
+                invoked = true;
+            }
+            Err(e) => {
+                let traditional = matches!(hook, ListedHook::Traditional(_));
+                crate::porcelain::hook::report_start_failure(&shown, traditional, &e);
+                declined = true;
+                break;
+            }
+        }
     }
-    push_to_deploy(repo, worktree, new)
+    if !invoked {
+        return push_to_deploy(repo, worktree, new);
+    }
+    declined.then(|| "push-to-checkout hook declined".to_string())
 }
 
 /// `push_to_deploy()` (receive-pack.c:1388): four `git` children in the work tree,
@@ -4153,12 +4238,12 @@ fn run_update_hook(repo: &gix::Repository, cmd: &Command, band: &mut Band) -> bo
 }
 
 /// `run_update_post_hook()`: `post-update <ref>…` for every ref that moved.
-fn run_post_update_hook(
-    repo: &gix::Repository,
-    cmds: &[Command],
-    env: &HookEnv,
-    band: &mut Band,
-) {
+///
+/// Its `run_hooks_opt` gets no environment (builtin/receive-pack.c:1658-1681): the
+/// push options and certificate are `run_receive_hook()`'s alone, so `post-update`
+/// sees no `GIT_PUSH_OPTION_COUNT`.
+fn run_post_update_hook(repo: &gix::Repository, cmds: &[Command], band: &mut Band) {
+    let env = HookEnv { set: Vec::new() };
     let args: Vec<String> = cmds
         .iter()
         .filter(|c| c.error.is_none() && !c.did_not_exist)
@@ -4167,7 +4252,7 @@ fn run_post_update_hook(
     if args.is_empty() {
         return;
     }
-    spawn_hook(repo, "post-update", &args, None, env, band);
+    spawn_hook(repo, "post-update", &args, None, &env, band);
 }
 
 // ---------------------------------------------------------------------------

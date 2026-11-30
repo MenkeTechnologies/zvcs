@@ -1127,6 +1127,14 @@ pub fn pull(args: &[String]) -> Result<ExitCode> {
             }
         }
     }
+    // `if (get_rebase_fork_point(&rebase_fork_point, repo, *refspecs)) oidclr(...)`
+    // (builtin/pull.c:1083-1084): read before the fetch moves the remote-tracking ref,
+    // so its reflog still holds the tip the branch was built on.
+    let rebase_fork_point: Option<gix::ObjectId> = if rebasing {
+        get_rebase_fork_point(&repo, positionals.first().copied(), positionals.get(1).copied())
+    } else {
+        None
+    };
     // The child is a new process with its own `remote_state`, so it reads the remote
     // configuration again, diagnostics and all.
     crate::cmd_config::forget_remote_config_read();
@@ -1299,7 +1307,12 @@ pub fn pull(args: &[String]) -> Result<ExitCode> {
         return pull_into_void(&repo, merge_heads[0].0, curr_head, verify_signatures.is_some(), verbosity < 0);
     }
 
-    let head_id = repo.head_id()?.detach();
+    // `get_can_ff()` and `already_up_to_date()` are asked of `orig_head`, the `HEAD` read before
+    // the fetch (builtin/pull.c:1138-1139), not of `curr_head`: a `pull <remote> +<b>:<b>` that
+    // force-updated the checked-out branch still compares the fetched head with the old tip, so a
+    // forced update over a diverged branch reaches the divergence refusal below after the
+    // working tree was fast-forwarded.
+    let head_id = orig_head.expect("orig_head is set: the unborn case returned above");
 
     // `already_up_to_date()`: every fetched head is already reachable from `HEAD`.
     // git does not report this itself — the integration step does, and *which*
@@ -1469,11 +1482,16 @@ pub fn pull(args: &[String]) -> Result<ExitCode> {
         if allow_unrelated {
             crate::git_fatal!("--allow-unrelated-histories is incompatible with --rebase");
         }
-        // `get_rebase_newbase_and_upstream()`: without a fork point both the new
-        // base and the upstream are the fetched head itself, and git passes the
-        // object id — which is what its `rebase (start): checkout <oid>` reflog
-        // entry records.
-        rebase_args.push(merge_heads[0].0.to_string());
+        // `get_rebase_newbase_and_upstream()` (builtin/pull.c:725-743) and `run_rebase()`'s
+        // `--onto <newbase> <upstream>` (:552-554): the new base is always the fetched head,
+        // which is what the `rebase (start): checkout <oid>` reflog entry records; the
+        // upstream is the fork point unless it is the octopus merge base of `HEAD`, the
+        // fetched head and itself, i.e. unless the upstream was never rewound past it.
+        let (newbase, upstream) =
+            get_rebase_newbase_and_upstream(&repo, curr_head_for_rebase(&repo)?, merge_heads[0].0, rebase_fork_point)?;
+        rebase_args.push("--onto".into());
+        rebase_args.push(newbase.to_string());
+        rebase_args.push(upstream.to_string());
         return super::rebase(&rebase_args);
     }
 
@@ -1646,6 +1664,109 @@ fn autostash_wanted(repo: &gix::Repository, cli: Option<bool>) -> Result<bool> {
                 == Some(true)
         }
     })
+}
+
+/// `curr_head` as `cmd_pull()` re-reads it after the fetch (builtin/pull.c:1093).
+fn curr_head_for_rebase(repo: &gix::Repository) -> Result<gix::ObjectId> {
+    Ok(repo.head_id()?.detach())
+}
+
+/// `get_tracking_branch()` (builtin/pull.c:609-640): the remote-tracking ref the default
+/// `refs/heads/<b>` -> `refs/remotes/<remote>/<b>` mapping gives the source of `refspec`,
+/// or nothing for a source outside `refs/heads/`.
+fn get_tracking_branch(remote: &str, refspec: &str) -> Option<String> {
+    // `refspec_item_init_fetch()` already validated the spec; its `src` is the part
+    // before the colon, without the force `+` or the negative `^`.
+    let spec = refspec.strip_prefix('+').unwrap_or(refspec);
+    let spec = spec.strip_prefix('^').unwrap_or(spec);
+    let src = spec.split_once(':').map_or(spec, |(src, _)| src);
+    let src = if src.is_empty() || src == "HEAD" {
+        "HEAD"
+    } else if let Some(rest) = src.strip_prefix("heads/") {
+        rest
+    } else if let Some(rest) = src.strip_prefix("refs/heads/") {
+        rest
+    } else if src.starts_with("refs/") || src.starts_with("tags/") || src.starts_with("remotes/") {
+        ""
+    } else {
+        src
+    };
+    if src.is_empty() {
+        return None;
+    }
+    if remote == "." {
+        Some(format!("refs/heads/{src}"))
+    } else {
+        Some(format!("refs/remotes/{remote}/{src}"))
+    }
+}
+
+/// `get_upstream_branch()` (builtin/pull.c:578-600): the current branch's upstream
+/// remote-tracking ref, provided `remote` (or the default remote when none is given)
+/// is the remote `remote_for_branch()` names for the branch.
+fn get_upstream_branch(repo: &gix::Repository, branch: &str, remote: Option<&str>) -> Option<String> {
+    use gix::bstr::ByteSlice;
+    let short = branch.strip_prefix("refs/heads/")?;
+    let configured = crate::config::multi_values(repo, &format!("branch.{short}.remote")).into_iter().last();
+    let branch_remote = configured.unwrap_or_else(|| "origin".to_string());
+    match remote {
+        Some(name) if name != branch_remote => return None,
+        // `remote_get(NULL)` is the branch's remote, which must be a valid remote.
+        None if configured_remote_missing(repo, &branch_remote) => return None,
+        _ => {}
+    }
+    let full: &gix::refs::FullNameRef = branch.try_into().ok()?;
+    let tracking = repo.branch_remote_tracking_ref_name(full, gix::remote::Direction::Fetch)?.ok()?;
+    Some(tracking.as_bstr().to_str_lossy().into_owned())
+}
+
+/// `!valid_remote(remote_get(NULL))`: a default remote with no URL configured.
+fn configured_remote_missing(repo: &gix::Repository, name: &str) -> bool {
+    name != "." && crate::config::multi_values(repo, &format!("remote.{name}.url")).is_empty()
+}
+
+/// `get_rebase_fork_point()` (builtin/pull.c:646-683): `git merge-base --fork-point
+/// <remote-tracking ref> <current branch>` run with its stderr discarded, so any failure,
+/// a `die()` included, is simply no fork point.
+fn get_rebase_fork_point(repo: &gix::Repository, remote: Option<&str>, refspec: Option<&str>) -> Option<gix::ObjectId> {
+    let branch = repo.head_name().ok().flatten()?;
+    let branch = branch.as_bstr().to_string();
+    let remote_branch = match refspec {
+        Some(spec) => get_tracking_branch(remote?, spec)?,
+        None => get_upstream_branch(repo, &branch, remote)?,
+    };
+    let head = repo.find_reference(branch.as_str()).ok()?.into_fully_peeled_id().ok()?.detach();
+    super::rebase::get_fork_point(repo, &remote_branch, head).ok().flatten()
+}
+
+/// `get_rebase_newbase_and_upstream()` (builtin/pull.c:725-743) with its
+/// `get_octopus_merge_base()` (:690-718): the commit list is built by prepending, so the
+/// fold starts from the fork point, then the fetched head, then `curr_head`; the first
+/// head left after `reduce_heads_replace()` is the octopus merge base.
+fn get_rebase_newbase_and_upstream(
+    repo: &gix::Repository,
+    curr_head: gix::ObjectId,
+    merge_head: gix::ObjectId,
+    fork_point: Option<gix::ObjectId>,
+) -> Result<(gix::ObjectId, gix::ObjectId)> {
+    let commit_of = |id: gix::ObjectId| -> gix::ObjectId {
+        repo.find_object(id)
+            .ok()
+            .and_then(|object| object.peel_to_kind(gix::objs::Kind::Commit).ok())
+            .map_or(id, |commit| commit.id)
+    };
+    let mut fork_point = fork_point;
+    if let Some(fp) = fork_point {
+        let revs = [fp, commit_of(merge_head), commit_of(curr_head)];
+        if let Some(bases) = super::merge_base::octopus_bases(repo, &revs)?.ok().flatten() {
+            if let Ok(reduced) = super::merge_base::reduce_heads(repo, &bases)? {
+                if reduced.first() == Some(&fp) {
+                    fork_point = None;
+                }
+            }
+        }
+    }
+    Ok((merge_head, fork_point.unwrap_or(merge_head)))
 }
 
 /// `require_clean_work_tree()` (wt-status.c), as `cmd_pull()` calls it before the

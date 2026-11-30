@@ -717,7 +717,7 @@ fn symbolic_target(repo: &gix::Repository, name: &BStr) -> Result<Option<FullNam
 }
 
 /// The outcome of git's `resolve_ref_unsafe` as far as `check_symref` cares.
-enum Resolution {
+pub(crate) enum Resolution {
     /// The chain ended at this name, and `REF_ISSYMREF` was seen along the way.
     /// The flag word is cumulative in git, so one symbolic hop anywhere makes the
     /// whole resolution symbolic.
@@ -734,7 +734,7 @@ enum Resolution {
 /// passes (`0`, or `RESOLVE_REF_NO_RECURSE`). Each iteration reads exactly one
 /// reference, so the whole resolution must terminate within `SYMREF_MAXDEPTH`
 /// reads — counting the starting name.
-fn resolve_ref(repo: &gix::Repository, name: &str, recurse: bool) -> Result<Resolution> {
+pub(crate) fn resolve_ref(repo: &gix::Repository, name: &str, recurse: bool) -> Result<Resolution> {
     // `reftable_be_read_raw_ref()` answers `refs->err` with no errno, which
     // `refs_resolve_ref_unsafe()` does not take for a missing reference: it returns NULL.
     if repo.reftable_init_failed() {

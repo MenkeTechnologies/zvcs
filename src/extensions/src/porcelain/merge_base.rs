@@ -451,7 +451,7 @@ fn is_ancestor(
 /// git's `get_octopus_merge_bases`: fold the commit list into the accumulated
 /// bases, taking every pairwise merge base at each step. `None` when the
 /// commits don't all share history (git returns an empty list there).
-fn octopus_bases(
+pub(super) fn octopus_bases(
     repo: &Repository,
     commits: &[ObjectId],
 ) -> Result<std::result::Result<Option<Vec<ObjectId>>, ObjectId>> {

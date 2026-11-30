@@ -261,14 +261,16 @@ pub fn request_pull(args: &[String]) -> Result<ExitCode> {
     let matched = find_matching_ref(&advertised, remote, headrev);
     let mut status = ExitCode::SUCCESS;
     let want = if remote.is_empty() { "HEAD" } else { remote };
+    // Both warnings name `$url` as typed: the script reassigns it from
+    // `git ls-remote --get-url` only after them (git-request-pull.sh:117-143).
     match &matched {
         None => {
-            eprintln!("warn: No match for commit {headrev} found at {expanded_url}");
+            eprintln!("warn: No match for commit {headrev} found at {url_arg}");
             eprintln!("warn: Are you sure you pushed '{want}' there?");
             status = ExitCode::from(1);
         }
         Some((remote_sha1, _)) if *remote_sha1 != local_sha1 => {
-            eprintln!("warn: {head} found at {expanded_url} but points to a different object");
+            eprintln!("warn: {head} found at {url_arg} but points to a different object");
             eprintln!("warn: Are you sure you pushed '{want}' there?");
             status = ExitCode::from(1);
         }
@@ -370,20 +372,22 @@ fn commit_reference(repo: &gix::Repository, id: ObjectId) -> Option<ObjectId> {
     }
 }
 
-/// `git symbolic-ref -q <name>`: the target of `<name>` when it is a symbolic
-/// ref under its literal name, otherwise nothing. The literal-name check keeps
-/// gitoxide's DWIM (`main` → `refs/heads/main`) out of a lookup git performs
-/// with `resolve_ref_unsafe`, which does no such expansion.
+/// `git symbolic-ref -q <name>`: the fully resolved target of `<name>` when it is a
+/// symbolic ref under its literal name, otherwise nothing. `check_symref()` resolves
+/// with `refs_resolve_ref_unsafe()`, which does no DWIM expansion, and dies with
+/// `No such ref` when that returns NULL: for any name `check_refname_format()`
+/// refuses, such as `feat~1` (builtin/symbolic-ref.c:22-27, refs.c:2150-2187).
+/// `-q` does not silence that `die()`, and the script's `head=$(...)` goes on
+/// with an empty `$head`, so the line reaches stderr ahead of the next lookup.
 fn symbolic_ref(repo: &gix::Repository, name: &str) -> Option<String> {
-    let reference = repo.try_find_reference(name).ok()??;
-    if reference.name().as_bstr() != name.as_bytes().as_bstr() {
-        return None;
-    }
-    match reference.target() {
-        gix::refs::TargetRef::Symbolic(target) => {
-            Some(target.as_bstr().to_str_lossy().into_owned())
+    use super::symbolic_ref::Resolution;
+    match super::symbolic_ref::resolve_ref(repo, name, true).ok()? {
+        Resolution::Symbolic(target) => Some(target.to_str_lossy().into_owned()),
+        Resolution::NotSymbolic => None,
+        Resolution::NoSuchRef => {
+            eprintln!("fatal: No such ref: {name}");
+            None
         }
-        gix::refs::TargetRef::Object(_) => None,
     }
 }
 

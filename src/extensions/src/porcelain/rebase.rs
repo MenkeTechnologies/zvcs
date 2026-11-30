@@ -2797,7 +2797,7 @@ fn collect_fork_rev(
 /// oldest entry's old oid), and that base must itself be one of those tips —
 /// otherwise `None`, and the caller falls back to the plain merge-base, exactly
 /// as git does. A ref without a reflog falls back to its current tip.
-fn get_fork_point(
+pub(super) fn get_fork_point(
     repo: &gix::Repository,
     upstream_spec: &str,
     head: ObjectId,

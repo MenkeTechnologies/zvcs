@@ -2216,6 +2216,16 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     // generated message (merge.c:1229-1233), the strategy choice
     // (merge.c:1515-1522) and the parents the merge commit records. Reducing
     // here rather than at each of those is what keeps them in step.
+    // `fmt_merge_msg()` reads a `FETCH_HEAD` merge's message from the file's
+    // for-merge lines, not from the reduced heads: `find_merge_parents()`
+    // (fmt-merge-msg.c:591-648) keeps every line whose commit `reduce_heads()` left
+    // standing, so two lines naming one commit (`pull <remote> main other` with
+    // both at one tip) are both in the title and the shortlog, where the merge
+    // itself has one head (builtin/merge.c:1296-1300).
+    let fetch_head_lines: Vec<(String, ObjectId)> = match fetch_head.is_empty() {
+        true => Vec::new(),
+        false => msg_specs.iter().cloned().zip(targets.iter().copied()).collect(),
+    };
     let keep = independent_heads(&repo, local_id, &targets)?;
     let targets = mask(targets, &keep);
     // `refs` is index-parallel with the operands only when the heads came from
@@ -2231,6 +2241,11 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     };
     let msg_specs = mask(msg_specs, &keep);
     let head_labels = mask(head_labels, &keep);
+    let (title_specs, title_targets): (Vec<String>, Vec<ObjectId>) = match fetch_head.is_empty() {
+        true => (msg_specs.clone(), targets.clone()),
+        false => fetch_head_lines.into_iter().filter(|(_, commit)| targets.contains(commit)).unzip(),
+    };
+    let from_fetch_head = !fetch_head.is_empty();
     // `GIT_REFLOG_ACTION` is `merge` plus `merge_remote_util(p->item)->name` for
     // each *surviving* head (merge.c:1493-1496) — the same names the strategies
     // are handed, which is why a `FETCH_HEAD` merge reflogs `merge <oid>`.
@@ -2408,7 +2423,7 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
             bases: &[],
             spec: "",
             diverged: true,
-            message: compose_message(&repo, &msg_specs, &targets, branch.as_ref(), local_id, opts)?,
+            message: compose_message(&repo, &title_specs, &title_targets, from_fetch_head, branch.as_ref(), local_id, opts)?,
             committer_refusal,
             author_refusal,
         };
@@ -2480,7 +2495,7 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     let target_tree = repo.find_object(target_id)?.peel_to_tree()?.id;
 
     let should_interrupt = AtomicBool::new(false);
-    let message = compose_message(&repo, &msg_specs, &targets, branch.as_ref(), local_id, opts)?;
+    let message = compose_message(&repo, &title_specs, &title_targets, from_fetch_head, branch.as_ref(), local_id, opts)?;
 
     // ```c
     // else if (!remoteheads->next && !common->next && option_commit) {
@@ -4393,9 +4408,11 @@ pub(super) fn fetch_head_for_merge(repo: &gix::Repository) -> Result<Vec<(Object
 /// one remote read `Merge branches 'a' and 'b' of <url>` rather than repeating
 /// the URL. Sources are joined with `; `, kinds within a source with `, `, and
 /// the names of one kind with `, ` plus a final ` and `.
-fn fetch_head_title(specs: &[String]) -> Option<String> {
-    // Sources in first-seen order, each with its four name lists in git's order.
-    let mut sources: Vec<(String, [Vec<String>; 4])> = Vec::new();
+fn fetch_head_title(specs: &[String], from_fetch_head: bool) -> Option<String> {
+    // Sources in first-seen order, each with its four name lists in git's order
+    // and its `head_status` bits: 1 for a line that is its own source (a `HEAD`
+    // fetch, `pulling_head`), 2 for any other (fmt-merge-msg.c:166-190).
+    let mut sources: Vec<(String, [Vec<String>; 4], u8)> = Vec::new();
     let mut described_any = false;
     for spec in specs {
         let (what, src) = match spec.split_once(" of ") {
@@ -4403,10 +4420,10 @@ fn fetch_head_title(specs: &[String]) -> Option<String> {
             // No source: the whole line is one, as it is for a `HEAD` fetch.
             None => (spec.as_str(), spec.clone()),
         };
-        let slot = match sources.iter().position(|(s, _)| *s == src) {
+        let slot = match sources.iter().position(|(s, _, _)| *s == src) {
             Some(at) => at,
             None => {
-                sources.push((src, Default::default()));
+                sources.push((src, Default::default(), 0));
                 sources.len() - 1
             }
         };
@@ -4423,13 +4440,18 @@ fn fetch_head_title(specs: &[String]) -> Option<String> {
             described_any = true;
             (2, name)
         } else if what == sources[slot].0 {
+            sources[slot].2 |= 1;
             continue;
         } else {
             (3, what)
         };
+        sources[slot].2 |= 2;
         sources[slot].1[list].push(name.to_string());
     }
-    if !described_any {
+    // A `FETCH_HEAD` merge is always titled from its lines, `git pull <url>`'s
+    // bare `<url>` line included; operands typed on the command line are not
+    // FETCH_HEAD lines and keep the caller's title unless they read as one.
+    if !described_any && !from_fetch_head {
         return None;
     }
 
@@ -4440,11 +4462,22 @@ fn fetch_head_title(specs: &[String]) -> Option<String> {
         ("commit ", "commits "),
     ];
     let mut out = String::from("Merge ");
-    for (i, (src, lists)) in sources.iter().enumerate() {
+    for (i, (src, lists, head_status)) in sources.iter().enumerate() {
         if i > 0 {
             out.push_str("; ");
         }
+        // `fmt_merge_msg_title()` (fmt-merge-msg.c:466-473): a source that only
+        // ever appeared as a whole line is named by itself, and one that was also
+        // a whole line ahead of named heads leads with `HEAD`.
+        if *head_status == 1 {
+            out.push_str(src);
+            continue;
+        }
         let mut first_kind = true;
+        if *head_status == 3 {
+            out.push_str("HEAD");
+            first_kind = false;
+        }
         for (list, (singular, plural)) in lists.iter().zip(kinds) {
             if list.is_empty() {
                 continue;
@@ -4479,24 +4512,80 @@ fn join_named(singular: &str, plural: &str, names: &[String]) -> String {
 /// `handle_line()` (fmt-merge-msg.c) strips the `branch `/`remote-tracking
 /// branch ` prefix for the shortlog origin, keeps `tag ` (so its quotes survive),
 /// and takes anything else — a bare URL, for a `HEAD` fetch — verbatim.
+///
+/// The ` of <src>` tail stays on the origin unless `<src>` is `.`:
+///
+/// ```c
+/// if (!strcmp(".", src) || !strcmp(src, origin)) {
+///         int len = strlen(origin);
+///         if (origin[0] == '\'' && origin[len - 1] == '\'')
+///                 origin = to_free = xmemdupz(origin + 1, len - 2);
+/// } else
+///         origin = to_free = xstrfmt("%s of %s", origin, src);
+/// if (strcmp(".", src))
+///         origin_data->is_local_branch = 0;
+/// ```
+///
+/// (fmt-merge-msg.c:196-203.) So `pull --log` from `../up` heads its block
+/// `* 'main' of ../up:`, quotes kept, and only `pull . <b>` gets `* <b>:`.
 fn described_line(spec: &str) -> Option<SpecOrigin> {
-    for prefix in ["branch '", "remote-tracking branch '"] {
-        if let Some(rest) = spec.strip_prefix(prefix) {
-            return Some(SpecOrigin {
-                described: spec.to_string(),
-                origin: rest.rsplit_once('\'').map_or(rest, |(name, _)| name).to_string(),
-                is_local_branch: prefix == "branch '",
-            });
+    let (line, src) = match spec.find(" of ") {
+        Some(at) => (&spec[..at], Some(&spec[at + 4..])),
+        None => (spec, None),
+    };
+    let (origin, is_local_branch) = if line.starts_with("branch '") {
+        (&line["branch ".len()..], true)
+    } else if line.starts_with("remote-tracking branch '") {
+        (&line["remote-tracking branch ".len()..], false)
+    } else if line.starts_with("tag '") {
+        (line, false)
+    } else {
+        return None;
+    };
+    let unquoted = |origin: &str| -> String {
+        match origin.len() >= 2 && origin.starts_with('\'') && origin.ends_with('\'') {
+            true => origin[1..origin.len() - 1].to_string(),
+            false => origin.to_string(),
         }
+    };
+    let (origin, is_local_branch) = match src {
+        Some(src) if src != "." && src != origin => (format!("{origin} of {src}"), false),
+        Some(src) => (unquoted(origin), is_local_branch && src == "."),
+        // No ` of ` tail: a description zvcs built itself rather than read out of a
+        // FETCH_HEAD line, named as the local branch or ref it spells.
+        None if line.starts_with("tag ") => (line.to_string(), false),
+        None => (unquoted(origin), is_local_branch),
+    };
+    Some(SpecOrigin {
+        described: spec.to_string(),
+        origin,
+        is_local_branch,
+    })
+}
+
+/// The `handle_line()` origin of one merged head. A `FETCH_HEAD` line that is not
+/// a branch, remote-tracking branch or tag is named by its source: a `HEAD` fetch's
+/// bare `<url>` line (`pulling_head`) and a generic `'<ref>' of <url>` line both
+/// take `origin = src`, unquoted when the whole of it is quoted
+/// (fmt-merge-msg.c:159-199). Operands typed on the command line are described
+/// as [`describe_spec`] does.
+fn shortlog_origin(repo: &gix::Repository, spec: &str, from_fetch_head: bool) -> SpecOrigin {
+    if !from_fetch_head {
+        return describe_spec(repo, spec);
     }
-    if spec.starts_with("tag '") {
-        return Some(SpecOrigin {
-            described: spec.to_string(),
-            origin: spec.to_string(),
-            is_local_branch: false,
-        });
+    if let Some(origin) = described_line(spec) {
+        return origin;
     }
-    None
+    let src = spec.find(" of ").map_or(spec, |at| &spec[at + 4..]);
+    let origin = match src.len() >= 2 && src.starts_with('\'') && src.ends_with('\'') {
+        true => src[1..src.len() - 1].to_string(),
+        false => src.to_string(),
+    };
+    SpecOrigin {
+        described: spec.to_string(),
+        origin,
+        is_local_branch: false,
+    }
 }
 
 /// How one merged ref is named, in the two spellings git needs: the `merge_name()`
@@ -4518,6 +4607,7 @@ fn compose_message(
     repo: &gix::Repository,
     refs: &[String],
     targets: &[ObjectId],
+    from_fetch_head: bool,
     branch: Option<&FullName>,
     local_id: ObjectId,
     opts: &Opts,
@@ -4528,7 +4618,7 @@ fn compose_message(
     // groups by source and kind rather than naming one by one.
     let fetch_head_title = match &opts.message {
         Some(_) => None,
-        None => fetch_head_title(refs),
+        None => fetch_head_title(refs, from_fetch_head),
     };
     let mut msg = match (&opts.message, fetch_head_title, refs.len()) {
         // `-m`/`-F` fill `merge_msg` verbatim (`option_parse_message()` /
@@ -4566,7 +4656,7 @@ fn compose_message(
             .iter()
             .zip(targets.iter())
             .map(|(spec, target)| {
-                let origin = describe_spec(repo, spec).origin;
+                let origin = shortlog_origin(repo, spec, from_fetch_head).origin;
                 (origin.into(), merge_names_line_id(repo, spec, *target))
             })
             .collect::<Vec<(BString, ObjectId)>>();
@@ -4581,7 +4671,7 @@ fn compose_message(
         msg.push_str(&String::from_utf8_lossy(&sigs));
     }
     if opts.log_len != 0 {
-        append_shortlog(repo, refs, targets, local_id, opts, &mut msg)?;
+        append_shortlog(repo, refs, targets, from_fetch_head, local_id, opts, &mut msg)?;
     }
     // A *generated* `merge_msg` carries no trailing newline either:
     // `fmt_merge_msg()` hands `cmd_merge` `Merge branch 'x'` and, under `--log`,
@@ -4610,6 +4700,7 @@ fn append_shortlog(
     repo: &gix::Repository,
     refs: &[String],
     targets: &[ObjectId],
+    from_fetch_head: bool,
     head: ObjectId,
     opts: &Opts,
     out: &mut String,
@@ -4618,7 +4709,7 @@ fn append_shortlog(
     let credit = matches!(edit_wanted(opts), Ok(true));
     complete_line(out);
     for (spec, tip) in refs.iter().zip(targets.iter()) {
-        let origin = describe_spec(repo, spec);
+        let origin = shortlog_origin(repo, spec, from_fetch_head);
         shortlog(repo, &origin, *tip, head, opts, &comment, credit, out)?;
     }
     complete_line(out);

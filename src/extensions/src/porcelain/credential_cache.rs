@@ -189,6 +189,13 @@ pub fn credential_cache(args: &[String]) -> Result<ExitCode> {
         // forget, so git answers 0 without starting one.
         "get" | "erase" => do_cache(&socket_path, action, timeout, false, true),
         "store" => do_cache(&socket_path, action, timeout, true, true),
+        // `announce_capabilities()` (builtin/credential-cache.c:117-122): the cache
+        // stores `authtype` credentials, so only that capability is announced, after
+        // `credential_announce_capabilities()`'s version line.
+        "capability" => {
+            print!("version 0\ncapability authtype\n");
+            Ok(ExitCode::SUCCESS)
+        }
         // "ignore unknown operation"
         _ => Ok(ExitCode::SUCCESS),
     }

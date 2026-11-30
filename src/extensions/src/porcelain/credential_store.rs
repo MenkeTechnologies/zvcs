@@ -38,10 +38,8 @@ use std::process::ExitCode;
 ///     bad/absent action (both 129), `fatal: unable to read credential` (128),
 ///     `fatal: credential url cannot be parsed: <url>` (128), and 0 for every
 ///     successful operation including "no match" and an unrecognized action.
-///
-/// Not implemented: the `credentialstore.locktimeoutms` config knob — the lock
-/// timeout is upstream's 1000 ms default, since reading it would mean opening a
-/// repository this command otherwise never needs.
+///   * `credentialstore.lockTimeoutMS` bounds the wait for `<file>.lock`
+///     (default 1000 ms), read the way `repo_config_get_int()` reads it.
 pub fn credential_store(args: &[String]) -> Result<ExitCode> {
     let parsed = match parse_args(args) {
         Ok(p) => p,
@@ -482,6 +480,13 @@ fn store_credential(files: &[PathBuf], c: &Credential) -> Result<()> {
 /// `erase`: drop matching entries from every existing file. The password is part
 /// of the match, so an outdated password never erases a current entry.
 fn remove_credential(files: &[PathBuf], c: &Credential) -> Result<()> {
+    // "Sanity check that we actually have something to match against. The
+    // input we get is a restrictive pattern, so technically a blank credential
+    // means "erase everything". But it is too easy to accidentally send this,
+    // since it is equivalent to empty input." (credential-store.c:131-141)
+    if c.protocol.is_none() && c.host.is_none() && c.path.is_none() && c.username.is_none() {
+        return Ok(());
+    }
     for file in files {
         if file.exists() {
             rewrite_credential_file(file, c, None, true)?;
@@ -535,30 +540,21 @@ fn lock_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Take the `<file>.lock` exclusively, retrying for upstream's default 1000 ms.
-/// The file is created 0600 — upstream gets the same via its `umask(077)`.
+/// `hold_lock_file_for_update_timeout(&credential_lock, fn, 0, timeout_ms)`
+/// (credential-store.c:56-60), `timeout_ms` being `credentialstore.locktimeoutms`
+/// (default 1000). The lock is created 0600, as `umask(077)` leaves git's.
 fn acquire_lock(lock: &Path) -> Result<std::fs::File> {
-    const TIMEOUT_MS: u64 = 1000;
-    let mut waited = 0;
-    loop {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(lock) {
-            Ok(f) => return Ok(f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && waited < TIMEOUT_MS => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                waited += 10;
-            }
-            Err(e) => crate::git_fatal!(
-                "unable to get credential storage lock in {TIMEOUT_MS} ms: {}",
-                errno(&e)
-            ),
-        }
+    let repo = crate::setup::discover().ok();
+    let timeout_ms = match crate::config::config_int_gently(repo.as_ref(), "credentialstore.locktimeoutms") {
+        Ok(value) => value.unwrap_or(1000),
+        Err(message) => crate::git_fatal!("{message}"),
+    };
+    match crate::config_store::lock_file_timeout(lock, timeout_ms, 0o600) {
+        Ok(file) => Ok(file),
+        Err(e) => crate::git_fatal!(
+            "unable to get credential storage lock in {timeout_ms} ms: {}",
+            errno(&e)
+        ),
     }
 }
 

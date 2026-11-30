@@ -73,6 +73,15 @@
 //!     same startup failures produce an empty stderr and exit 1 instead of
 //!     `fatal:` and exit 128. `--log-destination=none` does *not* swap the
 //!     routine; only `syslog` does. Last `--syslog`/`--log-destination=` wins.
+//!     The same holds for the `die()`s of a request: a short or malformed
+//!     request packet, `Invalid request`, and a `host=` value `parse_host_and_port()`
+//!     refuses.
+//!   * `--interpolated-path=`: once a request carried a `host=` attribute, `%H`
+//!     and `%P` are its host and port (sanitized), `%CH` and `%IP` what
+//!     `getaddrinfo()` resolves that host to, and `%D` the requested path.
+//!   * `--access-hook=`: run through the shell with the service, path, host,
+//!     canonical host, address and port; a failing hook's first output line is
+//!     the refusal.
 //!
 //! The syslog text itself is not reproduced — there is no syslog binding in the
 //! vendored crates. stdout, stderr and the exit code match; the syslog record
@@ -82,11 +91,7 @@
 //!
 //!   1. **`--detach`.** Daemonising is a fork/setsid/redirect sequence with no
 //!      substrate in gitoxide.
-//!   2. **`--interpolated-path=` and `--access-hook=`.** `%CH` and `%IP` expand
-//!      to the canonical hostname and IP address of the accepted connection,
-//!      and the hook is handed the same; neither exists without a connection to
-//!      resolve, so a request that would use one bails.
-//!   3. **`--user=`/`--group=` privilege drop.** `getpwnam(3)`/`getgrnam(3)`
+//!   2. **`--user=`/`--group=` privilege drop.** `getpwnam(3)`/`getgrnam(3)`
 //!      are not called: they are POSIX identity lookups that only the listening
 //!      daemon performs, and `--inetd` refuses `--user` before reaching them.
 //!      The lookup cannot be faked from `/etc/passwd` either —
@@ -454,6 +459,8 @@ pub fn daemon(args: &[String]) -> Result<ExitCode> {
     // Past this point git either services one request from stdin (--inetd /
     // --serve) or enters the accept loop.
     if o.inetd {
+        // `execute()` runs under the destination resolved above.
+        o.log_dest = log_dest;
         return execute(&o);
     }
     // `if (detach) { if (daemonize()) die(...) }` — before the sockets, so a
@@ -953,10 +960,9 @@ fn execute(o: &Opts) -> Result<ExitCode> {
     // SAFETY: as above.
     unsafe { libc::alarm(0) };
     let (line, pktlen) = match request_packet {
-        Some(request) => request,
-        // A read error is git's `packet_read()` dying; there is no request to
-        // answer either way.
-        None => return Ok(ExitCode::from(255)),
+        Ok(request) => request,
+        // `packet_read()` dying, through whichever die routine is installed.
+        Err(msg) => return Ok(die_after_setup(o, &msg)),
     };
 
     // `len = strlen(line)`: the request line ends at the first NUL, and the
@@ -967,8 +973,8 @@ fn execute(o: &Opts) -> Result<ExitCode> {
     if request.last() == Some(&b'\n') {
         request = &request[..request.len() - 1];
     }
-    let saw_extended_args = len != pktlen;
     let request = String::from_utf8_lossy(request).into_owned();
+    let mut hi = HostInfo::default();
 
     // ```c
     // if (len != pktlen)
@@ -979,8 +985,8 @@ fn execute(o: &Opts) -> Result<ExitCode> {
     // `GIT_PROTOCOL` value the service is run with, which is how a v2 client
     // negotiates over `git://` — without it `upload-pack` answers a v2 request
     // with the v0 advertisement.
-    let git_protocol = if saw_extended_args {
-        match parse_extra_args(&line[len + 1..pktlen], o) {
+    let git_protocol = if len != pktlen {
+        match parse_extra_args(&line[len + 1..pktlen], o, &mut hi) {
             Ok(v) => v,
             Err(code) => return Ok(code),
         }
@@ -998,7 +1004,7 @@ fn execute(o: &Opts) -> Result<ExitCode> {
         let Some(dir) = rest.strip_prefix(' ') else {
             continue;
         };
-        return run_service(o, index, dir, saw_extended_args, git_protocol.as_deref());
+        return run_service(o, index, dir, &hi, git_protocol.as_deref());
     }
 
     // `logerror("Protocol error: '%s'", line)` and `return -1`: no packet is
@@ -1006,28 +1012,62 @@ fn execute(o: &Opts) -> Result<ExitCode> {
     Ok(ExitCode::from(255))
 }
 
-/// One pkt-line off stdin, as `packet_read(0, …, 0)` reads it.
+/// One pkt-line off stdin, as `packet_read(0, …, sizeof(packet_buffer), 0)`
+/// reads it (pkt-line.c:400-480): the payload and its length, a flush, delim or
+/// response-end packet reading back as an empty payload, which is what makes a
+/// client that connected and left a protocol error rather than a request.
 ///
-/// Returns the payload and its length. A flush packet reads back as an empty
-/// payload, which is what makes a client that connected and left a protocol
-/// error rather than a request.
-fn read_request_packet() -> Option<(Vec<u8>, usize)> {
+/// The read is unbuffered, byte-exact, as `read_in_full()` on fd 0 is: whatever
+/// follows the request on stdin belongs to the service child that inherits it.
+/// `Err` is the `die()` text: `the remote end hung up unexpectedly` for a short
+/// read, and the two `protocol error:` refusals.
+fn read_request_packet() -> std::result::Result<(Vec<u8>, usize), String> {
     use std::io::Read;
+    use std::os::fd::FromRawFd;
 
+    // fd 0 itself, not `std::io::stdin()`, whose buffer would swallow the bytes
+    // after the request that the service is to read.
+    let mut stdin = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
+    let hung_up = || "the remote end hung up unexpectedly".to_string();
     let mut header = [0u8; 4];
-    let mut stdin = std::io::stdin().lock();
-    stdin.read_exact(&mut header).ok()?;
-    let size = usize::from_str_radix(std::str::from_utf8(&header).ok()?, 16).ok()?;
-    if size == 0 {
-        return Some((Vec::new(), 0));
+    stdin.read_exact(&mut header).map_err(|_| hung_up())?;
+    // `packet_length()`: four hex digits, each through `hexval()`.
+    let len = match header.iter().all(u8::is_ascii_hexdigit) {
+        true => usize::from_str_radix(std::str::from_utf8(&header).expect("hex digits"), 16).expect("hex digits"),
+        false => {
+            return Err(format!(
+                "protocol error: bad line length character: {}",
+                String::from_utf8_lossy(&header)
+            ))
+        }
+    };
+    match len {
+        0..=2 => return Ok((Vec::new(), 0)),
+        3 => return Err("protocol error: bad line length 3".into()),
+        _ => {}
     }
-    if size < 4 {
-        return None;
+    // `if ((unsigned)len >= size)`, `size` being `LARGE_PACKET_MAX`.
+    let len = len - 4;
+    if len >= 65520 {
+        return Err(format!("protocol error: bad line length {len}"));
     }
-    let mut payload = vec![0u8; size - 4];
-    stdin.read_exact(&mut payload).ok()?;
-    Some((payload.clone(), payload.len()))
+    let mut payload = vec![0u8; len];
+    stdin.read_exact(&mut payload).map_err(|_| hung_up())?;
+    Ok((payload, len))
 }
+
+/// A `die()` once `cmd_main` has set up logging (daemon.c:1427-1458): under the
+/// syslog destination `daemon_die` logs it and exits 1, otherwise it is git's
+/// default `die()`, exit 128, whose `fatal:` line only the stderr destination
+/// leaves visible — `none` has pointed stderr at `/dev/null`.
+fn die_after_setup(o: &Opts, msg: &str) -> ExitCode {
+    match o.log_dest {
+        LogDest::Syslog => ExitCode::from(1),
+        LogDest::Stderr => die(msg),
+        _ => ExitCode::from(128),
+    }
+}
+
 
 /// `parse_extra_args()` (daemon.c:638) over the bytes behind the request line's
 /// NUL, returning the `GIT_PROTOCOL` value it builds.
@@ -1050,9 +1090,12 @@ fn read_request_packet() -> Option<(Vec<u8>, usize)> {
 /// with `:`, so `\0version=2\0` — the block a v2 client sends behind an empty
 /// second NUL — arrives as `GIT_PROTOCOL=version=2`.
 ///
-/// The hostname itself is only logged and used by `--interpolated-path=`, which
-/// is not ported, so it is parsed for its length and dropped.
-fn parse_extra_args(extra: &[u8], o: &Opts) -> std::result::Result<Option<String>, ExitCode> {
+/// The host name and port land in `hi`, which `--interpolated-path=` expands.
+fn parse_extra_args(
+    extra: &[u8],
+    o: &Opts,
+    hi: &mut HostInfo,
+) -> std::result::Result<Option<String>, ExitCode> {
     /// One NUL-terminated block, and what is left after it. A block with no NUL
     /// runs to the end, as C's `strlen` over a buffer git NUL-terminates does.
     fn split_block(buf: &[u8]) -> (&[u8], &[u8]) {
@@ -1063,20 +1106,31 @@ fn parse_extra_args(extra: &[u8], o: &Opts) -> std::result::Result<Option<String
     }
 
     let mut rest = extra;
-    // `if (extra_args < end && *extra_args)` — an empty first block is not a
-    // host attribute and is left for the loop below.
+    // `parse_host_arg()` (daemon.c:590-621): `if (extra_args < end &&
+    // *extra_args)` — an empty first block is not a host attribute and is left
+    // for the loop below; a non-empty one is what `--interpolated-path=` waits for.
     if rest.first().is_some_and(|b| *b != 0) {
+        hi.saw_extended_args = true;
         if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"host=") {
-            rest = split_block(rest).1;
+            let (val, after) = split_block(&rest[5..]);
+            if !val.is_empty() {
+                let val = String::from_utf8_lossy(val).into_owned();
+                let (host, port) = match parse_host_and_port(&val) {
+                    Ok(parts) => parts,
+                    Err(msg) => return Err(die_after_setup(o, msg)),
+                };
+                if let Some(port) = port {
+                    hi.tcp_port = sanitize_client(port);
+                }
+                hi.hostname = canonicalize_client(host);
+            }
+            rest = after;
         }
         // `if (extra_args < end && *extra_args) die("Invalid request");` — a
         // first block that is not `host=`, or a second block crowding straight
         // up against it, is refused before any service runs.
         if rest.first().is_some_and(|b| *b != 0) {
-            return Err(die_maybe_quiet(
-                "Invalid request",
-                o.log_dest == LogDest::Syslog,
-            ));
+            return Err(die_after_setup(o, "Invalid request"));
         }
     }
 
@@ -1094,6 +1148,152 @@ fn parse_extra_args(extra: &[u8], o: &Opts) -> std::result::Result<Option<String
     }
     Ok((!protocol.is_empty()).then_some(protocol))
 }
+
+/// `struct hostinfo` (daemon.c:66-79): what the request's `host=` attribute
+/// said, and the canonical name and address `lookup_hostname()` resolves from it
+/// the first time `--interpolated-path=` asks for `%CH` or `%IP`.
+#[derive(Default)]
+struct HostInfo {
+    hostname: String,
+    tcp_port: String,
+    saw_extended_args: bool,
+    lookup: std::cell::OnceCell<(String, String)>,
+}
+
+impl HostInfo {
+    /// `lookup_hostname()` (daemon.c:663-726): `getaddrinfo()` with
+    /// `AI_CANONNAME` on the client's host name, the first answer's address
+    /// through `inet_ntop()`, and its canonical name (or that address, when there
+    /// is none) through `sanitize_client()`. A name that does not resolve leaves
+    /// both empty. Returns `(canon_hostname, ip_address)`.
+    fn lookup(&self) -> &(String, String) {
+        self.lookup.get_or_init(|| {
+            let Ok(name) = std::ffi::CString::new(self.hostname.as_bytes()) else {
+                return Default::default();
+            };
+            if self.hostname.is_empty() {
+                return Default::default();
+            }
+            // SAFETY: a zeroed `addrinfo` is the C `memset(&hints, 0, …)`, and the
+            // list `getaddrinfo()` returns is only read before `freeaddrinfo()`.
+            unsafe {
+                let mut hints: libc::addrinfo = std::mem::zeroed();
+                hints.ai_flags = libc::AI_CANONNAME;
+                let mut ai: *mut libc::addrinfo = std::ptr::null_mut();
+                if libc::getaddrinfo(name.as_ptr(), std::ptr::null(), &hints, &mut ai) != 0 || ai.is_null() {
+                    return Default::default();
+                }
+                // `inet_ntop()` of the address, whose textual form is what
+                // `std::net` prints: the dotted quad, and RFC 5952 for IPv6.
+                let ip = match (*ai).ai_family {
+                    libc::AF_INET => {
+                        let sa = &*((*ai).ai_addr as *const libc::sockaddr_in);
+                        std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)).to_string()
+                    }
+                    libc::AF_INET6 => {
+                        let sa6 = &*((*ai).ai_addr as *const libc::sockaddr_in6);
+                        std::net::Ipv6Addr::from(sa6.sin6_addr.s6_addr).to_string()
+                    }
+                    family => {
+                        libc::freeaddrinfo(ai);
+                        // `die("unexpected address family: %d", ai->ai_family)`.
+                        eprintln!("fatal: unexpected address family: {family}");
+                        crate::hosted::exit(128);
+                    }
+                };
+                let canon = match (*ai).ai_canonname.is_null() {
+                    false => sanitize_client(&std::ffi::CStr::from_ptr((*ai).ai_canonname).to_string_lossy()),
+                    true => ip.clone(),
+                };
+                libc::freeaddrinfo(ai);
+                (canon, ip)
+            }
+        })
+    }
+}
+
+/// `parse_host_and_port()` (daemon.c:527-552): `[<host>]` with an optional
+/// `:<port>` after the bracket, or `<host>` split at its last colon. `Err` is
+/// the `die()` text.
+fn parse_host_and_port(hostport: &str) -> std::result::Result<(&str, Option<&str>), &'static str> {
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err("Invalid request ('[' without ']')");
+        };
+        let after = &bracketed[end + 1..];
+        return match after.strip_prefix(':') {
+            _ if after.is_empty() => Ok((&bracketed[..end], None)),
+            Some(port) => Ok((&bracketed[..end], Some(port))),
+            None => Err("Garbage after end of host part"),
+        };
+    }
+    Ok(match hostport.rfind(':') {
+        Some(colon) => (&hostport[..colon], Some(&hostport[colon + 1..])),
+        None => (hostport, None),
+    })
+}
+
+/// `sanitize_client()` (daemon.c:560-572): drop directory separators, any dot
+/// that would start the value or follow another dot, and trailing dots, so a
+/// client cannot climb out of an interpolated path.
+fn sanitize_client(input: &str) -> String {
+    let mut out = String::new();
+    for c in input.chars() {
+        if c == '/' {
+            continue;
+        }
+        if c == '.' && (out.is_empty() || out.ends_with('.')) {
+            continue;
+        }
+        out.push(c);
+    }
+    while out.ends_with('.') {
+        out.pop();
+    }
+    out
+}
+
+/// `canonicalize_client()` (daemon.c:578-582): [`sanitize_client`], lower-cased.
+fn canonicalize_client(input: &str) -> String {
+    sanitize_client(input).to_ascii_lowercase()
+}
+
+/// `path_ok()`'s `--interpolated-path=` expansion (daemon.c:200-217): `%H`,
+/// `%CH`, `%IP`, `%P` and `%D` from the request, `%%` a percent sign, and any
+/// other `%` kept as it is.
+fn interpolate_path(format: &str, hi: &HostInfo, directory: &str) -> String {
+    let mut out = String::new();
+    let mut format = format;
+    // `strbuf_expand_step()`: copy up to the next `%`, and stop at the end.
+    while let Some(percent) = format.find('%') {
+        out.push_str(&format[..percent]);
+        format = &format[percent + 1..];
+        if let Some(rest) = format.strip_prefix('%') {
+            out.push('%');
+            format = rest;
+        } else if let Some(rest) = format.strip_prefix('H') {
+            out.push_str(&hi.hostname);
+            format = rest;
+        } else if let Some(rest) = format.strip_prefix("CH") {
+            out.push_str(&hi.lookup().0);
+            format = rest;
+        } else if let Some(rest) = format.strip_prefix("IP") {
+            out.push_str(&hi.lookup().1);
+            format = rest;
+        } else if let Some(rest) = format.strip_prefix('P') {
+            out.push_str(&hi.tcp_port);
+            format = rest;
+        } else if let Some(rest) = format.strip_prefix('D') {
+            out.push_str(directory);
+            format = rest;
+        } else {
+            out.push('%');
+        }
+    }
+    out.push_str(format);
+    out
+}
+
 
 /// `run_service()` (daemon.c:367), up to the point where the service itself
 /// would run.
@@ -1114,7 +1314,7 @@ fn run_service(
     o: &Opts,
     index: usize,
     dir: &str,
-    saw_extended_args: bool,
+    hi: &HostInfo,
     git_protocol: Option<&str>,
 ) -> Result<ExitCode> {
     let mut enabled = o.enabled[index];
@@ -1126,7 +1326,7 @@ fn run_service(
         return Ok(daemon_error(o, dir, "service not enabled"));
     }
 
-    let Some(_path) = path_ok(o, dir, saw_extended_args)? else {
+    let Some(path) = path_ok(o, dir, hi)? else {
         return Ok(daemon_error(o, dir, "no such repository"));
     };
 
@@ -1154,11 +1354,12 @@ fn run_service(
         return Ok(daemon_error(o, dir, "service not enabled"));
     }
 
+    // "Optionally, a hook can choose to deny access to the repository
+    // depending on the phase of the moon." (daemon.c:415-420)
     if let Some(hook) = &o.access_hook {
-        bail!(
-            "--access-hook={hook:?} is not ported: it runs per accepted request, and the request \
-             itself is only answered as far as the refusals above (see the module docs)"
-        );
+        if let Some(code) = run_access_hook(o, hook, index, dir, &path, hi) {
+            return Ok(code);
+        }
     }
 
     // `return service->fn(env);` (daemon.c:441). Each of the three is one
@@ -1251,6 +1452,60 @@ fn run_service_command(
     Ok(ExitCode::from(code as u8))
 }
 
+/// `run_access_hook()` (daemon.c:311-366): the hook runs through the shell with
+/// the service name, the validated path, the host name, its canonical name and
+/// address, and the port; no stdin, no stderr. A hook that fails to start, or
+/// exits non-zero, refuses the request with the first line of what it printed
+/// (left-trimmed), or `service rejected` when it printed nothing. `None` lets
+/// the request through.
+fn run_access_hook(
+    o: &Opts,
+    hook: &str,
+    index: usize,
+    dir: &str,
+    path: &str,
+    hi: &HostInfo,
+) -> Option<ExitCode> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let (canon, ip) = hi.lookup();
+    let args = [SERVICES[index], path, &hi.hostname, canon, ip, &hi.tcp_port];
+    let mut child = crate::external::prepare_shell_cmd_str(hook, args);
+    child.stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+    let mut buf = Vec::new();
+    match child.spawn() {
+        Ok(mut child) => {
+            let mut seen_errors = false;
+            if let Some(mut out) = child.stdout.take() {
+                if out.read_to_end(&mut buf).is_err() {
+                    logerror(&format!("failed to read from pipe to daemon access hook '{hook}'"), o.log_dest);
+                    buf.clear();
+                    seen_errors = true;
+                }
+            }
+            if !child.wait().is_ok_and(|status| status.success()) {
+                seen_errors = true;
+            }
+            if !seen_errors {
+                return None;
+            }
+        }
+        Err(_) => logerror(&format!("daemon access hook '{hook}' failed to start"), o.log_dest),
+    }
+    // `error_return:` — `strbuf_ltrim()`, then the first line.
+    let start = buf.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(buf.len());
+    let mut msg = &buf[start..];
+    if let Some(eol) = msg.iter().position(|b| *b == b'\n') {
+        msg = &msg[..eol];
+    }
+    let msg = match msg.is_empty() {
+        true => "service rejected".to_string(),
+        false => String::from_utf8_lossy(msg).into_owned(),
+    };
+    Some(daemon_error(o, dir, &msg))
+}
+
 /// `daemon_error()` (daemon.c:301): one `ERR` pkt-line on stdout, exit 255.
 fn daemon_error(o: &Opts, dir: &str, msg: &str) -> ExitCode {
     use std::io::Write;
@@ -1273,7 +1528,7 @@ fn daemon_error(o: &Opts, dir: &str, msg: &str) -> ExitCode {
 /// `enter_repo()` chdirs into whatever it settles on, which is what makes the
 /// `git-daemon-export-ok` test and the `daemon.*` config read in
 /// [`run_service`] relative lookups.
-fn path_ok(o: &Opts, directory: &str, saw_extended_args: bool) -> Result<Option<String>> {
+fn path_ok(o: &Opts, directory: &str, hi: &HostInfo) -> Result<Option<String>> {
     // `if (daemon_avoid_alias(dir)) return NULL` — the request must be absolute
     // or a `~` path, and may not contain `//`, `/./` or `/../`.
     if daemon_avoid_alias(directory) {
@@ -1296,11 +1551,16 @@ fn path_ok(o: &Opts, directory: &str, saw_extended_args: bool) -> Result<Option<
                 &directory[namlen..]
             );
         }
-    } else if o.interpolated_path.is_some() && saw_extended_args {
-        bail!(
-            "--interpolated-path= is not ported: %CH and %IP expand to the canonical hostname and \
-             IP address of the accepted connection, which this port has no connection to resolve"
-        );
+    } else if let (Some(format), true) = (&o.interpolated_path, hi.saw_extended_args) {
+        // `if (*dir != '/')`: "Allow only absolute".
+        if !directory.starts_with('/') {
+            return Ok(None);
+        }
+        dir = interpolate_path(format, hi, directory);
+        // `if (rlen >= sizeof(interp_path))`, `interp_path` being `PATH_MAX` long.
+        if dir.len() >= libc::PATH_MAX as usize {
+            return Ok(None);
+        }
     } else if let Some(base) = &o.base_path {
         // `if (*dir != '/') return NULL` — only absolute virtual paths may be
         // prefixed with the base path.

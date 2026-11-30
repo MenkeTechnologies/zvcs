@@ -3763,7 +3763,7 @@ fn append_normalized_escapes(buf: &mut Vec<u8>, from: &[u8], esc_ok: &str) -> Op
 /// A normalized URL and the offsets of its parts — git's `struct url_info`,
 /// filled in by [`url_normalize`].
 #[derive(Default)]
-struct UrlInfo {
+pub(crate) struct UrlInfo {
     url: Vec<u8>,
     scheme_len: usize,
     user_off: usize,
@@ -3787,7 +3787,7 @@ struct UrlInfo {
 ///
 /// The `Err` is git's own message, which `cmd_config_get_urlmatch()` prints
 /// verbatim, so the failures are named exactly as git names them.
-fn url_normalize(url: &str, allow_globs: bool) -> std::result::Result<UrlInfo, &'static str> {
+pub(crate) fn url_normalize(url: &str, allow_globs: bool) -> std::result::Result<UrlInfo, &'static str> {
     let src = url.as_bytes();
     let mut info = UrlInfo::default();
     let norm = &mut info.url;
@@ -4023,7 +4023,7 @@ fn url_match_prefix(url: &[u8], prefix: &[u8]) -> usize {
 /// (urlmatch.c:671-681): the longer matched host first, then the longer matched
 /// path, and only then a pattern that named a user over one that did not.
 #[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct UrlMatch {
+pub(crate) struct UrlMatch {
     hostmatch_len: usize,
     pathmatch_len: usize,
     user_matched: bool,
@@ -4033,7 +4033,7 @@ struct UrlMatch {
 /// and port are the URL's and its path is the URL's or a prefix of it at a `/`
 /// boundary. A user name in the pattern must match exactly; one in the URL alone
 /// does not stop a pattern without one from matching.
-fn match_urls(url: &UrlInfo, pattern: &UrlInfo) -> Option<UrlMatch> {
+pub(crate) fn match_urls(url: &UrlInfo, pattern: &UrlInfo) -> Option<UrlMatch> {
     if pattern.scheme_len != url.scheme_len
         || url.url[..url.scheme_len] != pattern.url[..pattern.scheme_len]
     {

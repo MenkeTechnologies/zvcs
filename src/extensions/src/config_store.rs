@@ -1212,6 +1212,53 @@ fn config_lock_timeout_ms() -> i64 {
 const INITIAL_BACKOFF_MS: i64 = 1;
 const BACKOFF_MAX_MULTIPLIER: i64 = 1000;
 
+/// `lock_file_timeout()` (lockfile.c:206-253) over `lock_file()` (lockfile.c:168-190):
+/// create `lock_path` exclusively with `mode` (before the umask), retrying only on
+/// `EEXIST`; any other errno fails at once. The backoff is quadratic in milliseconds,
+/// jittered to 0.75-1.25 of the step by `rand()` seeded with the pid; a zero timeout
+/// tries once and a negative one retries forever.
+pub(crate) fn lock_file_timeout(lock_path: &Path, timeout_ms: i64, mode: u32) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_file = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(lock_path)
+    };
+    if timeout_ms == 0 {
+        return lock_file();
+    }
+    // `random_initialized`: seeded once per process, with the pid.
+    static SEEDED: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `srand()`/`rand()` take and return plain integers; this is the
+    // same libc generator lockfile.c uses.
+    SEEDED.call_once(|| unsafe { libc::srand(std::process::id()) });
+    let mut remaining_ms = timeout_ms;
+    let (mut n, mut multiplier) = (1i64, 1i64);
+    loop {
+        match lock_file() {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            Err(err) if timeout_ms > 0 && remaining_ms <= 0 => return Err(err),
+            Err(_) => {}
+        }
+        let backoff_ms = multiplier * INITIAL_BACKOFF_MS;
+        // SAFETY: see above.
+        let jitter = i64::from(unsafe { libc::rand() } % 500);
+        let wait_ms = (750 + jitter) * backoff_ms / 1000;
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
+        remaining_ms -= wait_ms;
+        multiplier += 2 * n + 1;
+        if multiplier > BACKOFF_MAX_MULTIPLIER {
+            multiplier = BACKOFF_MAX_MULTIPLIER;
+        } else {
+            n += 1;
+        }
+    }
+}
+
 /// A held `<file>.lock`: `struct lock_file` between `hold_lock_file_for_update()` and
 /// `commit_lock_file()`. Dropping it uncommitted is `rollback_lock_file()`.
 struct ConfigLock {
@@ -1233,48 +1280,12 @@ impl ConfigLock {
         let mut lock_path = target.as_os_str().to_owned();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
-        let lock_file = || {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-        };
-        let held = |file| ConfigLock {
-            lock_path: lock_path.clone(),
+        let file = lock_file_timeout(&lock_path, timeout_ms, 0o666)?;
+        Ok(ConfigLock {
+            lock_path,
             target: target.to_owned(),
             file: Some(file),
-        };
-        if timeout_ms == 0 {
-            return lock_file().map(held);
-        }
-        // `random_initialized`: seeded once per process, with the pid.
-        static SEEDED: std::sync::Once = std::sync::Once::new();
-        // SAFETY: `srand()`/`rand()` take and return plain integers; this is the
-        // same libc generator lockfile.c uses.
-        SEEDED.call_once(|| unsafe { libc::srand(std::process::id()) });
-        let mut remaining_ms = timeout_ms;
-        let (mut n, mut multiplier) = (1i64, 1i64);
-        loop {
-            match lock_file() {
-                Ok(file) => return Ok(held(file)),
-                Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
-                Err(err) if timeout_ms > 0 && remaining_ms <= 0 => return Err(err),
-                Err(_) => {}
-            }
-            let backoff_ms = multiplier * INITIAL_BACKOFF_MS;
-            // SAFETY: see above.
-            let jitter = i64::from(unsafe { libc::rand() } % 500);
-            let wait_ms = (750 + jitter) * backoff_ms / 1000;
-            std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
-            remaining_ms -= wait_ms;
-            multiplier += 2 * n + 1;
-            if multiplier > BACKOFF_MAX_MULTIPLIER {
-                multiplier = BACKOFF_MAX_MULTIPLIER;
-            } else {
-                n += 1;
-            }
-        }
+        })
     }
 
     /// Write `bytes` into the lock and `commit_lock_file()` it over the target,

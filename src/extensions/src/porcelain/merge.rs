@@ -1450,6 +1450,11 @@ fn merge_with_strategies(
     if let Some(refusal) = ctx.committer_refusal {
         return Ok(refusal.die());
     }
+    // `save_state()` opens with a refresh of its own in the merge process, written back
+    // when it moved stat data or an entry is racily clean (builtin/merge.c:350-354), so a
+    // racily clean entry hashed under an unparsable `core.bigFileThreshold` dies here, in
+    // the parent, before any `stash create` child runs.
+    super::status::refresh_and_update_index_if_able(repo, false)?;
     // Without `--autostash`, `save_state()`'s `stash create` child dies in
     // `check_changes_tracked_files()` (builtin/stash.c:1264), and the parent
     // follows with `die(_("stash failed"))` (builtin/merge.c:365-366).

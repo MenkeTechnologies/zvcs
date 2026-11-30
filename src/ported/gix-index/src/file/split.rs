@@ -134,6 +134,42 @@ impl File {
         options: write::Options,
         after_new_shared: &mut dyn FnMut(gix_hash::ObjectId) -> std::io::Result<()>,
     ) -> Result<Option<gix_hash::ObjectId>, Error> {
+        self.write_locked_into(held, git_dir, request, max_percent_split_change, options, after_new_shared, true)
+            .map(|(shared, _)| shared)
+    }
+
+    /// [`write_locked_holding()`](File::write_locked_holding()) without `COMMIT_LOCK`:
+    /// `write_locked_index(istate, lock, 0)` writes the index into its lock and only closes
+    /// it (read-cache.c:3161-3164), so the index on disk is unchanged until the caller
+    /// commits the returned lock, and dropping it rolls the write back. This is how
+    /// `prepare_index()` stages a partial commit's paths into the real index ahead of the
+    /// commit (builtin/commit.c:534-539) and renames it into place only from
+    /// `commit_index_files()` (:242).
+    pub fn write_locked_holding_uncommitted(
+        &mut self,
+        held: Option<gix_lock::File>,
+        git_dir: &Path,
+        request: Request,
+        max_percent_split_change: Option<u32>,
+        options: write::Options,
+        after_new_shared: &mut dyn FnMut(gix_hash::ObjectId) -> std::io::Result<()>,
+    ) -> Result<(Option<gix_hash::ObjectId>, gix_lock::File), Error> {
+        let (shared, lock) =
+            self.write_locked_into(held, git_dir, request, max_percent_split_change, options, after_new_shared, false)?;
+        Ok((shared, lock.expect("an uncommitted write hands its lock back")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_locked_into(
+        &mut self,
+        held: Option<gix_lock::File>,
+        git_dir: &Path,
+        request: Request,
+        max_percent_split_change: Option<u32>,
+        options: write::Options,
+        after_new_shared: &mut dyn FnMut(gix_hash::ObjectId) -> std::io::Result<()>,
+        commit: bool,
+    ) -> Result<(Option<gix_hash::ObjectId>, Option<gix_lock::File>), Error> {
         // Against the full entry list, before `prepare_to_write_split_index()` narrows it to
         // the split half below.
         self.state.invalidate_untracked_for_changed_entries();
@@ -141,12 +177,12 @@ impl File {
             // `~WRITE_SPLIT_INDEX_EXTENSION`: the shared half stays on disk — git never
             // unlinks it here — but nothing points at it any more.
             self.state.remove_split_index();
-            self.write_reconciled_holding(held, options)?;
-            return Ok(None);
+            let lock = self.write_reconciled_into_lock(held, options, commit)?;
+            return Ok((None, lock));
         }
         if self.state.split_index().is_none() && request != Request::NewShared {
-            self.write_reconciled_holding(held, options)?;
-            return Ok(None);
+            let lock = self.write_reconciled_into_lock(held, options, commit)?;
+            return Ok((None, lock));
         }
 
         // `if (too_many_not_shared_entries(istate)) istate->cache_changed |= SPLIT_INDEX_ORDERED;`
@@ -189,9 +225,9 @@ impl File {
         };
 
         let saved = prepare_to_write_split_index(self);
-        let result = self.write_reconciled_holding(held, options);
+        let result = self.write_reconciled_into_lock(held, options, commit);
         finish_writing_split_index(self, saved);
-        result?;
+        let lock = result?;
         // "Freshen the shared index only if the split-index was written" (read-cache.c:3394-3400):
         // a split half written against an existing base touches that base. git warns
         // "could not freshen shared index" when the `utime()` fails; this crate does not print.
@@ -200,7 +236,7 @@ impl File {
                 let _ = crate::extension::link::freshen(&shared_index_path(git_dir, base));
             }
         }
-        Ok(shared_id)
+        Ok((shared_id, lock))
     }
 
     /// Split this index in two under `git_dir` and write both halves —

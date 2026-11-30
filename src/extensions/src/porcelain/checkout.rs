@@ -3627,6 +3627,10 @@ pub(super) fn switch_gate(
     // see — a change only `verify_uptodate()` looks at, under a `CE_SKIP_WORKTREE` entry —
     // there is no stash, and the second `merge_working_tree()` (builtin/checkout.c:1230-1231)
     // refuses again with the porcelain messages the first run kept quiet.
+    //
+    // It opens with a refresh, written back when it moved stat data or an entry is racily
+    // clean (sequencer.c:4736-4740).
+    super::status::refresh_and_update_index_if_able(repo, false)?;
     let (unstaged, staged, _) = super::rebase::dirty_state(repo)?;
     if !unstaged && !staged {
         return refuse(&clobber);
@@ -3770,83 +3774,62 @@ pub(super) enum Moved {
 /// The second half of [`switch_gate`]'s `-m`: re-apply the stashed local changes
 /// on top of the tree that was just checked out.
 ///
-/// The three sides are the stash's own base (the tree `HEAD` held when it was
-/// made), *ours* (the tree just checked out) and *theirs* (the stashed
-/// worktree). A clean re-apply leaves the changes **unstaged** — the index goes
-/// back to the target tree — and says `Applied autostash.`; a conflicting one
-/// keeps the conflicted index, hands the snapshot to `refs/stash` so the wording
-/// about `git stash pop` is true, and still lets the switch stand. Returns
-/// whether the re-apply conflicted.
+/// The `git stash apply` child merges the stash onto the index the switch left: a
+/// clean re-apply leaves the changes **unstaged** and says `Applied autostash.`; a
+/// conflicting one keeps the conflicted index, hands the snapshot to `refs/stash` so
+/// the wording about `git stash pop` is true, and still lets the switch stand.
+/// Returns whether the re-apply conflicted.
 pub(super) fn apply_switch_autostash(
     repo: &gix::Repository,
     stash: ObjectId,
-    ours_tree: ObjectId,
+    _ours_tree: ObjectId,
     opt: MergeOpt<'_>,
     base_label: Option<&str>,
 ) -> Result<bool> {
-    // A `git stash apply` child that dies on its configuration is `STASH_APPLY_ERROR`:
-    // the snapshot is stored, and the switch goes on (builtin/checkout.c:1240-1252).
-    if super::stash::autostash_apply_child_dies(repo) {
-        super::stash::autostash_apply_failed(repo, stash, &format!("autostash while switching to '{}'", opt.name))?;
-        return Ok(false);
+    // `--conflict=<style>` reaches the `git stash apply` child as
+    // `git_config_push_parameter("merge.conflictStyle=<style>")` (builtin/checkout.c:1232-1238);
+    // the style was validated at parse time and is the configured one otherwise.
+    crate::git_config_push_parameter(&format!("merge.conflictStyle={}", opt.style));
+    // `apply_autostash_ref(…, new_branch_info->name, "local", stash_label_base, autostash_msg)`
+    // (builtin/checkout.c:1239-1244) runs `do_stash_apply()` (sequencer.c:4798-4826): a
+    // `git stash apply --label-ours=<name> --label-theirs=local [--label-base=<base>] <oid>`
+    // child with both streams closed, whose exit status is `STASH_APPLY_CLEAN` (0),
+    // `STASH_APPLY_CONFLICT` (1) or an error.
+    crate::cstdio::before_spawn();
+    let mut cmd = std::process::Command::new(crate::hosted::git_exe()?);
+    cmd.args(["stash", "apply"]).arg(format!("--label-ours={}", opt.name)).arg("--label-theirs=local");
+    if let Some(base) = base_label {
+        cmd.arg(format!("--label-base={base}"));
     }
-    let commit = repo.find_commit(stash)?;
-    let Some(parent) = commit.parent_ids().next() else {
-        return Err(crate::fatal::die("autostash commit has no base"));
-    };
-    let base = repo.find_commit(parent.detach())?.tree_id()?.detach();
-    let theirs = commit.tree_id()?.detach();
-    let old_index = repo.index_or_load_from_head()?.into_owned();
-
-    // `--label-ours` / `--label-theirs` / `--label-base`, which is how
-    // `builtin/checkout.c` spells the sides to the `git stash apply` it runs.
-    let labels = gix::merge::blob::builtin_driver::text::Labels {
-        ancestor: base_label.map(|l| BStr::new(l.as_bytes())),
-        current: Some(BStr::new(opt.name.as_bytes())),
-        other: Some(BStr::new(b"local")),
-    };
-    let should_interrupt = AtomicBool::new(false);
-    // The re-apply is `git stash apply --quiet`, so its own `Auto-merging` /
-    // `CONFLICT (…)` block is suppressed and only the wording below is printed.
-    // `--conflict=<style>` shapes the markers it leaves behind; the style was
-    // validated at parse time, so an unknown one cannot reach here.
-    let applied = crate::merge_apply::three_way_merge_styled(
-        repo,
-        base,
-        ours_tree,
-        theirs,
-        &old_index,
-        labels,
-        &should_interrupt,
-        false,
-        crate::merge_apply::conflict_style(opt.style),
-    )?;
-
-    let conflicted = !applied.conflicts.is_empty();
-    if !conflicted {
-        // `stash apply` without `--index`: the merge's index is written and
-        // `unstage_changes_unless_new()` puts every path the re-apply changed back to the
-        // target tree's entry — unstaged, and with no stat data, so the next `diff-index`
-        // compares those files by content — while every other entry keeps the stat the
-        // checkout recorded (builtin/stash.c:729-745).
-        let mut applied = applied;
-        super::stash::unstage_after_clean_apply(repo, ours_tree, &old_index, &mut applied, &should_interrupt)?;
-        eprintln!("Applied autostash.");
-    } else {
-        let mut index = applied.index;
-        crate::index_racy::write(repo, &mut index)?;
-        super::stash::store_commit(
-            repo,
-            stash,
-            &format!("autostash while switching to '{}'", opt.name),
-        )?;
-        eprintln!("Your local changes are stashed, however applying them");
-        eprintln!("resulted in conflicts.  You can either resolve the conflicts");
-        eprintln!("and then discard the stash with \"git stash drop\", or, if you");
-        eprintln!("do not want to resolve them now, run \"git reset --hard\" and");
-        eprintln!("apply the local changes later by running \"git stash pop\".");
+    let status = cmd
+        .arg(stash.to_string())
+        .current_dir(repo.workdir().unwrap_or_else(|| repo.git_dir()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    let message = format!("autostash while switching to '{}'", opt.name);
+    match status.code() {
+        Some(0) => {
+            eprintln!("Applied autostash.");
+            Ok(false)
+        }
+        // `apply_save_autostash_oid()` stores the snapshot under the switch's message, then
+        // explains (sequencer.c:4843-4865).
+        Some(1) => {
+            super::stash::store_commit(repo, stash, &message)?;
+            eprintln!("Your local changes are stashed, however applying them");
+            eprintln!("resulted in conflicts.  You can either resolve the conflicts");
+            eprintln!("and then discard the stash with \"git stash drop\", or, if you");
+            eprintln!("do not want to resolve them now, run \"git reset --hard\" and");
+            eprintln!("apply the local changes later by running \"git stash pop\".");
+            Ok(true)
+        }
+        _ => {
+            super::stash::autostash_apply_failed(repo, stash, &message)?;
+            Ok(false)
+        }
     }
-    Ok(conflicted)
 }
 
 /// The blank line that sets a conflicted autostash's warning apart from the

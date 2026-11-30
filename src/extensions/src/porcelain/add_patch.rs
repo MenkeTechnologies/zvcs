@@ -47,10 +47,10 @@
 //!     the terminfo escape-sequence table for multi-byte keys: an ESC-prefixed
 //!     sequence is drained non-blockingly instead of waiting 500ms per byte.
 //!     Both end up as an unknown command in this prompt loop.
-//!   * git refreshes and rewrites the index before a non-`index_only` mode runs
-//!     (`repo_refresh_and_write_index`) and again after applying. Neither is
-//!     reproduced: both only rewrite the stat cache, which is invisible to the
-//!     object/ref/index logical state this port is measured on.
+//!   * git refreshes and rewrites the index again after applying a selection to
+//!     the repository's own index (`repo_refresh_and_write_index`, add-patch.c:1576-1580).
+//!     That is not reproduced: it only rewrites the stat cache. The refresh and
+//!     write before a non-`index_only` mode runs is.
 //! ```
 
 use anyhow::Result;
@@ -714,7 +714,7 @@ pub(super) fn run_git(
 /// git sets it on *every* child it spawns, the diff children included, so a
 /// selector running against a scratch index never reads or writes the
 /// repository's own. `None` leaves the environment alone.
-fn run_git_in_index(
+pub(super) fn run_git_in_index(
     args: &[String],
     input: Option<&[u8]>,
     capture: bool,
@@ -745,6 +745,48 @@ fn run_git_in_index(
     }
     let status = child.wait()?;
     Ok((status.success(), out))
+}
+
+/// The write half of `run_add_p()`'s `repo_refresh_and_write_index(r, REFRESH_QUIET, 0, 1, …)`
+/// (add-patch.c:2083-2089) over the index the selector works on, `index_file` or the
+/// repository's: taken gently, so an index another process holds is left alone, refreshed,
+/// and written back whatever the refresh found (read-cache.c:1484-1492).
+fn refresh_and_write_gently(repo: &gix::Repository, index_file: Option<&std::path::Path>) -> Result<()> {
+    let path = index_file.map_or_else(|| repo.index_path(), std::path::Path::to_path_buf);
+    let Ok(lock) =
+        gix::lock::File::acquire_to_update_resource(&path, gix::lock::acquire::Fail::Immediately, None)
+    else {
+        return Ok(());
+    };
+    let mut index = match gix::index::File::at_with_git_dir(
+        &path,
+        Some(repo.git_dir()),
+        repo.object_hash(),
+        true,
+        gix::index::decode::Options::default(),
+    ) {
+        Ok(index) => index,
+        Err(gix::index::file::init::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            gix::index::File::from_state(gix::index::State::new(repo.object_hash()), path.clone())
+        }
+        Err(_) => return Ok(()),
+    };
+    if repo.workdir().is_some() {
+        super::update_index::refresh_index(
+            repo,
+            &mut index,
+            super::update_index::RefreshFlags { quiet: true, allow_unmerged: true, ..Default::default() },
+            None,
+            None,
+        )?;
+    }
+    if index.path() == repo.index_path() {
+        crate::index_racy::write_holding(repo, &mut index, lock)?;
+    } else {
+        drop(lock);
+        crate::index_racy::write(repo, &mut index)?;
+    }
+    Ok(())
 }
 
 /// The unmerged half of `repo_refresh_and_write_index(r, REFRESH_QUIET, …)`: `refresh_index()`
@@ -2636,6 +2678,9 @@ pub(crate) fn run_index(
 fn run_common(mut state: State<'_>, opts: Options, pathspecs: &[String]) -> Result<u8> {
     if state.index_file.is_none() && !state.mode.index_only {
         print_refresh_unmerged(state.repo);
+    }
+    if !state.mode.index_only {
+        refresh_and_write_gently(state.repo, state.index_file.as_deref())?;
     }
     if let Err(e) = state.parse_diff(pathspecs) {
         // An empty message means the diagnostic was already written where git's

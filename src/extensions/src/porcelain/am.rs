@@ -1836,8 +1836,7 @@ fn preflight(repo: &gix::Repository, state_dir: &Path) -> Result<Option<ExitCode
         std::fs::remove_file(&dirty_marker)?;
     }
 
-    let index = repo.index_or_empty()?;
-    let state: &gix::index::State = &index;
+    let mut index = crate::index_open::or_empty(repo)?;
 
     // `repo_refresh_and_write_index()` (am.c:1819) walks the index in order
     // (read-cache.c:1526-1600). Under `REFRESH_QUIET` it still reports unmerged
@@ -1852,18 +1851,20 @@ fn preflight(repo: &gix::Repository, state_dir: &Path) -> Result<Option<ExitCode
         }
         return Ok(Some(death.die()?));
     }
-    {
-        let mut reported: BTreeSet<BString> = BTreeSet::new();
-        for e in state.entries() {
-            if e.stage_raw() == 0 {
-                continue;
-            }
-            let path = e.path(state);
-            if reported.insert(path.to_owned()) {
-                println!("{path}: needs merge");
-            }
-        }
+    // `refresh_index(REFRESH_QUIET)` names each conflicted path once, then
+    // `write_locked_index(..., COMMIT_LOCK)` writes the index whatever it found
+    // (read-cache.c:1484-1492); a write that fails is `unable to write index file`.
+    super::update_index::refresh_index(
+        repo,
+        &mut index,
+        super::update_index::RefreshFlags { quiet: true, ..Default::default() },
+        None,
+        None,
+    )?;
+    if crate::index_racy::write(repo, &mut index).is_err() {
+        crate::git_fatal!("unable to write index file");
     }
+    let state: &gix::index::State = &index;
 
     let dirty = dirty_paths(repo, state)?;
     if !dirty.is_empty() {
@@ -2598,7 +2599,7 @@ fn run_apply(ctx: &Ctx, ld: &Loaded, index_file: Option<&Path>) -> Result<Applie
     c.env(super::apply::LINKED_ENV, "1");
     match index_file {
         Some(path) => {
-            c.arg("--cached").env("GIT_INDEX_FILE", path);
+            c.arg("--cached").env(super::apply::LINKED_INDEX_ENV, path);
         }
         None => {
             c.arg("--index");
@@ -2680,8 +2681,11 @@ fn fall_back_threeway(
         return Ok(Ok(false));
     }
 
-    let base_tree = match capture(write_tree_in(ctx, &index_path))? {
-        Some(t) => t,
+    // `write_index_as_tree(&bases[0], the_repository->index, index_path, 0, NULL)`
+    // (builtin/am.c:1598), in process: the index it writes back runs the
+    // `post-index-change` hook without exporting `index_path`.
+    let base_tree = match super::write_tree::write_index_file_as_tree(repo, &index_path)? {
+        Some(t) => t.to_string(),
         None => {
             eprintln!("error: Repository lacks necessary blobs to fall back on 3-way merge.");
             return Ok(Ok(false));
@@ -2718,8 +2722,9 @@ fn fall_back_threeway(
         return Ok(Ok(false));
     }
 
-    let their_tree = match capture(write_tree_in(ctx, &index_path))? {
-        Some(t) => t,
+    // `write_index_as_tree(&their_tree, …, index_path, 0, NULL)` (builtin/am.c:1624).
+    let their_tree = match super::write_tree::write_index_file_as_tree(repo, &index_path)? {
+        Some(t) => t.to_string(),
         None => {
             eprintln!("error: could not write tree");
             return Ok(Ok(false));
@@ -2775,13 +2780,6 @@ fn fall_back_threeway(
     Ok(Ok(true))
 }
 
-/// `write_index_as_tree(..., index_path, ...)`: `git write-tree` reading the
-/// scratch index rather than the repository's.
-fn write_tree_in(ctx: &Ctx, index_path: &Path) -> Command {
-    let mut c = ctx.cmd("write-tree");
-    c.env("GIT_INDEX_FILE", index_path);
-    c
-}
 
 fn oid_of(hex: &str) -> Result<ObjectId> {
     ObjectId::from_hex(hex.trim().as_bytes())

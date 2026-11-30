@@ -579,7 +579,7 @@ pub fn revert(args: &[String]) -> Result<ExitCode> {
     // the refresh `cherry-pick` shares, written back when it renewed any stat data, before
     // `walk_revs_populate_todo()` looks at the selection.
     let mut index = repo.index_or_load_from_head()?.into_owned();
-    super::cherry_pick::read_and_refresh_cache(&repo, &mut index)?;
+    super::cherry_pick::read_and_refresh_cache(&repo, &mut index, false)?;
     // `walk_revs_populate_todo`'s tail: a selection that names no commit at all
     // is refused before any sequencer state is written.
     if commits.is_empty() {

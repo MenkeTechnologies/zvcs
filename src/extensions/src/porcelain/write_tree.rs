@@ -393,6 +393,38 @@ pub(super) fn update_cache_tree(
         .map(|id| (id, true)))
 }
 
+/// `write_index_as_tree(&oid, &istate, index_path, 0, NULL)` (cache-tree.c:797-831) over the
+/// index file at `index_path` rather than the repository's: read it (a missing file is an
+/// empty index, `do_read_index()` with `must_exist == 0`), bring its cache-tree up to date,
+/// and write it back when that changed something. `None` is a failure: an index that cannot
+/// be read, or a tree build `cache_tree_update()` reports (its `flags` are 0, so not
+/// `WRITE_TREE_SILENT`) before the caller adds its own words.
+pub(super) fn write_index_file_as_tree(
+    repo: &gix::Repository,
+    index_path: &std::path::Path,
+) -> Result<Option<gix::ObjectId>> {
+    let mut index = match gix::index::File::at_with_git_dir(
+        index_path,
+        Some(repo.git_dir()),
+        repo.object_hash(),
+        true,
+        gix::index::decode::Options::default(),
+    ) {
+        Ok(index) => index,
+        Err(gix::index::file::init::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            gix::index::File::from_state(gix::index::State::new(repo.object_hash()), index_path.to_owned())
+        }
+        Err(_) => return Ok(None),
+    };
+    match refresh_cache_tree(repo, &mut index, false)? {
+        Ok(id) => Ok(Some(id)),
+        Err(err) => {
+            report_tree_build_failure(&err);
+            Ok(None)
+        }
+    }
+}
+
 /// The `write_locked_index()` that ends `write_index_as_tree()` (cache-tree.c:818-824).
 pub(super) fn write_refreshed_cache_tree(repo: &gix::Repository, index: &mut gix::index::File) -> Result<()> {
     prepare_offset_table(repo, index);

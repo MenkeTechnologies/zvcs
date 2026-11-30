@@ -1781,6 +1781,9 @@ fn get_rebase_newbase_and_upstream(
 /// and `None` when the pull may proceed. The unmerged paths `refresh_index()`
 /// announces are printed first, on stdout, as they are for the rebase.
 fn require_clean_work_tree(repo: &gix::Repository, action: &str) -> Result<Option<ExitCode>> {
+    // Its refresh writes the index back when that moved stat data or an entry is racily
+    // clean (wt-status.c:2794-2798).
+    super::status::refresh_and_update_index_if_able(repo, false)?;
     let (unstaged, staged, conflicts) = super::rebase::dirty_state(repo)?;
     for path in &conflicts {
         println!("{path}: needs merge");

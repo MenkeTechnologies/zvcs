@@ -5036,7 +5036,13 @@ const MERGE_AUTOSTASH: &str = "MERGE_AUTOSTASH";
 /// the tracked tree to `HEAD`, and remember the commit under `MERGE_AUTOSTASH`.
 /// A clean worktree stashes nothing, exactly as git's own dirty-check decides.
 fn begin_autostash(repo: &gix::Repository, opts: &Opts) -> Result<Option<ObjectId>> {
-    if !opts.autostash || !repo.is_dirty()? {
+    if !opts.autostash {
+        return Ok(None);
+    }
+    // `create_autostash_internal()` opens with a refresh written back when it moved stat
+    // data or an entry is racily clean (sequencer.c:4736-4740), dirty tree or not.
+    super::status::refresh_and_update_index_if_able(repo, false)?;
+    if !repo.is_dirty()? {
         return Ok(None);
     }
     let id = crate::porcelain::stash::create_autostash(repo)?;

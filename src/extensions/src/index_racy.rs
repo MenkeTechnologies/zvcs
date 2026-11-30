@@ -549,6 +549,26 @@ fn write_split_holding(
     result
 }
 
+/// `write_locked_index(the_repository->index, &index_lock, 0)`: [`write_holding`] without
+/// `COMMIT_LOCK`. The index goes into `<index>.lock`, which is closed and handed back rather
+/// than renamed into place (read-cache.c:3161-3164), and the `post-index-change` hook runs
+/// all the same. The caller commits the lock when its command succeeds and drops it, which
+/// rolls the write back, when it does not.
+pub fn write_uncommitted(
+    repo: &gix::Repository,
+    index: &mut gix::index::File,
+) -> Result<gix::lock::File, gix::index::file::write::Error> {
+    let mut options = crate::config::index_write_options(repo);
+    resolve_index_version(repo, index, &mut options);
+    let prepared = crate::sparse_index::before_write(repo, index);
+    smudge_racily_clean(repo, index);
+    let result = write_locked_into(repo, index, None, options, gix::index::file::split::Request::Keep, false);
+    crate::sparse_index::after_write(repo, index, prepared);
+    let lock = result?.expect("an uncommitted write hands its lock back");
+    run_post_index_change(repo);
+    Ok(lock)
+}
+
 /// git's `write_locked_index()` proper for `update-index`, whose caller has already resolved the
 /// index version and the split-index request itself.
 ///
@@ -599,7 +619,7 @@ pub(crate) fn mark_updated_skipworktree() {
 /// The tail of `do_write_locked_index()` (read-cache.c:3166-3170): once the index is on disk,
 /// the `post-index-change` hooks run with the two flags as arguments, and both flags are
 /// cleared for the next write. A hook's exit status is ignored.
-fn run_post_index_change(repo: &gix::Repository) {
+pub(crate) fn run_post_index_change(repo: &gix::Repository) {
     let (workdir, skipworktree) = UPDATED.with(|u| u.replace((false, false)));
     let flag = |set: bool| if set { "1" } else { "0" };
     let _ = crate::hooks::run(repo, "post-index-change", &[flag(workdir), flag(skipworktree)], None);
@@ -614,13 +634,32 @@ fn write_locked_inner(
     options: gix::index::write::Options,
     request: gix::index::file::split::Request,
 ) -> Result<(), gix::index::file::write::Error> {
+    write_locked_into(repo, index, held, options, request, true).map(|_| ())
+}
+
+/// [`write_locked_inner`] that, with `commit` unset, leaves the written `<index>.lock` in
+/// place and returns it, `write_locked_index()` without `COMMIT_LOCK`.
+fn write_locked_into(
+    repo: &gix::Repository,
+    index: &mut gix::index::File,
+    held: Option<gix::lock::File>,
+    options: gix::index::write::Options,
+    request: gix::index::file::split::Request,
+    commit: bool,
+) -> Result<Option<gix::lock::File>, gix::index::file::write::Error> {
     let request = tweak_split_index(repo, request);
     let git_dir = repo.git_dir().to_owned();
     let max_percent = crate::config::split_index_max_percent_change(repo);
     let mut bad_expiry = None;
     let result = {
         let mut clean = |current: gix::ObjectId| clean_shared_index_files(repo, &git_dir, current, &mut bad_expiry);
-        index.write_locked_holding(held, &git_dir, request, max_percent, options, &mut clean)
+        if commit {
+            index.write_locked_holding(held, &git_dir, request, max_percent, options, &mut clean).map(|_| None)
+        } else {
+            index
+                .write_locked_holding_uncommitted(held, &git_dir, request, max_percent, options, &mut clean)
+                .map(|(_, lock)| Some(lock))
+        }
     };
     // `repo_config_get_expiry()`'s `git_die_config()` (config.c:2480-2492), taken once the
     // write has been abandoned and its lock released, as git's `die()` releases it.
@@ -628,7 +667,7 @@ fn write_locked_inner(
         crate::config::die_config(Some(repo), "splitindex.sharedindexexpire", err.as_deref());
     }
     match result {
-        Ok(_) => Ok(()),
+        Ok(lock) => Ok(lock),
         Err(gix::index::file::split::Error::Write(err)) => Err(err),
         Err(err) => Err(gix::index::file::write::Error::Io(std::io::Error::other(err).into())),
     }

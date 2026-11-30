@@ -1472,13 +1472,10 @@ pub fn diff(args: &[String]) -> Result<ExitCode> {
 /// the read, or when an entry is racily clean, and only if the index on disk is
 /// still the one it read.
 fn refresh_index_quietly(repo: &gix::Repository) -> Result<()> {
-    let Some(lock) = crate::index_racy::hold_locked_index(repo) else {
-        return Ok(());
-    };
     // `discard_index()` and the re-read leave an `index_state` whose sparse patterns nothing
     // has loaded (read-cache.c:2455-2474, dir.c:1557-1574).
     crate::unpack_sparse::fresh_index();
-    super::status::update_index_if_able(repo, lock, &[], None)
+    super::status::refresh_and_update_index_if_able(repo, false).map(|_| ())
 }
 
 /// `diffcore_skip_stat_unmatch()` (diff.c:7376-7399) over

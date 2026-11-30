@@ -1403,6 +1403,29 @@ pub fn ensure_reflog_identity(repo: &mut gix::Repository) {
 /// the in-memory configuration instead, where the commits and reflog entries this
 /// repository handle writes pick it up, and where a process that runs further
 /// commands does not keep it.
+/// `prepare_fallback_ident()`'s own half, `set_env_if()` exporting the fallback for every
+/// field neither the configuration nor the environment gave, so the children a command runs
+/// afterwards — `git stash push`'s `reset --hard` — log under it too. Run it after
+/// [`prepare_fallback_ident`], whose test for a given field reads the same environment.
+pub fn export_fallback_ident(repo: &gix::Repository, name: &str, email: &str) {
+    let cfg = repo.config_snapshot();
+    let configured = |key: String| {
+        cfg.plumbing()
+            .string_filter(key.as_str(), |meta| meta.source != gix::config::Source::Api)
+            .is_some()
+    };
+    for (role, field, env, value) in [
+        ("author", "name", "GIT_AUTHOR_NAME", name),
+        ("author", "email", "GIT_AUTHOR_EMAIL", email),
+        ("committer", "name", "GIT_COMMITTER_NAME", name),
+        ("committer", "email", "GIT_COMMITTER_EMAIL", email),
+    ] {
+        if !configured(format!("{role}.{field}")) && !configured(format!("user.{field}")) && std::env::var_os(env).is_none() {
+            std::env::set_var(env, value);
+        }
+    }
+}
+
 pub fn prepare_fallback_ident(repo: &mut gix::Repository, name: &str, email: &str) {
     let given = |role: &str, field: &str, env: &str| {
         let cfg = repo.config_snapshot();

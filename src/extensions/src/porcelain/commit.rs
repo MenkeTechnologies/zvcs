@@ -2983,7 +2983,7 @@ pub fn commit(args: &[String]) -> Result<ExitCode> {
     // the lock becomes the repository's. Everything that returned before this point
     // went through `rollback_index_files()` and left it untouched.
     if let Some(p) = &mut partial {
-        p.stage_into_real_index(&repo)?;
+        p.stage_into_real_index()?;
     }
     // The same line for `COMMIT_NORMAL` — `-a` and `-i`, whose staging this port
     // has to write to the real index up front so the hooks can see it, and whose
@@ -3345,15 +3345,22 @@ fn dry_run_commit(repo: &gix::Repository, o: &DryRun) -> Result<ExitCode> {
     // computes — so a dry run leaves the trees the commit would have used in the object
     // store, exactly as the real commit's preparation does. Only the commit object and the
     // ref update are skipped.
+    //
+    // `-a`, `-i` and a partial commit write the real index into `index_lock` without committing
+    // it (`write_locked_index(..., &index_lock, 0)`, builtin/commit.c:464, :538), and the
+    // `rollback_index_files()` after the report drops it again (:1436); `_held` is that lock.
+    let mut _held: Option<gix::lock::File> = None;
     let prepared: Option<gix::index::File> = if o.all {
         let mut index = crate::index_open::or_empty(repo)?;
         collect_tracked_changes(repo, &index)?.apply_to(&mut index);
         super::write_tree::write_cache_tree_only(repo, &mut index);
+        _held = Some(crate::index_racy::write_uncommitted(repo, &mut index)?);
         Some(index)
     } else if o.include {
         let mut index = crate::index_open::or_empty(repo)?;
         include_stage(repo, &o.pathspecs, &index)?.apply_to(&mut index);
         super::write_tree::write_cache_tree_only(repo, &mut index);
+        _held = Some(crate::index_racy::write_uncommitted(repo, &mut index)?);
         Some(index)
     } else if !o.pathspecs.is_empty() {
         // A partial commit prepares *two* indexes, and only one of them gets a
@@ -3365,10 +3372,21 @@ fn dry_run_commit(repo: &gix::Repository, o: &DryRun) -> Result<ExitCode> {
         // the `cache_tree_update(the_repository->index, 0)` at `:1111` — past the
         // point `dry_run_commit()` returns from — so a dry run writes the real
         // index's tree and never the false one's.
-        let (temp, staged) = only_mode_stage(repo, &o.pathspecs)?;
+        let (mut temp, staged) = only_mode_stage(repo, &o.pathspecs)?;
         let mut real = crate::index_open::or_empty(repo)?;
         staged.apply_to(&mut real);
         super::write_tree::write_cache_tree_only(repo, &mut real);
+        _held = Some(crate::index_racy::write_uncommitted(repo, &mut real)?);
+        // `write_locked_index(the_repository->index, &false_lock, 0)` (builtin/commit.c:549):
+        // the false index goes to `next-index-<pid>.lock`, which the rollback removes.
+        let false_index = repo.git_dir().join(format!("next-index-{}.lock", std::process::id()));
+        temp.set_path(&false_index);
+        if repo.head_id().is_ok() {
+            crate::index_racy::mark_updated_workdir();
+        }
+        let written = crate::index_racy::write(repo, &mut temp);
+        let _ = std::fs::remove_file(&false_index);
+        written?;
         Some(temp)
     } else {
         // An as-is dry run is not read-only, and that is not an accident of this
@@ -3995,37 +4013,23 @@ impl Drop for StagedIndex {
 ///
 /// The original file is *moved* aside rather than copied, so it comes back with
 /// its inode, mode and mtime intact, and the restore runs on every exit path
-/// including a panic. `index.lock` is held exclusively for the whole window —
-/// the same lock git's own `prepare_index()` takes with `LOCK_DIE_ON_ERROR`, so
-/// a concurrent writer (stock git included) cannot walk into the swap.
+/// including a panic. The caller holds `index.lock` for the whole window — the
+/// `index_lock` git's own `prepare_index()` writes with `LOCK_DIE_ON_ERROR` and
+/// keeps uncommitted (builtin/commit.c:456-465, :533-539) — so a concurrent writer
+/// (stock git included) cannot walk into the swap.
 struct IndexSwap {
     /// The repository index path the prepared index was written to.
     index: std::path::PathBuf,
     /// Where the original was moved, or `None` when there was no index file.
     backup: Option<std::path::PathBuf>,
-    /// The `index.lock` this guard created and must remove.
-    lock: std::path::PathBuf,
 }
 
 impl IndexSwap {
-    /// Take `index.lock`, move the real index aside and write `prepared` in its
-    /// place. Fails while another process holds the lock, exactly as git does.
+    /// Move the real index aside and write `prepared` in its place, under the
+    /// `index.lock` the caller holds.
     fn install(repo: &gix::Repository, prepared: &gix::index::File) -> Result<Self> {
         let index = repo.index_path();
-        let lock = index.with_file_name("index.lock");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Unable to create '{}': {e}\n\n\
-                     Another git process seems to be running in this repository.",
-                    lock.display()
-                )
-            })?;
-        // From here on the guard owns the lock, so every failure path removes it.
-        let mut guard = IndexSwap { index, backup: None, lock };
+        let mut guard = IndexSwap { index, backup: None };
         if guard.index.exists() {
             let backup = guard.index.with_file_name("index.zvcs-dry-run");
             std::fs::rename(&guard.index, &backup)?;
@@ -4054,7 +4058,6 @@ impl Drop for IndexSwap {
                 let _ = std::fs::remove_file(&self.index);
             }
         }
-        let _ = std::fs::remove_file(&self.lock);
     }
 }
 
@@ -4457,9 +4460,10 @@ struct PartialIndex {
     /// The false index itself, re-read from [`Self::path`] after a hook ran.
     index: gix::index::File,
     /// The real index with the named paths staged into it — git's steps (2)/(3),
-    /// built here so its cache-tree objects are minted at preparation time and
-    /// written to `.git/index` only if the commit is actually recorded.
-    real: gix::index::File,
+    /// written into `index.lock` at preparation time and renamed over `.git/index`
+    /// only if the commit is actually recorded. Dropping it unrenamed is
+    /// `rollback_index_files()`'s `rollback_lock_file(&index_lock)`.
+    real: Option<gix::lock::File>,
 }
 
 impl PartialIndex {
@@ -4472,11 +4476,15 @@ impl PartialIndex {
         // the tree objects it computes, and it happens here, before the hooks and
         // before the empty-commit refusal — so a partial commit that is turned away
         // still leaves those trees in the object store even though `.git/index` is
-        // rolled back untouched. Only the index write is deferred, to
+        // rolled back untouched. Only the rename of the written lock is deferred, to
         // [`Self::stage_into_real_index`] at the `commit_index_files()` moment.
         let mut real = crate::index_open::or_empty(repo)?;
         staged.apply_to(&mut real);
         super::write_tree::update_cache_tree_quietly(repo, &mut real);
+        // `write_locked_index(the_repository->index, &index_lock, 0)` (builtin/commit.c:538-539):
+        // the real index is written into its lock now, ahead of the false index, and left
+        // there uncommitted; its `post-index-change` hook runs `0 0` before the false index's.
+        let real = Some(crate::index_racy::write_uncommitted(repo, &mut real)?);
         // `hold_lock_file_for_update(&false_lock, git_path("next-index-%"PRIuMAX,
         // getpid()), LOCK_DIE_ON_ERROR)` (builtin/commit.c:541-544). The pid keeps
         // two concurrent partial commits in one repository off each other's file.
@@ -4552,17 +4560,19 @@ impl PartialIndex {
     /// result into place from `commit_index_files()`, once the commit object exists
     /// and `HEAD` has moved; every earlier exit reaches `rollback_index_files()`
     /// instead and the real index is left exactly as it was (builtin/commit.c:217-247,
-    /// and the callers at `:1845`/`:1957`). This port has no lock file to rename, so
-    /// it defers the write to the same moment — an abandoned partial commit must not
-    /// stage anything, and until this moved it did.
+    /// and the callers at `:1845`/`:1957`). [`Self::prepare`] wrote it into that lock,
+    /// and this is the `commit_lock_file(&index_lock)` that renames it; dropping the
+    /// lock instead is the rollback.
     ///
     /// Note that this replays the pre-hook staged set, not the false index: what
     /// a hook staged goes into the commit and stops there, which is git's
     /// behaviour and follows from the false index being the lock git rolls back
     /// (`rollback_lock_file(&false_lock)`, builtin/commit.c:244) while the real
     /// one is committed.
-    fn stage_into_real_index(&mut self, repo: &gix::Repository) -> Result<()> {
-        crate::index_racy::write(repo, &mut self.real)?;
+    fn stage_into_real_index(&mut self) -> Result<()> {
+        if let Some(real) = self.real.take() {
+            real.commit().map_err(|err| anyhow::anyhow!("{}", err.error))?;
+        }
         Ok(())
     }
 }

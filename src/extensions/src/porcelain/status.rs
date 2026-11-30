@@ -1684,8 +1684,21 @@ pub(super) fn update_index_if_able(
     pathspecs: &[BString],
     untracked_walk: Option<u32>,
 ) -> Result<()> {
+    update_index_if_able_after(repo, lock, pathspecs, untracked_walk, false).map(|_| ())
+}
+
+/// [`update_index_if_able`] over an in-core index whose `cache_changed` is already
+/// `changed` before the refresh: nothing in git clears the flag once it is set, not even a
+/// write (read-cache.c:3309-3406), so an index an `unpack_trees()` built stays changed.
+fn update_index_if_able_after(
+    repo: &gix::Repository,
+    lock: gix::lock::File,
+    pathspecs: &[BString],
+    untracked_walk: Option<u32>,
+    changed: bool,
+) -> Result<bool> {
     if !repo.index_path().exists() {
-        return Ok(());
+        return Ok(changed);
     }
     // Serialize the read-modify-write, the way every other writer in this port
     // does. git holds `index_lock` from before `wt_status_collect()`; re-reading
@@ -1699,6 +1712,7 @@ pub(super) fn update_index_if_able(
         allow_unmerged: true,
         ..Default::default()
     };
+    let before: Vec<gix::index::entry::Stat> = index.entries().iter().map(|e| e.stat).collect();
     let refreshed = if pathspecs.is_empty() {
         super::update_index::refresh_index(repo, &mut index, flags, None, None)?
     } else {
@@ -1727,22 +1741,57 @@ pub(super) fn update_index_if_able(
 
     // `cache_changed`: what the refresh dirtied, `remove_split_index()`'s contribution, and
     // `UNTRACKED_CHANGED` from `tweak_untracked_cache()` on the read or from the walk.
-    let cache_changed = refreshed.dirty
+    let cache_changed = changed
+        || refreshed.dirty
+        || (index.had_link() && crate::config::split_index(repo) == Some(false))
+        || index.untracked_changed();
+    // What the caller's in-core flag is left as: `refresh_cache_ent()` replaces only an
+    // entry whose stat data it renewed, and a racily clean entry it verified is marked
+    // `CE_UPTODATE` in core without changing the index (read-cache.c:1406-1420).
+    let left_changed = changed
+        || index.entries().len() != before.len()
+        || index.entries().iter().zip(&before).any(|(e, stat)| e.stat != *stat)
         || (index.had_link() && crate::config::split_index(repo) == Some(false))
         || index.untracked_changed();
     if !(cache_changed || has_racy_timestamp(&index)) {
-        return Ok(());
+        return Ok(left_changed);
     }
     // `repo_verify_index()` → `verify_index_from()` (read-cache.c:2695-2733): the
     // index on disk must still be the one that was read, compared by the trailing
     // hash. Anything else means another process rewrote it while the report ran,
     // and git rolls its lock back rather than clobbering that.
     if !verify_index(repo, &index) {
-        return Ok(());
+        return Ok(left_changed);
     }
     super::write_tree::prepare_offset_table(repo, &mut index);
     crate::index_racy::write_holding(repo, &mut index, lock)?;
-    Ok(())
+    Ok(left_changed)
+}
+
+/// The opening every `require_clean_work_tree()` (wt-status.c:2794-2798),
+/// `create_autostash_internal()` (sequencer.c:4736-4740) and `cmd_rebase()`'s `--continue`
+/// (builtin/rebase.c:1367-1374) share:
+///
+/// ```c
+/// fd = repo_hold_locked_index(r, &lock_file, 0);
+/// refresh_index(r->index, REFRESH_QUIET, NULL, NULL, NULL);
+/// if (0 <= fd)
+///         repo_update_index_if_able(r, &lock_file);
+/// rollback_lock_file(&lock_file);
+/// ```
+///
+/// The lock is taken gently, so an index another process holds costs the write and
+/// nothing else, and [`update_index_if_able`] writes only when the refresh moved stat data
+/// or an entry is racily clean. The `<path>: needs merge` lines the refresh prints are each
+/// caller's to print. `cache_changed` is the in-core flag the caller's index already
+/// carries, set when it is the result of an `unpack_trees()`.
+///
+/// Answers the `cache_changed` the in-core index is left with.
+pub(super) fn refresh_and_update_index_if_able(repo: &gix::Repository, cache_changed: bool) -> Result<bool> {
+    let Some(lock) = crate::index_racy::hold_locked_index(repo) else {
+        return Ok(cache_changed);
+    };
+    update_index_if_able_after(repo, lock, &[], None, cache_changed)
 }
 
 /// `has_racy_timestamp()` (read-cache.c:2735-2746) over `is_racy_timestamp()`

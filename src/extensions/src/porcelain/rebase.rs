@@ -1825,12 +1825,25 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
     // --- require_clean_work_tree() -----------------------------------------
     // `refresh_index()` runs first and reports unmerged paths on stdout, even
     // under --quiet, before either error line.
+    //
+    // `create_autostash()` opens with its own refresh, written back when it moved
+    // stat data or an entry is racily clean (sequencer.c:4736-4740), whether or not
+    // there is anything to stash.
+    if autostash {
+        super::status::refresh_and_update_index_if_able(&repo, false)?;
+    }
     let (unstaged, staged, conflicts) = dirty_state(&repo)?;
     // `--autostash` over a dirty tree is honored: the actual stash is created
     // later, right before the finish moves HEAD (so every early refusal below
     // still leaves the worktree untouched), and re-applied on completion. A tree
     // with unmerged (conflicted) entries cannot be autostashed and still refuses.
     let autostash_wanted = autostash && (unstaged || staged) && conflicts.is_empty();
+    // `require_clean_work_tree()`'s refresh and its conditional write
+    // (wt-status.c:2794-2798, from builtin/rebase.c:1788) come before its verdict; a
+    // stashed tree reaches it only after the stash, below.
+    if !autostash_wanted {
+        super::status::refresh_and_update_index_if_able(&repo, false)?;
+    }
     for path in &conflicts {
         println!("{path}: needs merge");
     }
@@ -1866,6 +1879,9 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
         if flags & NO_QUIET != 0 {
             println!("Created autostash: {}", oid.to_hex_with_len(7));
         }
+        // `require_clean_work_tree()` (builtin/rebase.c:1788) over the tree the stash
+        // reset.
+        super::status::refresh_and_update_index_if_able(&repo, false)?;
         Some(oid)
     } else {
         None
@@ -4002,6 +4018,9 @@ fn restore_worktree_to_tree(
     crate::index_racy::inherit_version(old, &mut new_index);
     super::write_tree::carry_untracked_cache(old, &mut new_index);
     super::write_tree::rebuild_cache_tree(repo, &mut new_index);
+    // `reset_head()`'s `unpack_trees()` succeeded, so the index it writes is
+    // `updated_workdir` (unpack-trees.c:2096) for the `post-index-change` hook.
+    crate::index_racy::mark_updated_workdir();
     crate::index_racy::write(repo, &mut new_index)?;
     Ok(())
 }
@@ -4734,6 +4753,11 @@ fn sequencer_rebase(start: SequencerStart<'_>) -> Result<ExitCode> {
     let should_interrupt = AtomicBool::new(false);
     update_clean_worktree(repo, start.old_index, base, &should_interrupt)?;
     run_post_checkout(repo, head_before, base);
+    // `complete_action()`'s `require_clean_work_tree(r, "rebase", NULL, 1, 1)` after
+    // `checkout_onto()` (sequencer.c:6774-6778): its refresh writes the index the
+    // checkout left back: that index is an `unpack_trees()` result, whose `cache_changed`
+    // nothing clears, so it is written whatever the refresh finds.
+    super::status::refresh_and_update_index_if_able(repo, true)?;
 
     // "Expand the commit IDs": `complete_action()` renders the edited sheet with
     // `todo_list_to_strbuf()` and parses that before `pick_commits()` runs it
@@ -4742,7 +4766,7 @@ fn sequencer_rebase(start: SequencerStart<'_>) -> Result<ExitCode> {
     new_list.forget_raw();
     let mut seq = Sequencer::new(repo, start.state)?;
     seq.autostash = start.autostash;
-    seq.run(new_list, 0)
+    seq.run(new_list, 0, true)
 }
 
 /// `git rebase --edit-todo`: re-open the instruction sheet of a rebase that is
@@ -5044,7 +5068,12 @@ fn rebase_continue(repo: &gix::Repository, skip: bool) -> Result<ExitCode> {
     if skip {
         super::rerere::rerere_clear(repo)?;
     }
+    // `ACTION_CONTINUE` refreshes the index and writes it back when that moved stat data
+    // or an entry is racily clean (builtin/rebase.c:1367-1374); the `cache_changed` the
+    // refresh leaves in core is still set when `sequencer_continue()` refreshes again.
+    let mut cache_changed = false;
     if !skip {
+        cache_changed = super::status::refresh_and_update_index_if_able(repo, false)?;
         let (unstaged, _staged, conflicts) = dirty_state(repo)?;
         for path in &conflicts {
             println!("{path}: needs merge");
@@ -5105,6 +5134,9 @@ fn rebase_continue(repo: &gix::Repository, skip: bool) -> Result<ExitCode> {
         let tip = repo.head_id()?.detach();
         let tip_tree = repo.find_commit(tip)?.tree_id()?.detach();
         restore_worktree_to_tree(repo, &old, tip_tree, &seq.should_interrupt)?;
+        // `ACTION_SKIP`'s `reset_working_tree()` is an `unpack_trees()`, which leaves the
+        // in-core index changed.
+        cache_changed = true;
         // `remove_branch_state(the_repository, 0)` (builtin/rebase.c:1394,
         // branch.c:863-879) — the merge state the stop recorded belongs to the
         // instruction being thrown away: `CHERRY_PICK_HEAD`, `AUTO_MERGE`,
@@ -5119,6 +5151,9 @@ fn rebase_continue(repo: &gix::Repository, skip: bool) -> Result<ExitCode> {
     // index, which is where a skipped fixup/squash is taken back off the chain
     // and, when it ended the chain, the melded commit is re-committed with its
     // message cleaned up (sequencer.c:5430-5530).
+    // `sequencer_continue()` opens with `read_and_refresh_cache()` (sequencer.c:5590).
+    seq.refresh_index()?;
+    cache_changed = super::cherry_pick::read_and_refresh_cache(repo, &mut seq.index, cache_changed)?;
     if let Some(code) = seq.commit_staged_changes(next_is_fixup)? {
         return Ok(code);
     }
@@ -5128,7 +5163,7 @@ fn rebase_continue(repo: &gix::Repository, skip: bool) -> Result<ExitCode> {
     }
 
     seq.refresh_index()?;
-    seq.run(list, 0)
+    seq.run(list, 0, cache_changed)
 }
 
 /// `commit_staged_changes()`: turn what the user staged into the commit the
@@ -5535,7 +5570,11 @@ impl<'r> Sequencer<'r> {
     }
 
     /// `pick_commits()` — run the instruction stream from `start`.
-    fn run(&mut self, mut list: todo::List, start: usize) -> Result<ExitCode> {
+    fn run(&mut self, mut list: todo::List, start: usize, cache_changed: bool) -> Result<ExitCode> {
+        // `pick_commits()` opens with `read_and_refresh_cache()` (sequencer.c:5134), over
+        // the in-core index `complete_action()`'s `checkout_onto()` left changed.
+        self.refresh_index()?;
+        super::cherry_pick::read_and_refresh_cache(self.repo, &mut self.index, cache_changed)?;
         self.count_progress(&list)?;
         let dir = self.dir();
         for f in ["message", "stopped-sha", "amend", "patch"] {
@@ -5786,7 +5825,9 @@ impl<'r> Sequencer<'r> {
         // `dirty = require_clean_work_tree(r, "rebase", NULL, 1, 1);`
         // (sequencer.c:3796): gently, so it returns 1 rather than exiting, but
         // its `error()` lines still go out (wt-status.c:2722-2735) before the
-        // warning below.
+        // warning below. Its refresh writes the re-read index back when that moved
+        // stat data or an entry is racily clean (wt-status.c:2794-2798).
+        super::status::refresh_and_update_index_if_able(self.repo, false)?;
         let (unstaged, staged, _) = dirty_state(self.repo)?;
         let dirty = unstaged || staged;
         if unstaged {
@@ -8414,6 +8455,9 @@ fn update_clean_worktree(
     crate::index_racy::inherit_version(old, &mut new_index);
     super::write_tree::carry_untracked_cache(old, &mut new_index);
     super::write_tree::rebuild_cache_tree(repo, &mut new_index);
+    // `reset_head()`'s `unpack_trees()` succeeded, so the index it writes is
+    // `updated_workdir` (unpack-trees.c:2096) for the `post-index-change` hook.
+    crate::index_racy::mark_updated_workdir();
     crate::index_racy::write(repo, &mut new_index)?;
 
     Ok(())

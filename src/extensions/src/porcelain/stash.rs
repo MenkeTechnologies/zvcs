@@ -573,6 +573,7 @@ fn stash_main(args: &[String]) -> Result<ExitCode> {
     // fallback too.
     if matches!(args.first().map(String::as_str), None | Some("push" | "save")) {
         crate::prepare_fallback_ident(&mut repo, "git stash", "git@stash");
+        crate::export_fallback_ident(&repo, "git stash", "git@stash");
     }
 
     match args.first().map(String::as_str) {
@@ -855,12 +856,6 @@ fn push(repo: &gix::Repository, opts: &PushOpts) -> Result<ExitCode> {
     if let Some(message) = crate::pathspec::parse_pathspec_fatal(repo, &opts.pathspecs) {
         return Err(crate::fatal::die(message));
     }
-    // `-S` computes its reset by merging trees that describe the *worktree*, which
-    // git never writes: it reverses the staged patch over the files themselves
-    // (`git apply -R`). Those intermediate objects go here instead of into the
-    // repository, so a `-S` push — successful or not — leaves the same object
-    // database behind that git leaves.
-    let scratch = repo.clone().with_object_memory();
 
     // A pathspec naming nothing git tracks is an error, before any work — git
     // reports the normalized spec, magic prefix and all. `do_push_stash()` runs
@@ -948,58 +943,37 @@ fn push(repo: &gix::Repository, opts: &PushOpts) -> Result<ExitCode> {
     let keep_index = opts.keep_index.unwrap_or(opts.patch);
 
     // `do_create_stash()` refreshes and writes the index a second time (builtin/stash.c:1524),
-    // then records `i_tree` through `write_index_as_tree()` (:1561), which writes it back once
-    // more when its cache-tree was not fully valid. What follows — the reset — is a child
-    // `git reset --hard` that reads the index off disk, so nothing stays held past here.
+    // then records `i_tree` through one `write_index_as_tree()` (:1561), which
+    // [`build_stash_commit`] runs over the index it reads back; a second one wrote an index
+    // whose cache-tree stays invalid — an intent-to-add entry's (cache-tree.c:473-481, :517) — twice.
     refresh_and_write_index(repo)?;
-    if let Some(mut index) = crate::held_index::take() {
-        let _ = super::write_tree::refresh_cache_tree(repo, &mut index, false)?;
-    }
+    crate::held_index::discard();
 
-    let StashBuild {
-        w_commit,
-        stash_msg,
-        head_tree_id,
-        i_tree_id,
-        affected,
-        untracked_paths,
-        worktree_tree,
-        patch,
-    } = build_stash_commit(repo, &scratch, opts.message.as_deref(), opts)?;
+    let StashBuild { w_commit, stash_msg, i_tree_id, affected, untracked_paths, patch, .. } =
+        build_stash_commit(repo, opts.message.as_deref(), opts)?;
 
-    // `stash_patch()` returning an empty patch is "the user took nothing":
-    // `do_create_stash()` stops there, so no stash is stored and no reset runs.
+    // `stash_patch()` and `stash_staged()` answer 1 for an empty patch, "the user took
+    // nothing" or "nothing is staged": `do_create_stash()` stops there, so no stash is stored
+    // and no reset runs (builtin/stash.c:1361-1364, :1433-1436).
     if let Some(patch) = &patch {
         if patch.is_empty() {
             if !opts.quiet {
-                eprintln!("No changes selected");
+                if opts.staged_only {
+                    eprintln!("No staged changes");
+                } else {
+                    eprintln!("No changes selected");
+                }
             }
             return Ok(ExitCode::FAILURE);
         }
     }
 
-    // Nothing survived the filter: a pathspec that matched only clean paths, or
-    // `-S` with an empty index diff. git distinguishes the two.
-    if affected.is_empty() && untracked_paths.is_empty() {
-        if opts.staged_only {
-            // `stash_staged()`: stderr, unprefixed, and silent under -q
-            // (builtin/stash.c:1361-1364).
-            if !opts.quiet {
-                eprintln!("No staged changes");
-            }
-            return Ok(ExitCode::FAILURE);
-        }
+    // Nothing survived the filter: a pathspec that matched only clean paths.
+    if patch.is_none() && affected.is_empty() && untracked_paths.is_empty() {
         if !opts.quiet {
             println!("No local changes to save");
         }
         return Ok(ExitCode::SUCCESS);
-    }
-
-    if !opts.patch && !opts.staged_only {
-        if let Some(w) = w_commit {
-            let w_tree = repo.find_commit(w)?.tree_id()?.detach();
-            write_working_tree_index(repo, w_tree)?;
-        }
     }
 
     // Append the reflog entry and move refs/stash to the new W commit.
@@ -1024,349 +998,102 @@ fn push(repo: &gix::Repository, opts: &PushOpts) -> Result<ExitCode> {
         println!("Saved working directory and index state {stash_msg}");
     }
 
-    // Patch mode subtracts exactly the hunks that were taken: git pipes the same
-    // patch it built the stash from back through `git apply -R`, which leaves
-    // every *unselected* edit on disk untouched — a tree-level reset could not,
-    // since two hunks of one file can land on opposite sides of the selection.
-    //
-    // Both children start in the top-level directory the parent moved to (builtin/stash.c:
-    // 1868-1893, no `cp.dir`): `apply` run from a subdirectory skips every patch outside it,
-    // and the reset reads `add_pathspecs()`' `:(prefix:N)` originals there.
-    if let Some(patch) = &patch {
-        let (ok, _) = super::add_patch::run_git(
-            &["apply".to_string(), "-R".to_string()],
-            Some(patch),
-            false,
-            repo.workdir(),
-        )?;
-        if !ok {
-            if !opts.quiet {
-                eprintln!("Cannot remove worktree changes");
+    // `do_push_stash()`'s tail is a handful of `git_cmd` children (builtin/stash.c:1760-1893),
+    // each run in the top-level directory; `run_command()` failing for any of them ends the
+    // push with -1, the stash already stored and announced. The pathspecs they are handed are
+    // `add_pathspecs()`' originals, `:(prefix:N)` magic and all.
+    let prefix = crate::setup::prefix_bytes(repo);
+    let pathspecs: Vec<String> = opts.pathspecs.iter().map(|spec| original(spec, &prefix)).collect();
+    let run = |args: Vec<String>, input: Option<&[u8]>, capture: bool| stash_child(repo, &args, input, capture, None);
+    if !(opts.patch || opts.staged_only) {
+        if opts.untracked != Untracked::No && pathspecs.is_empty() {
+            let mut args = strings(&["clean", "--force", "--quiet", "-d", ":/"]);
+            if opts.untracked == Untracked::All {
+                args.push("-x".to_string());
             }
+            if !clean_from_original_cwd(repo, &args)? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        if !pathspecs.is_empty() {
+            let mut add = strings(&["add"]);
+            if opts.untracked == Untracked::No {
+                add.push("-u".to_string());
+            }
+            if opts.untracked == Untracked::All {
+                add.push("--force".to_string());
+            }
+            add.push("--".to_string());
+            add.extend(pathspecs.iter().cloned());
+            if !run(add, None, false)?.0 {
+                return Ok(ExitCode::FAILURE);
+            }
+            let mut diff = strings(&["diff-index", "-p", "--no-color", "--cached", "--binary", "HEAD", "--"]);
+            diff.extend(pathspecs.iter().cloned());
+            let (ok, out) = run(diff, None, true)?;
+            if !ok || !run(strings(&["apply", "--index", "-R"]), Some(&out), false)?.0 {
+                return Ok(ExitCode::FAILURE);
+            }
+        } else if !run(strings(&["reset", "--hard", "-q", "--no-recurse-submodules"]), None, false)?.0 {
             return Ok(ExitCode::FAILURE);
         }
-        // `keep_index < 1`: the index still describes the pre-stash state, so git
-        // refreshes it against the worktree it just rewound.
-        if !keep_index {
-            let mut args: Vec<String> =
-                ["reset", "-q", "--refresh", "--"].iter().map(|s| (*s).to_string()).collect();
-            let prefix = crate::setup::prefix_bytes(repo);
-            args.extend(opts.pathspecs.iter().map(|spec| original(spec, &prefix)));
-            let (ok, _) = super::add_patch::run_git(&args, None, false, repo.workdir())?;
-            if !ok {
+        // `--keep-index` puts the stashed index back, unless it is the empty tree: there is
+        // nothing to restore, and the pathspec would match nothing (builtin/stash.c:1831-1866).
+        if keep_index && !i_tree_id.is_empty_tree() {
+            let mut args = strings(&["checkout", "--no-overlay"]);
+            args.push(i_tree_id.to_string());
+            args.push("--".to_string());
+            if pathspecs.is_empty() {
+                args.push(":/".to_string());
+            } else {
+                args.extend(pathspecs.iter().cloned());
+            }
+            if !run(args, None, false)?.0 {
                 return Ok(ExitCode::FAILURE);
             }
         }
         return Ok(ExitCode::SUCCESS);
     }
 
-    // With a pathspec the reset is three children (builtin/stash.c:1781-1815): `git add`
-    // stages what the pathspec names, `git diff-index --cached HEAD` takes what that staged
-    // against `HEAD`, and `git apply --index -R` reverses it. `run_command()` failing for any
-    // of them ends the push with -1, the stash already stored and announced.
-    if !opts.pathspecs.is_empty() && !opts.staged_only {
-        if let Some(code) = pathspec_reset_refusal(repo, opts, head_tree_id)? {
-            return Ok(code);
+    // `--patch` and `--staged` subtract exactly the patch the stash was built from: `apply -R`
+    // leaves every edit outside it on disk (builtin/stash.c:1868-1880), and unless the index
+    // is kept a `reset -q --refresh -- <pathspec>` puts the index back to `HEAD` (:1882-1893).
+    let patch = patch.unwrap_or_default();
+    if !run(strings(&["apply", "-R"]), Some(&patch), false)?.0 {
+        if !opts.quiet {
+            eprintln!("Cannot remove worktree changes");
         }
+        return Ok(ExitCode::FAILURE);
     }
-
-    // Reset the tracked worktree + index (untracked files handled separately
-    // below). `--keep-index` resets to the index tree rather than HEAD, which is
-    // precisely what leaves the staged changes staged and their content on disk.
-    //
-    // `-S` is neither: git subtracts the staged diff from the worktree with
-    // `git apply -R` and leaves every *unstaged* edit where it is (`do_push_stash`,
-    // builtin/stash.c) — including under `-k`, which only skips the index reset
-    // that follows. Reverting the whole path to `HEAD` here would delete work the
-    // stash does not hold.
-    //
-    // `do_push_stash()` skips that `checkout --no-overlay <i_tree>` when `i_tree` is the empty
-    // tree (builtin/stash.c:1851-1866), so a `--keep-index` push over an empty index ends at the
-    // `reset --hard` and leaves `HEAD` in the index and the worktree. `-S` keeps the flag for
-    // its own `reset -q --refresh` (builtin/stash.c:1882-1893).
-    let keep_index = keep_index && (opts.staged_only || !i_tree_id.is_empty_tree());
-    let worktree_target = match (opts.staged_only, keep_index) {
-        (true, _) => match revert_staged_in_worktree(
-            &scratch,
-            i_tree_id,
-            head_tree_id,
-            worktree_tree.unwrap_or(i_tree_id),
-        )? {
-            Ok(tree) => tree,
-            // `apply -R` failed: an unstaged edit sits on top of the staged one
-            // it would have to undo. git leaves the worktree and index untouched
-            // and fails, with the stash entry it just wrote still in place.
-            Err(blocked) => {
-                for path in blocked {
-                    // git-apply names the hunk it could not place before the
-                    // per-path verdict.
-                    if let Some(line) = first_hunk_line(repo, head_tree_id, i_tree_id, &path) {
-                        eprintln!("error: patch failed: {path}:{line}");
-                    }
-                    eprintln!("error: {path}: patch does not apply");
-                }
-                if !opts.quiet {
-                    eprintln!("Cannot remove worktree changes");
-                }
-                return Ok(ExitCode::FAILURE);
-            }
-        },
-        (false, true) => i_tree_id,
-        (false, false) => head_tree_id,
-    };
-    // The index is rebuilt wholesale from its target tree, so that tree has to
-    // describe EVERY path — not just the reset ones. Starting from `I` (what the
-    // index holds right now) and reverting only the affected paths is what keeps
-    // a staged change to an unmatched path staged, which is what git does under
-    // a pathspec. Reverting nothing is `--keep-index`.
-    //
-    // With a pathspec that tree is only ever an index: `add` and `apply --index -R` stage
-    // entry by entry and write no tree object (builtin/stash.c:1784-1815), so it is built in
-    // the scratch odb, as is the index read from it. Written to the repository, an `I` with
-    // an unmatched path staged left a dangling tree stock never has.
-    let index_odb = if opts.pathspecs.is_empty() { repo } else { &scratch };
-    // `-S` reverses every staged path in the worktree, but its `git reset -q --refresh --
-    // <pathspec>` (builtin/stash.c:1882-1893) puts back only the index entries the pathspec
-    // names: an unmatched staged path stays staged over a worktree that no longer has it.
-    let reset_paths: HashSet<BString> = if opts.staged_only && !opts.pathspecs.is_empty() {
-        let candidates: Vec<BString> = affected.iter().cloned().collect();
-        let keep = select_matching(repo, &opts.pathspecs, &candidates)?;
-        affected.iter().filter(|path| keep.contains(*path)).cloned().collect()
-    } else {
-        affected.clone()
-    };
-    let index_target = if keep_index {
-        i_tree_id
-    } else {
-        revert_paths_in_tree(index_odb, i_tree_id, head_tree_id, &reset_paths)?
-    };
-    // `-S`'s target tree lives in the scratch odb, so both readers go through it; for
-    // every other mode it is a real tree and the proxy just reads through.
-    let target_map = tree_map(&scratch, worktree_target)?;
-    // Without a pathspec, `git clean --force --quiet -d :/` runs ahead of the
-    // `reset --hard` (builtin/stash.c:1762-1780, 1819-1829): an untracked file that
-    // `HEAD` tracks — one the index had dropped — is removed and then checked out again.
-    if opts.pathspecs.is_empty() {
-        remove_stashed_untracked(repo, &untracked_paths, true);
-    }
-    let should_interrupt = AtomicBool::new(false);
-    let fresh = sync_worktree(&scratch, worktree_target, &affected, &target_map, &should_interrupt, true)?;
-    let old_index = repo.open_index()?;
-    // Which of `do_push_stash`'s three tails ran decides the extension it leaves behind.
-    //
-    // * A plain push shells out to `git reset --hard -q --no-recurse-submodules`
-    //   (builtin/stash.c:1816-1824), and a `--hard` reset ends in `prime_cache_tree()`
-    //   (builtin/reset.c:126) — fully valid, and the index it leaves *is* `HEAD`'s tree, so
-    //   repairing it produces the same nodes.
-    // * `--keep-index` without a pathspec runs that same reset and then
-    //   `git checkout --no-overlay <i_tree> -- :/` (builtin/stash.c:1848-1862), which stages
-    //   the stashed index back over `HEAD` one `add_index_entry()` per differing path. The
-    //   entries end up unchanged, so there is nothing for a carry from the *current* index to
-    //   invalidate — the baseline has to be the reset, which is what this variant carries.
-    // * Everything else — a pathspec push (`add -u` then `apply --index -R`), `-S` and
-    //   `--patch` (`apply -R`, then `git reset -q --refresh -- <paths>` unless `--keep-index`
-    //   held it back, builtin/stash.c:1877-1889) — mutates the index git had just repaired in
-    //   `do_create_stash()`, invalidating per changed path and repairing nothing.
-    let cache_tree = if keep_index && opts.pathspecs.is_empty() && !opts.patch && !opts.staged_only {
-        CacheTree::KeepIndexOverHardReset { head_tree: head_tree_id }
-    } else if keep_index || !opts.pathspecs.is_empty() {
-        // Only the pathspec branch runs `add -u`/`apply --index -R`; `--patch` and
-        // `-S --keep-index` reach here having run no index-touching child at all.
-        //
-        // Under `-u`/`-a` that child is `git add -- <ps>` *without* `-u`
-        // (builtin/stash.c: `if (!include_untracked) strvec_push(&cp_add.args, "-u")`),
-        // so it stages the untracked matches too — each through `add_index_entry()`,
-        // each invalidating its path and every directory above it, and the
-        // `apply --index -R` that removes them again repairs nothing. Counting only
-        // the tracked `affected` set left the root valid where stock leaves it
-        // invalid on every `git stash push -u <pathspec>`.
-        let mut touched = if opts.pathspecs.is_empty() { HashSet::new() } else { reset_paths.clone() };
-        if !opts.pathspecs.is_empty() {
-            touched.extend(untracked_paths.iter().cloned());
-        }
-        CacheTree::LikeMixedReset { touched }
-    } else {
-        CacheTree::LikeUnpackTrees
-    };
-    write_target_index(index_odb, index_target, &old_index, &fresh, cache_tree)?;
-
-    // With a pathspec the untracked matches leave through the `add` and
-    // `apply --index -R` children, after the tracked paths are reset. The reversed patch
-    // deletes only what `HEAD` lacks: an untracked path `HEAD` tracks (one the index had
-    // dropped, or a missing index) is a modification or no change at all in
-    // `diff-index --cached HEAD`, so `apply -R` leaves it at `HEAD`'s content, which the
-    // reset above already wrote (builtin/stash.c:1784-1815).
-    if !opts.pathspecs.is_empty() {
-        let head = tree_map(repo, head_tree_id)?;
-        let created: Vec<BString> =
-            untracked_paths.iter().filter(|path| !head.contains_key(*path)).cloned().collect();
-        remove_stashed_untracked(repo, &created, false);
-    }
-
-    // `do_push_stash()` clears the worktree with `reset --hard`, which logs
-    // `reset: moving to HEAD` on `HEAD` — the branch does not move, so only that one
-    // log gains an entry. Only the pathspec-less path runs that reset: with a
-    // pathspec git restores the named paths through `checkout-index`/`clean` instead,
-    // and `-S` reverses the staged patch with `apply -R`. `-S` without `--keep-index` then
-    // runs `git reset -q --refresh --` (builtin/stash.c:1882-1893): with no pathspec
-    // that mixed reset takes the same `reset_refs()` and `remove_branch_state()` arms
-    // (builtin/reset.c:534-543), so it logs the same line and moves `ORIG_HEAD` too.
-    if opts.pathspecs.is_empty() && !opts.patch && (!opts.staged_only || !keep_index) {
-        if let Ok(head_id) = repo.head_id() {
-            let id = head_id.detach();
-            // The `reset --hard` runs `reset_refs()`, which records
-            // the pre-reset `HEAD` in `ORIG_HEAD` (builtin/reset.c:314). The
-            // reset names no revision, so the value is `HEAD` itself — but it
-            // still *moves*, overwriting whatever an earlier operation left
-            // there, which is what a `git stash push` in a repository that has
-            // stashed before is observed to do. `--keep-index` and `-u`/`-a`
-            // take the same branch of `do_push_stash()`, and `-S` reaches the
-            // mixed reset that writes it as well; a pathspec (`git apply -R`) or
-            // `-S --keep-index` runs no ref-moving reset, and neither writes it.
-            super::reset::set_orig_head(repo, id)?;
-            // …and then `refs_update_ref(…, "HEAD", oid, orig, 0, …)` (builtin/reset.c:320-322),
-            // a transaction of its own whatever `HEAD` is: an attached `HEAD` logs `reset:
-            // moving to HEAD` through the branch it follows, a detached one is a plain ref
-            // whose unchanged value logs nothing.
-            super::reset::move_head(repo, id, "HEAD")?;
-        }
-        // …and ends in `remove_branch_state()` (builtin/reset.c:542-543). A
-        // `die()` there is the child's: its `fatal:` line is all that is printed,
-        // and `run_command()` failing makes `do_push_stash()` return -1 — exit 128,
-        // or 1 for the assumed push (builtin/stash.c:1822-1825, 2498-2525), with the stash already stored.
-        if let Err(err) = super::reset::remove_branch_state(repo, false) {
-            eprintln!("fatal: {err}");
+    if !keep_index {
+        let mut args = strings(&["reset", "-q", "--refresh", "--"]);
+        args.extend(pathspecs.iter().cloned());
+        if !run(args, None, false)?.0 {
             return Ok(ExitCode::FAILURE);
         }
     }
-
-    // `--keep-index` stages the stashed index back with
-    // `git checkout --no-overlay <i_tree> -- <ps>` (builtin/stash.c:1848-1862), and
-    // `run_command()`'s non-zero status ends `do_push_stash()`. A pathspec naming
-    // nothing in `I` is exactly what makes that child fail — `git stash push -a -k
-    // -- <an ignored file>` stores and announces the stash, then reports
-    // `error: pathspec '…' did not match any file(s) known to git` and fails (`-1`).
-    // The check at the top of the push could not have caught it: `-a` skips it.
-    //
-    // `--no-overlay` matches the pathspec against the index as well as the tree
-    // (`mark_ce_for_checkout_no_overlay()`, builtin/checkout.c:421-436), and after
-    // `apply --index -R` the matched part of the index is exactly `HEAD`'s, so a path
-    // `HEAD` tracks matches even where `I` dropped it — the checkout then removes it.
-    if keep_index && !opts.pathspecs.is_empty() && !opts.staged_only {
-        let mut staged: Vec<BString> = tree_map(repo, i_tree_id)?.into_keys().collect();
-        staged.extend(tree_map(repo, head_tree_id)?.into_keys());
-        if let Some(code) = report_path_error(repo, &opts.pathspecs, &staged, false)? {
-            return Ok(code);
-        }
-    }
-
     Ok(ExitCode::SUCCESS)
 }
 
-/// The untracked files now live in the stash's third parent, so git removes
-/// them from the worktree — with `git clean --force --quiet -d`, whose `-d`
-/// also takes the directories they leave empty.
-fn remove_stashed_untracked(repo: &gix::Repository, untracked_paths: &[BString], by_clean: bool) {
-    let Some(root) = repo.workdir() else { return };
-    for path in untracked_paths {
-        let abs = root.join(gix::path::from_bstr(path.as_bstr()).as_ref());
-        let _ = std::fs::remove_file(&abs);
-    }
-    remove_emptied_dirs(repo, untracked_paths, by_clean);
-}
-
-/// The first two children of `do_push_stash()`'s pathspec reset and the refusals of the
-/// third (builtin/stash.c:1784-1815). `None` when the reversed patch applies, which the
-/// caller's reset then carries out.
-///
-/// `git add -- <ps>` runs as the child git runs — `-u` unless untracked files were taken,
-/// `--force` under `-a` — at the top level with each spec's `original` form, so its refusals
-/// (a spec matching no file, an ignored path named outright) are its own. What it leaves
-/// staged is compared with `HEAD` over the pathspec, as `diff-index --cached HEAD -- <ps>`
-/// does, and `apply --index -R` refuses that patch before touching anything in two ways:
-///
-/// * no patch at all, `error: No valid patches in input (allow with "--allow-empty")`
-///   (apply.c:4945-4950) — an untracked file `HEAD` tracks with the same content, staged by
-///   `add` straight back to `HEAD`'s entry;
-/// * a path the reversed patch would create while the worktree has a file there
-///   (`check_to_create()`, apply.c:3941-3985, reported at :4120-4123) — a path the index
-///   dropped that `add -u` does not stage back. Every such path is reported, in patch order.
-fn pathspec_reset_refusal(
-    repo: &gix::Repository,
-    opts: &PushOpts,
-    head_tree_id: ObjectId,
-) -> Result<Option<ExitCode>> {
-    let mut args = vec!["add".to_string()];
-    if opts.untracked == Untracked::No {
-        args.push("-u".to_string());
-    }
-    if opts.untracked == Untracked::All {
-        args.push("--force".to_string());
-    }
-    args.push("--".to_string());
-    let prefix = crate::setup::prefix_bytes(repo);
-    args.extend(opts.pathspecs.iter().map(|spec| original(spec, &prefix)));
-    let (ok, _) = super::add_patch::run_git(&args, None, false, repo.workdir())?;
-    if !ok {
-        return Ok(Some(ExitCode::FAILURE));
-    }
-
-    let head = tree_map(repo, head_tree_id)?;
-    let index = crate::index_open::or_empty(repo)?;
-    let backing = index.path_backing();
-    let staged: HashMap<BString, (ObjectId, Mode)> = index
-        .entries()
-        .iter()
-        .filter(|e| e.stage() == gix::index::entry::Stage::Unconflicted)
-        .map(|e| (e.path_in(backing).to_owned(), (e.id, e.mode)))
-        .collect();
-    let mut candidates: Vec<BString> = head.keys().chain(staged.keys()).cloned().collect();
-    candidates.sort();
-    candidates.dedup();
-    let matched = select_matching(repo, &opts.pathspecs, &candidates)?;
-    // `diff-index` walks the index and the tree in path order, which is the order
-    // `apply` checks the patches in.
-    let mut reversed: Vec<&BString> =
-        candidates.iter().filter(|p| matched.contains(*p) && staged.get(*p) != head.get(*p)).collect();
-    reversed.sort();
-    if reversed.is_empty() {
-        eprintln!("error: No valid patches in input (allow with \"--allow-empty\")");
-        return Ok(Some(ExitCode::FAILURE));
-    }
-    let mut refused = false;
-    for path in reversed {
-        // Only a deletion from `HEAD` reverses into a creation.
-        if !head.contains_key(path) || staged.contains_key(path) {
-            continue;
+/// The `git clean --force --quiet -d :/ [-x]` child that takes the stashed untracked files
+/// away (builtin/stash.c:1760-1780): run from `startup_info->original_cwd` with
+/// `GIT_WORK_TREE` naming the work tree when the push was started below the top, so the
+/// directory the user stands in is not removed from under them.
+fn clean_from_original_cwd(repo: &gix::Repository, args: &[String]) -> Result<bool> {
+    let Some(top) = repo.workdir() else { return Ok(false) };
+    let top_real = gix::path::realpath(top).unwrap_or_else(|_| top.to_owned());
+    crate::cstdio::before_spawn();
+    let mut cmd = std::process::Command::new(crate::hosted::git_exe()?);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    match crate::worktree::original_cwd().filter(|cwd| *cwd != top_real.as_path()) {
+        Some(cwd) => {
+            cmd.current_dir(cwd).env("GIT_WORK_TREE", &top_real);
         }
-        let Some(full) = repo.workdir_path(path.as_bstr()) else { continue };
-        let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
-        if meta.is_dir() || has_symlink_leading_path(repo, path.as_bstr()) {
-            continue;
-        }
-        eprintln!("error: {path}: already exists in working directory");
-        refused = true;
-    }
-    Ok(refused.then_some(ExitCode::FAILURE))
-}
-
-/// `has_symlink_leading_path()` (symlinks.c): whether a directory above `path` is a symlink.
-fn has_symlink_leading_path(repo: &gix::Repository, path: &BStr) -> bool {
-    let Some(root) = repo.workdir() else { return false };
-    let mut dir = root.to_path_buf();
-    let mut components = path.split_str("/").peekable();
-    while let Some(component) = components.next() {
-        if components.peek().is_none() {
-            return false;
-        }
-        dir.push(gix::path::from_bstr(component.as_bstr()).as_ref());
-        match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.file_type().is_symlink() => return true,
-            Ok(meta) if meta.is_dir() => {}
-            _ => return false,
+        None => {
+            cmd.current_dir(top);
         }
     }
-    false
+    Ok(cmd.status()?.success())
 }
 
 /// Pathspec matching for a push, over the same `repo.pathspec()` engine `rm`,
@@ -1848,16 +1575,13 @@ struct StashBuild {
     i_tree_id: ObjectId,
     /// Every path touched by the staged/unstaged changes, for the reset step.
     affected: HashSet<BString>,
-    /// The tree the worktree currently holds, built only for `-S`: there the
-    /// stash (`W` == `I`) is not what is on disk, and the reset has to subtract
-    /// the staged diff from *this* tree rather than jump to `HEAD`.
-    worktree_tree: Option<ObjectId>,
     /// Untracked (and with `-a`, ignored) files captured into the third parent,
     /// which `push` deletes from the worktree afterwards.
     untracked_paths: Vec<BString>,
-    /// `-p`: the `diff-tree -p -U1 HEAD <w_tree>` text `stash_patch()` produced,
-    /// which `push` reverses out of the worktree with `git apply -R`. Empty means
-    /// nothing was selected — `do_create_stash()` stops there. `None` without `-p`.
+    /// `-p` and `-S`: the `diff-tree -p -U1 HEAD <w_tree>` text `stash_patch()` or
+    /// `stash_staged()` produced, which `push` reverses out of the worktree with
+    /// `git apply -R`. Empty means nothing was selected or staged — `do_create_stash()`
+    /// stops there. `None` for every other push.
     patch: Option<Vec<u8>>,
 }
 
@@ -1868,11 +1592,6 @@ struct StashBuild {
 /// `W` id). The caller has already verified HEAD is born and the tree is dirty.
 fn build_stash_commit(
     repo: &gix::Repository,
-    // `-S` needs a picture of what the worktree currently holds, which git never
-    // hashes (it reverses the staged patch over the files themselves). Building it here
-    // as a tree is how the reset is computed, so the objects it needs go to this
-    // memory-backed handle and leave no trace in the repository's object database.
-    scratch: &gix::Repository,
     message: Option<&str>,
     opts: &PushOpts,
 ) -> Result<StashBuild> {
@@ -2034,13 +1753,9 @@ fn build_stash_commit(
     // (builtin/stash.c:1339-1365), so its "No staged changes" and the `apply -R` that
     // follows cover every staged path, and only the closing `reset -- <pathspec>` is
     // limited (builtin/stash.c:1882-1893) — `push` narrows that set itself.
-    let worktree_tree = if opts.staged_only {
-        let tree = tree_with_worktree_mods(scratch, i_tree_id, &wt_mods)?;
+    if opts.staged_only {
         wt_mods.clear();
-        Some(tree)
-    } else {
-        None
-    };
+    }
     if !opts.pathspecs.is_empty() && !opts.staged_only {
         let mut candidates: Vec<BString> = wt_mods.iter().map(|(p, _)| p.clone()).collect();
         candidates.extend(affected.iter().cloned());
@@ -2078,17 +1793,12 @@ fn build_stash_commit(
     let mut parents = vec![head_id, index_commit];
     if opts.untracked != Untracked::No {
         untracked_paths = collect_untracked(repo, opts)?;
-        let (mut pipeline, wt_index) = repo.filter_pipeline(None)?;
-        let empty = repo.empty_tree().id().detach();
-        let mut u_editor = repo.edit_tree(empty)?;
-        for path in &untracked_paths {
-            if let Some((id, kind, _md)) =
-                pipeline.worktree_file_to_object(path.as_bstr(), &wt_index)?
-            {
-                u_editor.upsert(path.as_bstr(), kind, id)?;
+        let Some(u_tree_id) = save_untracked_files(repo, &untracked_paths)? else {
+            if !opts.quiet {
+                eprintln!("Cannot save the untracked files");
             }
-        }
-        let u_tree_id = u_editor.write()?.detach();
+            return Err(anyhow::Error::new(crate::fatal::Silent(1)));
+        };
         let u_msg = format!("untracked files on {branch}: {head_short} {subject}");
         // Parentless, like git's `u_commit`: the untracked tree stands alone. git
         // writes this parent whenever `-u`/`-a` was asked for — even when nothing was
@@ -2139,7 +1849,22 @@ fn build_stash_commit(
             }
             return Err(anyhow::Error::new(crate::fatal::Silent(1)));
         }
-        (tree_with_worktree_mods(repo, i_tree_id, &wt_mods)?, None)
+        let built = if opts.staged_only {
+            stash_staged(repo, i_tree_id)?.map(|patch| (i_tree_id, Some(patch)))
+        } else {
+            stash_working_tree(repo, i_tree_id, &wt_mods)?.map(|tree| (tree, None))
+        };
+        let Some(built) = built else {
+            if !opts.quiet {
+                if opts.staged_only {
+                    eprintln!("Cannot save the current staged state");
+                } else {
+                    eprintln!("Cannot save the current worktree state");
+                }
+            }
+            return Err(anyhow::Error::new(crate::fatal::Silent(1)));
+        };
+        built
     };
 
     // `} else if (ret > 0) { goto done; }` — `stash_patch()` answers 1 for "the user took
@@ -2156,7 +1881,6 @@ fn build_stash_commit(
         i_tree_id,
         affected,
         untracked_paths,
-        worktree_tree,
         patch,
     })
 }
@@ -2190,13 +1914,24 @@ fn stash_patch(repo: &gix::Repository, opts: &PushOpts) -> Result<(ObjectId, Vec
         // (the mode's diff command already names `HEAD`) and no `DISALLOW_EDIT`.
         // Its status is deliberately dropped, exactly as `stash_patch()` drops it:
         // what was selected is decided by the tree the selector left behind.
-        let _ = super::add_patch::run_in_index(
+        //
+        // `stash_patch()` points `the_repository->index_file` and `GIT_INDEX_FILE` at the stash
+        // index for the selector's run and puts both back after it (builtin/stash.c:1401-1413),
+        // so the `post-index-change` hook of the selector's own refresh sees it too.
+        let previous = std::env::var_os("GIT_INDEX_FILE");
+        std::env::set_var("GIT_INDEX_FILE", stash_index_path(repo));
+        let selected = super::add_patch::run_in_index(
             repo,
             super::add_patch::Mode::Stash,
             &index_file,
             opts.interactive,
             &opts.pathspecs,
-        )?;
+        );
+        match previous.filter(|v| !v.is_empty()) {
+            Some(v) => std::env::set_var("GIT_INDEX_FILE", v),
+            None => std::env::remove_var("GIT_INDEX_FILE"),
+        }
+        let _ = selected?;
         let w_tree = super::history::tree_of_index_file(repo, &index_file)
             .ok_or_else(|| anyhow!("Cannot save the current worktree state"))?;
         let args: Vec<String> = ["diff-tree", "-p", "-U1", "HEAD", "--no-color"]
@@ -2214,201 +1949,144 @@ fn stash_patch(repo: &gix::Repository, opts: &PushOpts) -> Result<(ObjectId, Vec
     result
 }
 
-/// `base` with the unstaged worktree changes in `wt_mods` applied — the tree the
-/// files on disk currently amount to, when `base` is the index tree.
-///
-/// Blobs go through the repository's filter pipeline, so what lands in the tree
-/// is byte-identical to what `git add` would have written.
-fn tree_with_worktree_mods(
+/// `stash_index_path`: `<index_file>.stash.<pid>` (builtin/stash.c:2495-2496), spelled as
+/// `repo_get_index_file()` spells it, relative to the top-level directory setup moved to.
+/// That spelling is what a child run with `GIT_INDEX_FILE` set to it, and its hooks, see.
+fn stash_index_path(repo: &gix::Repository) -> std::path::PathBuf {
+    let mut path = crate::setup::index_file_spelled(repo).into_os_string();
+    path.push(format!(".stash.{}", std::process::id()));
+    std::path::PathBuf::from(path)
+}
+
+/// [`stash_index_path`] as this process opens it: resolved against the top-level directory,
+/// which is not where this port stands when it was started in a subdirectory.
+fn stash_index_file(repo: &gix::Repository) -> std::path::PathBuf {
+    let spelled = stash_index_path(repo);
+    match repo.workdir() {
+        Some(top) if spelled.is_relative() => top.join(spelled),
+        _ => spelled,
+    }
+}
+
+/// A `cp.git_cmd = 1` child of `do_push_stash()` and its helpers, run through
+/// `run_command()` or `pipe_command()`: in the top-level directory (no `cp.dir`), with
+/// `GIT_INDEX_FILE=<index_file>` added when one is given, stdin fed from `input`, and stdout
+/// captured when asked. `start_command()` flushes stdio first (run-command.c:743).
+fn stash_child(
     repo: &gix::Repository,
-    base: ObjectId,
+    args: &[String],
+    input: Option<&[u8]>,
+    capture: bool,
+    index_file: Option<&std::path::Path>,
+) -> Result<(bool, Vec<u8>)> {
+    crate::cstdio::before_spawn();
+    Ok(super::add_patch::run_git_in_index(args, input, capture, repo.workdir(), index_file)?)
+}
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// `paths`, each NUL-terminated, as `add_diff_to_buf()` and `get_untracked_files()` build
+/// the input of `update-index -z --stdin` (builtin/stash.c:478-496, :1225-1227).
+fn nul_terminated(paths: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in paths {
+        out.extend_from_slice(path.as_ref());
+        out.push(0);
+    }
+    out
+}
+
+/// `save_untracked_files()` (builtin/stash.c:1299-1337): a child `update-index -z --add
+/// --remove --stdin`, run with `GIT_INDEX_FILE` naming the stash index, stages the untracked
+/// files into it, and `write_index_as_tree()` reads `u_tree` back before the file is removed.
+fn save_untracked_files(repo: &gix::Repository, untracked: &[BString]) -> Result<Option<ObjectId>> {
+    let spelled = stash_index_path(repo);
+    let file = stash_index_file(repo);
+    let result = (|| -> Result<Option<ObjectId>> {
+        let args = strings(&["update-index", "-z", "--add", "--remove", "--stdin"]);
+        let input = nul_terminated(untracked.iter().map(|p| p.as_slice()));
+        if !stash_child(repo, &args, Some(&input), false, Some(&spelled))?.0 {
+            return Ok(None);
+        }
+        super::write_tree::write_index_file_as_tree(repo, &file)
+    })();
+    let _ = std::fs::remove_file(&file);
+    result
+}
+
+/// `stash_working_tree()` (builtin/stash.c:1444-1500): `W` is built in the stash index.
+///
+/// `reset_tree(&info->i_tree, 0, 0)` under `set_alternate_index_output(stash_index_path)` reads
+/// `I` over the real index with a one-way merge — an entry `I` holds unchanged keeps its stat
+/// data (`oneway_merge()`'s `keep_entry()`, unpack-trees.c) — and writes the result to the stash
+/// index, an `unpack_trees()` result (`1 0`). A child `update-index
+/// --ignore-skip-worktree-entries -z --add --remove --stdin`, run with `GIT_INDEX_FILE` naming
+/// it, stages the worktree side of every path `run_diff_index()` lists against `HEAD`, minus the
+/// directories, and `write_index_as_tree()` reads `W`'s tree back before the file is removed.
+fn stash_working_tree(
+    repo: &gix::Repository,
+    i_tree: ObjectId,
     wt_mods: &[(BString, bool)],
-) -> Result<ObjectId> {
-    if wt_mods.is_empty() {
-        return Ok(base);
-    }
-    let mut editor = repo.edit_tree(base)?;
-    let (mut pipeline, wt_index) = repo.filter_pipeline(None)?;
-    for (path, removed) in wt_mods {
-        if *removed {
-            editor.remove(path.as_bstr())?;
-            continue;
-        }
-        match pipeline.worktree_file_to_object(path.as_bstr(), &wt_index)? {
-            Some((id, kind, _md)) => {
-                editor.upsert(path.as_bstr(), kind, id)?;
+) -> Result<Option<ObjectId>> {
+    let spelled = stash_index_path(repo);
+    let file = stash_index_file(repo);
+    let result = (|| -> Result<Option<ObjectId>> {
+        let old = crate::index_open::or_empty(repo)?;
+        let mut index = repo.index_from_tree(&i_tree)?;
+        {
+            let backing = old.path_backing();
+            let kept: HashMap<&BStr, &gix::index::Entry> = old
+                .entries()
+                .iter()
+                .filter(|e| e.stage_raw() == 0)
+                .map(|e| (e.path_in(backing), e))
+                .collect();
+            let new_backing = index.path_backing().to_owned();
+            for e in index.entries_mut() {
+                if let Some(old) = kept.get(e.path_in(&new_backing)) {
+                    if old.id == e.id && old.mode == e.mode {
+                        e.stat = old.stat;
+                        e.flags = old.flags;
+                    }
+                }
             }
-            None => {
-                editor.remove(path.as_bstr())?;
-            }
         }
-    }
-    Ok(editor.write()?.detach())
+        index.set_path(&file);
+        crate::index_racy::inherit_version(&old, &mut index);
+        // `unpack_trees()` ends with `cache_tree_update(WRITE_TREE_SILENT | WRITE_TREE_REPAIR)`
+        // (unpack-trees.c:2088-2092), so `write_index_as_tree()` below has nothing to redo
+        // unless the `update-index` child staged something.
+        super::write_tree::rebuild_cache_tree(repo, &mut index);
+        crate::index_racy::mark_updated_workdir();
+        crate::index_racy::write(repo, &mut index)?;
+
+        let workdir = repo.workdir();
+        let paths = wt_mods.iter().map(|(p, _)| p).filter(|p| {
+            // `add_diff_to_buf()` skips a path that is a directory on disk (builtin/stash.c:484-485).
+            !workdir.is_some_and(|top| std::fs::symlink_metadata(top.join(gix::path::from_bstr(p.as_bstr()))).is_ok_and(|m| m.is_dir()))
+        });
+        let input = nul_terminated(paths.map(|p| p.as_slice()));
+        let args = strings(&["update-index", "--ignore-skip-worktree-entries", "-z", "--add", "--remove", "--stdin"]);
+        if !stash_child(repo, &args, Some(&input), false, Some(&spelled))?.0 {
+            return Ok(None);
+        }
+        super::write_tree::write_index_file_as_tree(repo, &file)
+    })();
+    let _ = std::fs::remove_file(&file);
+    result
 }
 
-/// The worktree tree a `-S` reset should end at: `worktree_tree` with the staged
-/// diff (`head_tree`→`index_tree`) taken back out, or `None` when that is not
-/// possible.
-///
-/// git does this with `git apply -R` of the staged patch against the files on
-/// disk (`do_push_stash`, builtin/stash.c). The equivalent three-way merge is
-/// `index_tree` as the base — what the staged change produced — with the
-/// worktree as *ours* and `HEAD` as *theirs*: an unstaged edit elsewhere in the
-/// file survives, and an unstaged edit that overlaps the staged one conflicts,
-/// which is `apply -R` failing. `apply` is all-or-nothing, so a conflict on any
-/// path returns `None` and nothing is written.
-fn revert_staged_in_worktree(
-    repo: &gix::Repository,
-    index_tree: ObjectId,
-    head_tree: ObjectId,
-    worktree_tree: ObjectId,
-) -> Result<std::result::Result<ObjectId, Vec<BString>>> {
-    // Reverting a staged *deletion* means writing the file back, and `git apply`
-    // refuses to create a path that is already there — a `git rm --cached` leaves
-    // exactly that: the entry gone from the index, the file still on disk. git
-    // reports it per path and abandons the whole reset.
-    let head = tree_map(repo, head_tree)?;
-    let staged = tree_map(repo, index_tree)?;
-    let mut in_the_way: Vec<BString> = head
-        .keys()
-        .filter(|path| !staged.contains_key(*path))
-        .filter(|path| {
-            repo.workdir_path(path.as_bstr())
-                .is_some_and(|full| full.symlink_metadata().is_ok())
-        })
-        .cloned()
-        .collect();
-    if !in_the_way.is_empty() {
-        in_the_way.sort();
-        // `git apply -R` prepends every patch after the first to its list
-        // (apply.c:4918-4928), so `check_patch_list()` reports them last path first.
-        for path in in_the_way.iter().rev() {
-            eprintln!("error: {path}: already exists in working directory");
-        }
-        // Reported with its own wording, so the caller's per-path
-        // `patch does not apply` lines would be a second, wrong explanation.
-        return Ok(Err(Vec::new()));
-    }
-
-    // Nothing unstaged: the reverse patch is the plain reset to HEAD.
-    if worktree_tree == index_tree {
-        return Ok(Ok(head_tree));
-    }
-    let labels = gix::merge::blob::builtin_driver::text::Labels::default();
-    // ```c
-    // strvec_pushl(&cp_diff.args, "diff-index", "-p", "--cached", "--binary", ...
-    // ...
-    // strvec_pushl(&cp.args, "apply", "-R", NULL);
-    // ```
-    //
-    // (`do_create_stash()`'s `stash_staged()` and `do_push_stash()`'s
-    // `patch_mode || only_staged` tail, builtin/stash.c:1665-1673.) The patch git
-    // reverses is a `diff-index` with **no** `-M`, so a staged `git mv` is a
-    // deletion plus an addition and `git apply -R` has to delete the new path
-    // byte-for-byte as it was staged. An unstaged edit on top of that path makes
-    // the reverse hunk not apply — stock's `error: patch failed: <path>:1` and
-    // `Cannot remove worktree changes`.
-    //
-    // This three-way merge stands in for that apply, and it has to be handed the
-    // same blindness: with rename tracking on, `merge_trees` pairs `I`'s
-    // `near-renamed.txt` with `HEAD`'s `near.txt`, calls it a rename the other
-    // side modified, and resolves cleanly — the port then reset the worktree and
-    // exited 0 where both gits refuse. `rewrites = None` turns the pair back into
-    // the modify/delete conflict `apply -R` sees.
-    let merge_options = repo.tree_merge_options()?.with_rewrites(None);
-    let mut merge =
-        repo.merge_trees(index_tree, worktree_tree, head_tree, labels, merge_options)?;
-    let unresolved = gix::merge::tree::TreatAsUnresolved::git();
-    let blocked: Vec<BString> = merge
-        .conflicts
-        .iter()
-        .filter(|c| c.is_unresolved(unresolved))
-        .map(|c| c.changes_in_resolution().0.location().to_owned())
-        .collect();
-    if !blocked.is_empty() {
-        return Ok(Err(blocked));
-    }
-    Ok(Ok(merge.tree.write()?.detach()))
-}
-
-/// The line `git apply` names when the staged patch for `path` cannot be placed:
-/// the old-side start of its first hunk, counting the one line of context
-/// `stash_staged()`'s `diff-tree -U1` carries.
-///
-/// Both blobs come from trees, so this is the same patch geometry the reverse
-/// apply would have worked from — no worktree state is involved.
-fn first_hunk_line(
-    repo: &gix::Repository,
-    head_tree: ObjectId,
-    index_tree: ObjectId,
-    path: &BString,
-) -> Option<u32> {
-    use gix::diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
-    use gix::diff::blob::{diff_with_slider_heuristics, Algorithm, InternedInput, UnifiedDiff};
-
-    let blob = |tree: ObjectId| -> Option<Vec<u8>> {
-        let id = tree_map(repo, tree).ok()?.get(path).map(|(id, _)| *id)?;
-        Some(repo.find_object(id).ok()?.detach().data)
-    };
-    let new = blob(index_tree)?;
-    // A path the staged change *created* has no old side: the forward hunk is
-    // `@@ -0,0 +1,<n> @@` and the reversed one `@@ -1,<n> +0,0 @@`, so the line
-    // `git apply` names is 1. Measured on stock 2.55.0 against a staged
-    // `git mv` whose destination was then edited in the worktree —
-    // `error: patch failed: near-renamed.txt:1`.
-    let Some(old) = blob(head_tree) else {
-        return Some(1);
-    };
-    let worktree = repo
-        .workdir_path(path.as_bstr())
-        .and_then(|full| std::fs::read(full).ok())?;
-
-    /// Every hunk of the staged patch as `(old-side start, new-side range)`.
-    #[derive(Default)]
-    struct Hunks(Vec<(u32, std::ops::Range<usize>)>);
-    impl ConsumeHunk for Hunks {
-        type Out = Vec<(u32, std::ops::Range<usize>)>;
-        fn consume_hunk(
-            &mut self,
-            header: HunkHeader,
-            _lines: &[(DiffLineKind, &[u8])],
-        ) -> std::io::Result<()> {
-            let start = header.after_hunk_start.saturating_sub(1) as usize;
-            self.0
-                .push((header.before_hunk_start, start..start + header.after_hunk_len as usize));
-            Ok(())
-        }
-        fn finish(self) -> Self::Out {
-            self.0
-        }
-    }
-
-    let input = InternedInput::new(old.as_slice(), new.as_slice());
-    let diff = diff_with_slider_heuristics(Algorithm::Myers, &input);
-    // `stash_staged()` generates the patch with `-U1`, and a hunk header's start
-    // counts that context line.
-    let hunks = UnifiedDiff::new(&diff, &input, Hunks::default(), ContextSize::symmetrical(1))
-        .consume()
-        .ok()?;
-
-    // `git apply` names the hunk it could not place, not the first one. A hunk
-    // reverse-applies only if its *new* side — what the staged change produced —
-    // is still in the worktree to be taken back out; `apply` searches for it with
-    // some drift, so its presence anywhere is the test.
-    let index_lines: Vec<&[u8]> = new.split_inclusive(|b| *b == b'\n').collect();
-    let worktree_lines: Vec<&[u8]> = worktree.split_inclusive(|b| *b == b'\n').collect();
-    let applies = |range: &std::ops::Range<usize>| -> bool {
-        let want = match index_lines.get(range.clone()) {
-            Some(lines) if !lines.is_empty() => lines,
-            _ => return true,
-        };
-        worktree_lines.windows(want.len()).any(|w| w == want)
-    };
-    hunks
-        .iter()
-        .find(|(_, range)| !applies(range))
-        .or_else(|| hunks.first())
-        .map(|(before_start, _)| *before_start)
+/// `stash_staged()` (builtin/stash.c:1339-1370): `W` is the index tree itself, and the patch
+/// the push later reverses out of the worktree is `git diff-tree -p --binary --no-color -U1
+/// HEAD <w_tree>`. An empty patch is `No staged changes`.
+fn stash_staged(repo: &gix::Repository, w_tree: ObjectId) -> Result<Option<Vec<u8>>> {
+    let mut args = strings(&["diff-tree", "-p", "--binary", "--no-color", "-U1", "HEAD"]);
+    args.push(w_tree.to_string());
+    args.push("--".to_string());
+    let (ok, patch) = stash_child(repo, &args, None, true, None)?;
+    Ok(ok.then_some(patch))
 }
 
 /// `apply_cached()` of `diff_tree_binary()`'s patch and the `write_index_as_tree(&index_tree, …)`
@@ -2448,34 +2126,14 @@ fn apply_cached_index_tree(
     if !ok {
         return Ok(Err(format!("could not generate diff {w_commit}^!.")));
     }
-    // git's `apply` child starts in the top-level directory setup_git_directory_gently() moved the
-    // parent to (setup.c:1957-1959), so the paths it gets are taken from there; this port's
-    // process stays in the cwd, where `git_dir()` may be relative (`../.git` from a
-    // subdirectory), so the `GIT_INDEX_FILE` the child resolves from the worktree must be
-    // absolute.
-    let index_file = std::path::absolute(repo.git_dir().join(format!("index.stash.{}", std::process::id())))?;
-    let result = (|| -> Result<std::result::Result<ObjectId, String>> {
-        std::fs::copy(repo.index_path(), &index_file)?;
-        let exe = crate::hosted::git_exe()?;
-        let mut child = std::process::Command::new(exe)
-            .args(["apply", "--cached"])
-            .current_dir(repo.workdir().unwrap_or_else(|| repo.git_dir()))
-            .env("GIT_INDEX_FILE", &index_file)
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-        {
-            use std::io::Write as _;
-            let mut stdin = child.stdin.take().expect("stdin piped");
-            let _ = stdin.write_all(&patch);
-        }
-        if !child.wait()?.success() {
-            return Ok(Err("conflicts in index. Try without --index.".to_string()));
-        }
-        Ok(super::history::tree_of_index_file(repo, &index_file)
-            .ok_or_else(|| "could not save index tree".to_string()))
-    })();
-    let _ = std::fs::remove_file(&index_file);
-    result
+    // `apply_cached()`: `git apply --cached` stages the patch into the repository's own index
+    // (builtin/stash.c:442-454), then the index is read back and `write_index_as_tree()` takes
+    // `index_tree` from it (:686-689), writing it once more for its cache-tree.
+    if !stash_child(repo, &strings(&["apply", "--cached"]), Some(&patch), false, None)?.0 {
+        return Ok(Err("conflicts in index. Try without --index.".to_string()));
+    }
+    Ok(super::write_tree::write_index_file_as_tree(repo, &repo.index_path())?
+        .ok_or_else(|| "could not save index tree".to_string()))
 }
 
 /// `repo_refresh_and_write_index()` refusing an unmerged index, which is how a
@@ -2504,39 +2162,6 @@ fn refuse_unmerged_index(repo: &gix::Repository) -> Result<Option<ExitCode>> {
     }
     eprintln!("error: could not write index");
     Ok(Some(ExitCode::FAILURE))
-}
-
-/// The one lasting trace of `stash_working_tree()`'s temporary index (builtin/stash.c:1444-1500).
-///
-/// git builds `W`'s tree in `.git/index.stash.<pid>`: `reset_tree()` writes the index tree
-/// there, a child `git update-index --add --remove --stdin` run with `GIT_INDEX_FILE` pointing
-/// at it stages the worktree's changes, and `write_index_as_tree()` reads the tree back before
-/// the file is removed. The child reads a whole index, and under `core.splitIndex=true`
-/// `tweak_split_index()` orders it split (read-cache.c:1932-1946), so its write puts a new
-/// `sharedindex.<id>` beside the real index — one that outlives the temporary file until
-/// `splitIndex.sharedIndexExpire` reaps it. This port builds the tree without an index, so it
-/// writes that index here for the shared half it leaves behind: `W`'s tracked entries, each
-/// with the stat of the file it was hashed from.
-fn write_working_tree_index(repo: &gix::Repository, w_tree: ObjectId) -> Result<()> {
-    if crate::config::split_index(repo) != Some(true) || repo.workdir().is_none() {
-        return Ok(());
-    }
-    let path = repo.git_dir().join(format!("index.stash.{}", std::process::id()));
-    let state: gix::index::State = repo.index_from_tree(&w_tree)?.into();
-    let mut temp = gix::index::File::from_state(state, path.clone());
-    let backing = temp.path_backing().to_owned();
-    for e in temp.entries_mut() {
-        let Some(full) = repo.workdir_path(e.path_in(&backing)) else { continue };
-        if let Ok(md) = gix::index::fs::Metadata::from_path_no_follow(&full) {
-            if let Ok(stat) = Stat::from_fs(&md) {
-                e.stat = stat;
-            }
-        }
-    }
-    let written = temp.write_split(repo.git_dir(), crate::config::index_write_options(repo));
-    let _ = std::fs::remove_file(&path);
-    written.map_err(|e| anyhow!("could not write temporary index {}: {e}", path.display()))?;
-    Ok(())
 }
 
 /// `repo_refresh_and_write_index(the_repository, REFRESH_QUIET, 0, 0, NULL, NULL, NULL)`
@@ -2620,7 +2245,7 @@ pub(crate) fn create_snapshot(repo: &gix::Repository) -> Result<Option<ObjectId>
     }
     // The `stash create` child's own `die()` reaches stderr, and the parent follows it with
     // `die(_("stash failed"))` (builtin/merge.c:365-366).
-    let built = child_stash_create(build_stash_commit(repo, repo, None, &PushOpts::with_message(None)), "stash failed")?;
+    let built = child_stash_create(build_stash_commit(repo, None, &PushOpts::with_message(None)), "stash failed")?;
     // Not `--patch`, so `do_create_stash()` always reached its `commit_tree()` for `W`.
     Ok(built.w_commit)
 }
@@ -2746,16 +2371,14 @@ fn create_stash(repo: &gix::Repository, args: &[String]) -> Result<Option<ExitCo
     if let Some(code) = refuse_unmerged_create(repo)? {
         return Ok(Some(code));
     }
-    // `i_tree` comes from `write_index_as_tree()` (builtin/stash.c:1561), which writes the
-    // refreshed index back once more when its cache-tree was not fully valid.
-    if let Some(mut index) = crate::held_index::take() {
-        let _ = super::write_tree::refresh_cache_tree(repo, &mut index, false)?;
-    }
+    // `i_tree` comes from one `write_index_as_tree()` (builtin/stash.c:1561), which
+    // [`build_stash_commit`] runs.
+    crate::held_index::discard();
     // `strbuf_join_argv()` over the remaining words; an empty result is the
     // no-message case, so `git stash create ''` prints the same `WIP on …` commit
     // a bare `git stash create` does.
     let message = Some(args.join(" ")).filter(|m| !m.is_empty());
-    let built = build_stash_commit(repo, repo, message.as_deref(), &PushOpts::with_message(None))?;
+    let built = build_stash_commit(repo, message.as_deref(), &PushOpts::with_message(None))?;
     println!("{}", built.w_commit.expect("`create` never takes the --patch branch"));
     Ok(Some(ExitCode::SUCCESS))
 }
@@ -4125,51 +3748,17 @@ fn restore_stash_commit(
                 return Ok(Err(failed()));
             }
         }
-        // The `--index` arm ends on `reset_head()`, which is
-        // `git reset --quiet --refresh` as a *child command*
-        // (builtin/stash.c) — a mixed reset naming no revision, so
-        // `builtin/reset.c` takes its `if (!pathspec.nr && !unborn)` branch and
-        // runs `reset_refs()`: `HEAD` gains a `reset: moving to HEAD` entry and
-        // `ORIG_HEAD` is rewritten, both to the commit `HEAD` is already on.
-        // Observed under `GIT_TRACE=1` on git 2.50.1 as the third child of
-        // `git stash branch`, and on every `git stash apply --index` that gets
-        // this far. It happens before the merge, so a stash that then conflicts
-        // has still logged it.
-        //
-        // Appended rather than recorded: this is a *separate* `git reset` from
-        // the one the `git stash push` before it ran, and stock keeps both lines
-        // even though they carry the same message.
-        // The message is `set_reflog_message()`'s (builtin/reset.c): a caller that
-        // set `GIT_REFLOG_ACTION` — `git merge`'s `restore_state()` is the one that
-        // reaches here in process — gets `<action>: updating HEAD` instead of the
-        // standalone `reset: moving to HEAD`. That is why stock's failed merge over
-        // a staged change leaves exactly one `merge <heads>: updating HEAD` line:
-        // this reset writes it, and merge itself writes nothing.
-        //
-        // The reset also *moves the index*: a mixed reset naming no revision reloads it
-        // from `HEAD`, dropping whatever `apply_cached()` had just staged there along with
-        // anything the caller had staged. The merge that follows then compares that index
-        // against `c_tree`, the tree the index held a moment earlier — so any staged work
-        // at all makes `unclean()` refuse the whole apply. Rewriting the index is only
-        // observable when `HEAD`'s tree and `c_tree` actually differ, which is exactly the
-        // case that refuses; when they agree the reset is a content no-op and the entries
-        // (and their stat data) are left alone.
-        if let Ok(head_id) = repo.head_id() {
-            let id = head_id.detach();
-            let msg = super::reset::reflog_message("updating HEAD", Some("HEAD"));
-            super::checkout::append_head_log(repo, Some(id), Some(id), &msg);
-            super::reset::set_orig_head(repo, id)?;
-
-            let head_tree = repo.find_commit(id)?.tree_id()?.detach();
+        // The `--index` arm ends on `reset_head()`, `git reset --quiet --refresh` as a child
+        // command (builtin/stash.c:456-466, :692), and the index is read back after it. A
+        // mixed reset naming no revision reloads the index from `HEAD`, logs `reset: moving to
+        // HEAD` (or `<GIT_REFLOG_ACTION>: updating HEAD`) and rewrites `ORIG_HEAD`, dropping
+        // whatever `apply_cached()` had just staged along with anything the caller had staged.
+        // The merge that follows compares that index against `c_tree`, the tree the index
+        // held a moment earlier, so any staged work at all makes `unclean()` refuse the apply.
+        let _ = stash_child(repo, &strings(&["reset", "--quiet", "--refresh"]), None, false, None)?;
+        old_index = crate::index_open::or_empty(repo)?;
+        if let Ok(head_tree) = repo.head_tree_id().map(|id| id.detach()) {
             if head_tree != c_tree {
-                write_target_index(
-                    repo,
-                    head_tree,
-                    &old_index,
-                    &HashMap::new(),
-                    CacheTree::LikeMixedReset { touched: HashSet::new() },
-                )?;
-                old_index = repo.open_index()?;
                 let (head_map, ours_map) = (tree_map(repo, head_tree)?, tree_map(repo, c_tree)?);
                 let changed: Vec<BString> = head_map
                     .keys()
@@ -4284,6 +3873,9 @@ fn restore_stash_commit(
         if let Some(applied) = applied.as_mut() {
             crate::index_racy::write(repo, &mut applied.index)?;
         }
+        // `if (ret) { repo_rerere(the_repository, 0); … }` (builtin/stash.c:734-738): the
+        // conflicts the apply left are recorded as preimages before the notice.
+        super::rerere::repo_rerere(repo, None)?;
         if restore_index {
             eprintln!("Index was not unstashed.");
         }
@@ -4308,9 +3900,13 @@ fn restore_stash_commit(
             crate::index_racy::write(repo, &mut applied.index)?;
             let fresh = stats_by_path(&applied.index);
             // `reset_tree(&index_tree, 0, 0)` (builtin/stash.c:741) — `unpack_trees()`
-            // with `oneway_merge`, whose parting repair proves every node of an index
-            // that is an exact expansion of a tree the repository already has.
-            write_target_index(repo, index_tree, &old_index, &fresh, CacheTree::LikeUnpackTrees)?;
+            // with `oneway_merge` over the index the merge just wrote, whose entries'
+            // `CE_SKIP_WORKTREE` `merged_entry()` migrates (unpack-trees.c:2616-2617), whose parting
+            // repair proves every node of an index that is an exact expansion of a tree the
+            // repository already has, and whose result is `updated_workdir`
+            // (unpack-trees.c:2096).
+            crate::index_racy::mark_updated_workdir();
+            write_target_index(repo, index_tree, &applied.index, &fresh, CacheTree::LikeUnpackTrees)?;
         } else {
             unstage_after_clean_apply(repo, c_tree, &old_index, &mut applied, &should_interrupt)?;
         }
@@ -4407,11 +4003,10 @@ pub fn create_autostash_msg(repo: &gix::Repository, message: &str) -> Result<Obj
     if !repo.index_or_empty()?.entries().iter().any(|e| e.stage_raw() != 0) {
         refresh_and_write_index(repo)?;
     }
-    if let Some(mut index) = crate::held_index::take() {
-        let _ = super::write_tree::refresh_cache_tree(repo, &mut index, false)?;
-    }
+    // [`build_stash_commit`] runs `do_create_stash()`'s one `write_index_as_tree()`.
+    crate::held_index::discard();
     let StashBuild { w_commit, head_tree_id, affected, .. } = child_stash_create(
-        build_stash_commit(repo, repo, Some(message), &PushOpts::with_message(None)),
+        build_stash_commit(repo, Some(message), &PushOpts::with_message(None)),
         "Cannot autostash",
     )?;
 
@@ -4423,7 +4018,9 @@ pub fn create_autostash_msg(repo: &gix::Repository, message: &str) -> Result<Obj
     let old_index = repo.open_index()?;
     // `create_autostash()` is `git stash create` followed by `reset_head(RESET_HEAD_HARD)`
     // in-process (sequencer.c) — no `add`/`apply` child, so there is no path to invalidate
-    // beyond the ones whose entry actually moved.
+    // beyond the ones whose entry actually moved. That reset is an `unpack_trees()`
+    // (reset.c:120-204), so its index is `updated_workdir` (unpack-trees.c:2096).
+    crate::index_racy::mark_updated_workdir();
     write_target_index(
         repo,
         head_tree_id,
@@ -4439,149 +4036,76 @@ pub fn create_autostash_msg(repo: &gix::Repository, message: &str) -> Result<Obj
     Ok(w_commit.expect("autostash never takes the --patch branch"))
 }
 
-/// Re-apply an autostash `W` commit onto the *current* `HEAD` with a real
-/// three-way merge — the case `apply`/`pop` refuse. The three sides are the
-/// stash's base (`W`'s first parent tree = `HEAD` when the stash was made),
-/// *ours* (the current index's tree, e.g. the just-rebased tip), and *theirs*
-/// (the stashed worktree tree `W`). Prints git's `Applied autostash.` on a clean
-/// apply, or the conflict notice (leaving the changes recoverable) otherwise.
-/// Returns whether the apply was clean or conflicted, or
-/// [`AutostashApply::Failed`] when the `git stash apply` child would have died on its
-/// configuration — reported here, whatever `quiet` says, as
-/// [`autostash_apply_failed`] describes.
+/// Re-apply an autostash `W` commit onto the current index through a `git stash apply`
+/// child, `apply_save_autostash_oid()` (sequencer.c:4828-4870). Prints git's `Applied
+/// autostash.` on a clean apply, or stores the snapshot and prints the conflict notice
+/// otherwise, both unless `quiet`. Returns whether the apply was clean or conflicted, or
+/// [`AutostashApply::Failed`] when the child failed any other way — reported here, whatever
+/// `quiet` says, as [`autostash_apply_failed`] describes.
 pub fn apply_autostash(repo: &gix::Repository, commit_id: ObjectId, quiet: bool) -> Result<AutostashApply> {
-    if autostash_apply_child_dies(repo) {
-        autostash_apply_failed(repo, commit_id, "autostash")?;
-        return Ok(AutostashApply::Failed);
-    }
-    let commit = repo.find_commit(commit_id)?;
-    let parents: Vec<ObjectId> = commit.parent_ids().map(|id| id.detach()).collect();
-    if parents.len() < 2 {
-        crate::git_fatal!("'{commit_id}' is not a stash-like commit");
-    }
-    let base = repo.find_commit(parents[0])?.tree_id()?.detach();
-    let theirs = commit.tree_id()?.detach();
-    let old_index = repo.index_or_load_from_head()?.into_owned();
-    // *Ours* is the index, not `HEAD`: `do_apply_stash()` merges onto
-    // `write_index_as_tree(&c_tree, …)` (builtin/stash.c:661-663, 711) and
-    // unstages back to that same `c_tree` (:744). The two only differ when the
-    // caller staged something `HEAD` does not have — a fast-forward `merge
-    // --squash --autostash`, whose `finish()` applies the stash with the squash
-    // result staged over an unmoved `HEAD` (builtin/merge.c:539-541). Merging onto
-    // `HEAD` there reverted every squashed path to the pre-merge content.
-    let ours = super::merge::index_tree(repo, &old_index)?;
-
-    // `do_apply_stash()`'s labels, which is what a stash conflict is marked with
-    // wherever it is applied from: `Updated upstream` / `Stash base` / `Stashed changes`.
-    let labels = gix::merge::blob::builtin_driver::text::Labels {
-        ancestor: Some(BStr::new(b"Stash base")),
-        current: Some(BStr::new(b"Updated upstream")),
-        other: Some(BStr::new(b"Stashed changes")),
+    // `do_stash_apply()` (sequencer.c:4798-4826): a `git stash apply <oid>` child with both
+    // streams closed, so a conflicting autostash never shows the merge's own
+    // `Auto-merging <path>` / `CONFLICT (content): …` block or the closing `git status`, only
+    // the notice below. Its exit status is `STASH_APPLY_CLEAN` (0), `STASH_APPLY_CONFLICT` (1)
+    // or anything else for an error (builtin/stash.c:2499-2510). The child's own refresh,
+    // merge, unstaging and `status` write the index as a `git stash apply` does.
+    crate::cstdio::before_spawn();
+    let status = std::process::Command::new(crate::hosted::git_exe()?)
+        .args(["stash", "apply"])
+        .arg(commit_id.to_string())
+        .current_dir(repo.workdir().unwrap_or_else(|| repo.git_dir()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    let applied = match status.code() {
+        Some(0) => AutostashApply::Clean,
+        Some(1) => AutostashApply::Conflicted,
+        _ => AutostashApply::Failed,
     };
-    let should_interrupt = AtomicBool::new(false);
-    // ```c
-    // if (attempt_apply) {
-    //         child.git_cmd = 1;
-    //         child.no_stdout = 1;
-    //         child.no_stderr = 1;
-    //         strvec_push(&child.args, "stash");
-    //         strvec_push(&child.args, "apply");
-    //         strvec_push(&child.args, stash_oid);
-    //         ret = run_command(&child);
-    // }
-    // ```
-    //
-    // (`apply_save_autostash_oid()`, sequencer.c:4433-4445.) The re-apply child
-    // runs with BOTH streams closed, so a conflicting autostash never shows the
-    // merge's own `Auto-merging <path>` / `CONFLICT (content): …` block — only
-    // the notice below. This is not the `-q` of the surrounding command: the
-    // child is silenced whether or not the rebase was quiet.
-    let applied = crate::merge_apply::three_way_merge_verbose(
-        repo,
-        base,
-        ours,
-        theirs,
-        &old_index,
-        labels,
-        &should_interrupt,
-        false,
-    )?;
-    // The re-apply is a `git stash apply` child like any other, so it records
-    // the merged tree as `AUTO_MERGE` too. It only outlives the command when
-    // nothing removes it afterwards: `finish()` (builtin/merge.c:539) applies
-    // the autostash and its caller then runs `remove_merge_branch_state()`, so a
-    // `git merge --autostash` that completes leaves none, while a `rebase
-    // --autostash` — whose `finish_rebase()` has no such cleanup — does.
-    if base != theirs {
-        crate::merge_apply::write_auto_merge(repo, applied.tree_id)?;
-    }
-
-    if applied.conflicts.is_empty() {
-        // three_way_merge already wrote the merged content to the worktree. git's
-        // autostash re-applies with `stash apply` (no `--index`), so the restored
-        // changes stay UNSTAGED: reset the index to `c_tree` rather than persisting
-        // the merged index, leaving worktree-vs-index as the user's local changes.
-        let mut head_index = repo.index_from_tree(&ours)?;
-        // `apply_autostash()` re-applies with `git stash apply` and **no** `--index`, so
-        // `do_apply_stash()` finishes in `unstage_changes_unless_new(&c_tree)`
-        // (builtin/stash.c:744) — not in `reset_tree()`. That function diffs the merged
-        // index against `c_tree` and puts the pre-merge entry back for every path the merge
-        // moved, one `add_index_entry()` at a time (builtin/stash.c:615-630), then writes the
-        // index with a plain `write_locked_index()` (builtin/stash.c:637-640). Nothing
-        // repairs the cache-tree afterwards, and `add_index_entry()` invalidates the path it
-        // touches (read-cache.c:1273-1274) — so what stock leaves behind is the *merge's*
-        // cache-tree with the unstaged paths marked invalid, root included, while a directory
-        // the stash never reached still names its tree. Repairing here instead produced a
-        // fully valid extension 19 bytes longer than git's on every `pull --autostash`.
-        super::write_tree::carry_cache_tree_invalidating_changes(repo, &applied.index, &mut head_index);
-        crate::index_racy::write(repo, &mut head_index)?;
-        if !quiet {
-            // `apply_save_autostash_oid()` reports this on **stderr**, alongside
-            // every other line the autostash machinery prints.
-            eprintln!("Applied autostash.");
+    match applied {
+        AutostashApply::Clean => {
+            if !quiet {
+                // `apply_save_autostash_oid()` reports this on **stderr**, alongside
+                // every other line the autostash machinery prints.
+                eprintln!("Applied autostash.");
+            }
         }
-    } else {
-        // Keep the conflicted index (stages 1/2/3) so the user can resolve, exactly
-        // as a conflicting `git stash apply` leaves it.
-        let mut index = applied.index;
-        crate::index_racy::write(repo, &mut index)?;
-        if !quiet {
-            // ```c
-            // struct child_process store = CHILD_PROCESS_INIT;
-            //
-            // store.git_cmd = 1;
-            // strvec_push(&store.args, "stash");
-            // strvec_push(&store.args, "store");
-            // strvec_push(&store.args, "-m");
-            // strvec_push(&store.args, "autostash");
-            // strvec_push(&store.args, "-q");
-            // strvec_push(&store.args, stash_oid);
-            // ```
-            //
-            // (`apply_save_autostash_oid()`, sequencer.c:4451-4460.) A conflicting
-            // re-apply promotes the snapshot to a real stash entry — that is what
-            // makes the advice below actionable, and it is the only reason
-            // `refs/stash` exists after `git pull --rebase --autostash` hit a
-            // conflict. Leaving it out stranded the changes in a commit no ref
-            // named.
-            //
-            // The two callers that pass `quiet` — `merge`'s `end_autostash()` and
-            // the `MERGE_AUTOSTASH` apply that closes a conflicted merge's commit
-            // — run this sequence themselves, because both have to drop
-            // `MERGE_AUTOSTASH` in the middle of it.
-            store_commit(repo, commit_id, "autostash")?;
-            eprintln!("Your local changes are stashed, however applying them");
-            eprintln!("resulted in conflicts.  You can either resolve the conflicts");
-            eprintln!("and then discard the stash with \"git stash drop\", or, if you");
-            eprintln!("do not want to resolve them now, run \"git reset --hard\" and");
-            eprintln!("apply the local changes later by running \"git stash pop\".");
+        AutostashApply::Conflicted => {
+            if !quiet {
+                // ```c
+                // struct child_process store = CHILD_PROCESS_INIT;
+                //
+                // store.git_cmd = 1;
+                // strvec_push(&store.args, "stash");
+                // strvec_push(&store.args, "store");
+                // strvec_push(&store.args, "-m");
+                // strvec_push(&store.args, "autostash");
+                // strvec_push(&store.args, "-q");
+                // strvec_push(&store.args, stash_oid);
+                // ```
+                //
+                // (`apply_save_autostash_oid()`, sequencer.c:4843-4853.) A conflicting
+                // re-apply promotes the snapshot to a real stash entry — that is what
+                // makes the advice below actionable, and it is the only reason
+                // `refs/stash` exists after `git pull --rebase --autostash` hit a
+                // conflict.
+                //
+                // The two callers that pass `quiet` — `merge`'s `end_autostash()` and
+                // the `MERGE_AUTOSTASH` apply that closes a conflicted merge's commit
+                // — run this sequence themselves, because both have to drop
+                // `MERGE_AUTOSTASH` in the middle of it.
+                store_commit(repo, commit_id, "autostash")?;
+                eprintln!("Your local changes are stashed, however applying them");
+                eprintln!("resulted in conflicts.  You can either resolve the conflicts");
+                eprintln!("and then discard the stash with \"git stash drop\", or, if you");
+                eprintln!("do not want to resolve them now, run \"git reset --hard\" and");
+                eprintln!("apply the local changes later by running \"git stash pop\".");
+            }
         }
+        AutostashApply::Failed => autostash_apply_failed(repo, commit_id, "autostash")?,
     }
-    Ok(if applied.conflicts.is_empty() {
-        AutostashApply::Clean
-    } else {
-        AutostashApply::Conflicted
-    })
+    Ok(applied)
 }
 
 /// What [`apply_autostash`]'s `git stash apply` child came back with:
@@ -4591,21 +4115,6 @@ pub enum AutostashApply {
     Clean,
     Conflicted,
     Failed,
-}
-
-/// Whether the `git stash apply <oid>` child `do_stash_apply()` runs
-/// (sequencer.c:4798-4826) dies on the configuration before it merges anything:
-/// `cmd_stash`'s `repo_config(git_stash_config)` reads the four `stash.*` booleans and
-/// ends in `git_diff_basic_config` (builtin/stash.c:978-998, 2484), and
-/// `do_apply_stash()`'s `init_ui_merge_options()` (builtin/stash.c:698) runs `merge_recursive_config()` — its targeted reads, the
-/// `ui` read of `diff.algorithm`, and the `git_xmerge_config` walk (merge-ort.c:5453-5493).
-/// The child runs with `no_stderr`, so its `fatal:` is never seen.
-pub(crate) fn autostash_apply_child_dies(repo: &gix::Repository) -> bool {
-    // `validate_merge_recursive()` is the targeted reads plus the walk; the
-    // answer is all that matters here, not which read refused first.
-    crate::cmd_config::validate_stash(repo).is_err()
-        || crate::merge_apply::ui_diff_algorithm_refusal(repo).is_some()
-        || crate::cmd_config::validate_merge_recursive(repo).is_err()
 }
 
 /// `apply_save_autostash_oid()`'s tail for a `STASH_APPLY_ERROR` (sequencer.c:4843-4865):
@@ -4813,102 +4322,6 @@ fn sync_worktree(
     Ok(fresh)
 }
 
-/// Remove the directories `paths` leave empty, innermost first, stopping at the
-/// worktree root.
-///
-/// git deletes the untracked files a `push -u` captured with
-/// `git clean --force --quiet -d :/` (builtin/stash.c), and `-d` is what takes
-/// the now-empty directories with them — without this a `push -u` leaves the
-/// skeleton of every untracked directory behind.
-///
-/// `-d` only ever removes a directory `read_directory_recursive()` classified as
-/// *untracked*, and a directory holding an index entry is not one however empty
-/// the worktree copy of it is. A sparse checkout is where that shows: `outside/`
-/// carries two entries the cone leaves unwritten, so stock stashes the stray file
-/// inside it and leaves the empty directory standing (verified on git 2.50.1).
-///
-/// The user's cwd is the one directory treated apart. `by_clean`: the `clean` child
-/// runs in it (`cp.dir = startup_info->original_cwd`, builtin/stash.c:1766-1771), and
-/// its `remove_dirs()` keeps it with `Refusing to remove current working directory`
-/// on stdout, `--quiet` or not (builtin/clean.c:247-265). Otherwise the paths leave
-/// through the `apply --index -R` child, which starts at the top level and so takes
-/// the cwd too; that `rmdir` waits for [`stash`] because every path here is relative
-/// to the cwd.
-fn remove_emptied_dirs(repo: &gix::Repository, paths: &[BString], by_clean: bool) {
-    let Some(root) = repo.workdir().and_then(|r| r.canonicalize().ok()) else { return };
-    let tracked_dirs = index_dir_prefixes(repo);
-    // Canonical throughout, so the root comparison holds on a workdir reached
-    // through a symlink (`/tmp` → `/private/tmp` on macOS) — the parents walked
-    // to below stay canonical because they are prefixes of a canonical path.
-    let mut dirs: Vec<std::path::PathBuf> = paths
-        .iter()
-        .filter_map(|p| repo.workdir_path(p.as_bstr()))
-        .filter_map(|p| p.parent().and_then(|d| d.canonicalize().ok()))
-        .filter(|d| *d != root && d.starts_with(&root))
-        .collect();
-    // Deepest first, so a nested directory is gone before its parent is tried.
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    dirs.dedup();
-    let cwd = crate::worktree::original_cwd();
-    let mut refused_cwd = false;
-    for dir in dirs {
-        let mut current = dir;
-        // `remove_dir` refuses a non-empty directory, which is exactly the stop
-        // condition — and the root is never removed.
-        while current != root
-            && current.starts_with(&root)
-            && !holds_index_entries(&tracked_dirs, &root, &current)
-        {
-            if Some(current.as_path()) == cwd {
-                if std::fs::read_dir(&current).is_ok_and(|mut it| it.next().is_none()) {
-                    if !by_clean {
-                        EMPTIED_CWD.with(|slot| *slot.borrow_mut() = Some((current.clone(), root.clone())));
-                    } else if !refused_cwd {
-                        refused_cwd = true;
-                        println!("Refusing to remove current working directory");
-                    }
-                }
-                break;
-            }
-            if std::fs::remove_dir(&current).is_err() {
-                break;
-            }
-            let Some(parent) = current.parent().map(std::path::Path::to_path_buf) else { break };
-            current = parent;
-        }
-    }
-}
-
-/// Every directory the index has an entry under, as repository-relative paths
-/// with no trailing slash. Skip-worktree entries count: they are tracked, which
-/// is the only thing `clean -d` asks about.
-fn index_dir_prefixes(repo: &gix::Repository) -> HashSet<BString> {
-    let mut out = HashSet::new();
-    let Ok(index) = repo.open_index() else { return out };
-    let backing = index.path_backing();
-    for entry in index.entries() {
-        let path = entry.path_in(backing);
-        let mut end = 0;
-        while let Some(slash) = path[end..].find_byte(b'/') {
-            end += slash;
-            out.insert(BString::from(&path[..end]));
-            end += 1;
-        }
-    }
-    out
-}
-
-/// Whether `dir` — an absolute path under `root` — is one of them.
-fn holds_index_entries(
-    prefixes: &HashSet<BString>,
-    root: &std::path::Path,
-    dir: &std::path::Path,
-) -> bool {
-    let Ok(rel) = dir.strip_prefix(root) else { return false };
-    let rel = gix::path::into_bstr(rel);
-    prefixes.contains(rel.as_ref())
-}
-
 /// `unstage_changes_unless_new()` (builtin/stash.c): the index a plain
 /// `stash apply` leaves behind.
 ///
@@ -5075,35 +4488,6 @@ fn place_skipped_changes(
     Ok(())
 }
 
-/// `base` with `paths` taken from `source` instead — the tree the index should
-/// end up at when only some paths are being reset.
-///
-/// A path absent from `source` was newly added, so reverting it means dropping
-/// it from the tree entirely.
-fn revert_paths_in_tree(
-    repo: &gix::Repository,
-    base: ObjectId,
-    source: ObjectId,
-    paths: &HashSet<BString>,
-) -> Result<ObjectId> {
-    if paths.is_empty() {
-        return Ok(base);
-    }
-    let source_map = tree_map(repo, source)?;
-    let mut editor = repo.edit_tree(base)?;
-    for path in paths {
-        match source_map.get(path) {
-            Some((id, mode)) => {
-                editor.upsert(path.as_bstr(), entry_kind(*mode)?, *id)?;
-            }
-            None => {
-                editor.remove(path.as_bstr())?;
-            }
-        }
-    }
-    Ok(editor.write()?.detach())
-}
-
 /// Which shape of cache-tree the index this verb is about to write should carry.
 ///
 /// `stash` reaches an index two different ways and git leaves a different extension behind for
@@ -5129,26 +4513,6 @@ enum CacheTree<'a> {
     /// index cannot see that, which is why the set is passed in. Empty where git runs no such
     /// child: `--patch` and `-S --keep-index` skip the reset entirely (builtin/stash.c:1877-1889).
     LikeMixedReset { touched: HashSet<BString> },
-    /// `--keep-index` without a pathspec, which is **two** commands rather than a reset:
-    /// `git reset --hard -q --no-recurse-submodules` (builtin/stash.c:1816-1824) and then
-    /// `git checkout --no-overlay <i_tree> -- :/` (builtin/stash.c:1848-1862).
-    ///
-    /// The `--hard` reset ends in `prime_cache_tree()` (builtin/reset.c:126), so the
-    /// cache-tree at that point is **`HEAD`'s, fully valid** — not whatever the index carried
-    /// before, and not the repaired extension `do_create_stash()` had just written. The
-    /// checkout then stages the stash's index tree back over it, and `update_some()`
-    /// (builtin/checkout.c) leaves an entry alone when its mode and oid already match, so
-    /// only the paths where `i_tree` differs from `HEAD` go through `add_index_entry()` and
-    /// get invalidated (read-cache.c:1273-1274). Nothing repairs afterwards.
-    ///
-    /// So the answer is `HEAD` primed, with the *staged* paths — and the directories above
-    /// them — marked invalid: `""{None} "sub"{None} "sub/deeper"{valid} "other"{valid}` for a
-    /// stash that kept one staged edit under `sub/`. Carrying the current index's extension
-    /// instead cannot produce that, because `--keep-index` leaves the entries untouched and
-    /// so has nothing to invalidate against.
-    ///
-    /// `head_tree` is what the reset lands on.
-    KeepIndexOverHardReset { head_tree: ObjectId },
     /// `unstage_changes_unless_new()` (builtin/stash.c:528-641), which is where a
     /// `stash apply`/`pop` **without** a restored index ends — and the only tail of
     /// `do_apply_stash()` that is not a `read-tree`.
@@ -5263,16 +4627,6 @@ fn write_target_index(
             for path in &touched {
                 new_index.invalidate_path_in_tree(path.as_ref());
             }
-        }
-        // The `--hard` reset first: an index that is exactly `head_tree`, with the cache-tree
-        // `prime_cache_tree()` builds straight off that tree's objects (builtin/reset.c:126,
-        // cache-tree.c:897-911) — every node valid, none of them derived from the index the
-        // stash started with. `checkout --no-overlay <i_tree> -- :/` then stages the stashed
-        // index back over it, invalidating exactly the paths whose entry it had to replace.
-        CacheTree::KeepIndexOverHardReset { head_tree } => {
-            let mut reset_index = repo.index_from_tree(&head_tree)?;
-            reset_index.prime_cache_tree(&repo.objects, &head_tree)?;
-            super::write_tree::carry_cache_tree_invalidating_changes(repo, &reset_index, &mut new_index);
         }
         // The merge's repaired extension, with every entry `add_index_entry()` put back
         // knocked out along its whole path. Comparing the two indexes finds exactly the

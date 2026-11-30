@@ -103,6 +103,19 @@ impl File {
         held: Option<gix_lock::File>,
         options: write::Options,
     ) -> Result<(), Error> {
+        self.write_reconciled_into_lock(held, options, true).map(|_| ())
+    }
+
+    /// [`write_reconciled_holding()`](File::write_reconciled_holding()) that, with `commit` unset,
+    /// leaves the written lock in place and hands it back: `write_locked_index()` without
+    /// `COMMIT_LOCK` only closes the lock file (read-cache.c:3161-3164), and the caller commits
+    /// or rolls it back later.
+    pub(crate) fn write_reconciled_into_lock(
+        &mut self,
+        held: Option<gix_lock::File>,
+        options: write::Options,
+        commit: bool,
+    ) -> Result<Option<gix_lock::File>, Error> {
         let _span = gix_features::trace::detail!("gix_index::File::write()", path = ?self.path);
         let lock = match held {
             Some(lock) => lock,
@@ -110,8 +123,12 @@ impl File {
         };
         let mut lock = std::io::BufWriter::with_capacity(64 * 1024, lock);
         let (version, digest) = self.write_to(&mut lock, options)?;
-        match lock.into_inner() {
-            Ok(lock) => lock.commit()?,
+        let uncommitted = match lock.into_inner() {
+            Ok(lock) if commit => {
+                lock.commit()?;
+                None
+            }
+            Ok(lock) => Some(lock),
             Err(err) => return Err(Error::Io(err.into_error().into())),
         };
         self.state.version = version;
@@ -119,6 +136,6 @@ impl File {
         // The file on disk now carries the created or dropped cache, so the change is no
         // longer a reason for a caller to write again.
         self.state.untracked_changed = false;
-        Ok(())
+        Ok(uncommitted)
     }
 }

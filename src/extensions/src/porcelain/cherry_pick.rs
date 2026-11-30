@@ -1016,7 +1016,7 @@ pub fn cherry_pick(args: &[String]) -> Result<ExitCode> {
         head_id,
         unborn,
     };
-    read_and_refresh_cache(&repo, &mut state.index)?;
+    read_and_refresh_cache(&repo, &mut state.index, false)?;
     run_todo(&env, &mut state, &todo, 0, sequence)
 }
 
@@ -1025,9 +1025,17 @@ pub fn cherry_pick(args: &[String]) -> Result<ExitCode> {
 /// the index written back under `COMMIT_LOCK | SKIP_IF_UNCHANGED`. An entry the refresh hashes
 /// reads its attributes, and with them the index's sparse patterns (attr.c:821). The refresh
 /// `pick_commits()` repeats (sequencer.c:5134) finds the index it just wrote and moves nothing.
-pub(super) fn read_and_refresh_cache(repo: &gix::Repository, index: &mut gix::index::File) -> Result<()> {
+///
+/// `cache_changed` is the flag the in-core index already carries: `SKIP_IF_UNCHANGED` tests
+/// `istate->cache_changed`, which no write clears (read-cache.c:3333-3337), so an index an
+/// earlier `unpack_trees()` built in the same process is written whatever the refresh finds.
+pub(super) fn read_and_refresh_cache(
+    repo: &gix::Repository,
+    index: &mut gix::index::File,
+    cache_changed: bool,
+) -> Result<bool> {
     if repo.workdir().is_none() {
-        return Ok(());
+        return Ok(cache_changed);
     }
     // A refresh that dies on its first hashed entry dies before anything is refreshed.
     super::read_tree::StatCtx::refresh_or_die(repo, index)?;
@@ -1040,10 +1048,10 @@ pub(super) fn read_and_refresh_cache(repo: &gix::Repository, index: &mut gix::in
     // sequencer does not rewrite an index over a racy timestamp.
     let changed = index.entries().len() != before.len()
         || index.entries().iter().zip(&before).any(|(e, stat)| e.stat != *stat);
-    if changed {
+    if changed || cache_changed {
         crate::index_racy::write(repo, index)?;
     }
-    Ok(())
+    Ok(changed || cache_changed)
 }
 
 /// `verify_uptodate()` of each entry `twoway_merge()` hands `merged_entry()` or

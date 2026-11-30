@@ -630,6 +630,18 @@ fn err(quiet: bool, msg: &str) {
 /// `apply_all_patches()` (builtin/am.c:1539).
 pub(crate) const LINKED_ENV: &str = "ZVCS_APPLY_LINKED";
 
+/// Set by `git am -3` beside [`LINKED_ENV`] to the scratch index its `run_apply()` hands
+/// over as `apply_state.index_file` (builtin/am.c:1521-1525). git sets that field in
+/// process, so the index it names is never exported as `GIT_INDEX_FILE`, and the
+/// `post-index-change` hook the write runs sees the environment `am` itself has.
+pub(crate) const LINKED_INDEX_ENV: &str = "ZVCS_APPLY_LINKED_INDEX";
+
+/// `apply_state.index_file` when `git am` set one, see [`LINKED_INDEX_ENV`].
+fn linked_index_file() -> Option<std::path::PathBuf> {
+    std::env::var_os(LINKED_ENV)?;
+    std::env::var_os(LINKED_INDEX_ENV).map(std::path::PathBuf::from)
+}
+
 /// The exit status a [`die`] reports under [`LINKED_ENV`].
 ///
 /// git's `apply` fails two ways that both leave `git apply` at 128: a `die()`
@@ -1379,13 +1391,22 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
         if (check_index || o.ita_only) && idx_repo.is_none() {
             let repo = crate::setup::discover()?;
             _idx_lock = Some(crate::lock::RepoLock::acquire(repo.git_dir()));
-            idx_index = Some(if repo.index_path().exists() {
-                repo.open_index()?
-            } else {
-                gix::index::File::from_state(
+            idx_index = Some(match linked_index_file() {
+                // `read_index_from(state->repo->index, state->index_file, …)` (apply.c:4196-4200)
+                // over the scratch index `git am -3` names.
+                Some(path) if path.exists() => gix::index::File::at_with_git_dir(
+                    &path,
+                    Some(repo.git_dir()),
+                    repo.object_hash(),
+                    true,
+                    gix::index::decode::Options::default(),
+                )?,
+                Some(path) => gix::index::File::from_state(gix::index::State::new(repo.object_hash()), path),
+                None if repo.index_path().exists() => repo.open_index()?,
+                None => gix::index::File::from_state(
                     gix::index::State::new(repo.object_hash()),
                     repo.index_path(),
-                )
+                ),
             });
             idx_repo = Some(repo);
         }
@@ -4674,6 +4695,9 @@ fn build_fake_ancestor(patches: &[Patch], path: &str, quiet: bool) -> Result<boo
     // (`get_index_format_default()`), and `record_eoie()` governs `EOIE` as for any
     // other index write (read-cache.c:2957).
     result.write(crate::config::index_write_options_fresh(&repo))?;
+    // `write_locked_index(&result, &lock, COMMIT_LOCK)` (apply.c:4302) ends in
+    // `do_write_locked_index()`'s `post-index-change` hook (read-cache.c:3166-3170).
+    crate::index_racy::run_post_index_change(&repo);
     Ok(true)
 }
 

@@ -304,15 +304,24 @@ fn cmd_diff(repo: &gix::Repository) -> Result<ExitCode> {
     let entries = read_rr(repo)?;
     let rr_cache = rr_cache_dir(repo);
 
-    let mut out: Vec<u8> = Vec::new();
     for e in &entries {
         let id_dir = rr_cache.join(&e.hex);
-        let fail = || anyhow::anyhow!("unable to generate diff for '{}'", id_dir.display());
-
-        let minus = std::fs::read(variant_path(&id_dir, e.variant, "preimage")).map_err(|_| fail())?;
+        // `rerere_path(&buf, id, NULL)`: `git_path()`'s spelling, relative to the
+        // top of the work tree git has chdir'ed to.
+        let shown = super::prune_packed::display_objdir(repo, &id_dir);
+        let preimage = variant_path(&id_dir, e.variant, "preimage");
+        let preimage_shown = shown.join(preimage.file_name().unwrap_or_default());
         let worktree = work_path(repo, &e.path);
-        let plus = std::fs::read(&worktree).map_err(|_| fail())?;
+        // `diff_two()` returns -1 when either `read_mmfile()` failed, after its
+        // `error:`, and the caller dies (builtin/rerere.c:37-38, :119-120); the
+        // diffs of the paths before it are already out (`fflush(stdout)`).
+        let both = read_mmfile(&preimage, &preimage_shown.display().to_string())
+            .and_then(|minus| Some((minus, read_mmfile(&worktree, &e.path.to_str_lossy())?)));
+        let Some((minus, plus)) = both else {
+            crate::git_fatal!("unable to generate diff for '{}'", shown.display());
+        };
 
+        let mut out: Vec<u8> = Vec::new();
         out.extend_from_slice(b"--- a/");
         out.extend_from_slice(&e.path);
         out.extend_from_slice(b"\n+++ b/");
@@ -323,9 +332,34 @@ fn cmd_diff(repo: &gix::Repository) -> Result<ExitCode> {
         let diff = Diff::compute(Algorithm::Myers, &input);
         UnifiedDiff::new(&diff, &input, HunkWriter { out: &mut out }, ContextSize::symmetrical(3))
             .consume()?;
+        crate::cstdio::write_bytes_io(&out)?;
     }
-    crate::cstdio::write_bytes_io(&out)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `read_mmfile()` (xdiff-interface.c:158-177): the file's bytes, or `None`
+/// after the `error:` naming `shown` — `Could not stat`, `Could not open`
+/// (both with `strerror()`), or `Could not read`.
+fn read_mmfile(path: &Path, shown: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let errno = |e: &std::io::Error| crate::external::strerror(e);
+    if let Err(e) = std::fs::metadata(path) {
+        eprintln!("error: Could not stat {shown}: {}", errno(&e));
+        return None;
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("error: Could not open {shown}: {}", errno(&e));
+            return None;
+        }
+    };
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        eprintln!("error: Could not read {shown}");
+        return None;
+    }
+    Some(buf)
 }
 
 /// `rerere_clear(the_repository, &merge_rr)` as `git rebase --skip` and `--abort` call it: a
@@ -342,6 +376,7 @@ fn cmd_clear(repo: &gix::Repository) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
+    let _merge_rr_lock = hold_merge_rr(repo)?;
 
     let entries = read_rr(repo)?;
     let rr_cache = rr_cache_dir(repo);
@@ -366,6 +401,10 @@ fn cmd_gc(repo: &gix::Repository) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
+    let _merge_rr_lock = hold_merge_rr(repo)?;
+    // `setup_rerere(r, rr, 0)` (rerere.c:1285, :875-893) reads MERGE_RR before
+    // anything is pruned, so a corrupt one is `fatal: corrupt MERGE_RR` here too.
+    read_rr(repo)?;
 
     let cutoffs = rerere_gc_cutoffs(repo)?;
     let rr_cache = rr_cache_dir(repo);
@@ -482,8 +521,9 @@ fn cmd_forget(repo: &gix::Repository, paths: &[&str]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
+    let _merge_rr_lock = hold_merge_rr(repo)?;
 
-    let index = read_index(repo)?;
+    let mut index = read_index(repo)?;
     let mut rr = read_rr(repo)?;
     let mut dirs = RrDirs::default();
     let rr_cache = rr_cache_dir(repo);
@@ -523,6 +563,32 @@ fn cmd_forget(repo: &gix::Repository, paths: &[&str]) -> Result<ExitCode> {
     // status (rerere.c:1155), so a per-path failure must not reach the caller —
     // the diagnostic has already been printed by `forget_one_path`.
     let patterns: Vec<BString> = paths.iter().map(|s| BString::from(*s)).collect();
+
+    // `unmerge_index(r->index, pathspec, 0)` (rerere.c:1114-1119): "The paths may
+    // have been resolved (incorrectly); recover the original conflicted state and
+    // then find the conflicted paths." A path `rerere.autoUpdate` or `git add`
+    // already staged gets its stages back from the resolve-undo records, in core
+    // only, so its resolution can still be forgotten.
+    let undo: std::collections::HashSet<BString> = {
+        let mut spec = repo
+            .pathspec(
+                true,
+                &patterns,
+                false,
+                &index,
+                gix::worktree::stack::state::attributes::Source::IdMapping,
+            )?
+            .prefer_cwd();
+        index
+            .resolve_undo()
+            .into_iter()
+            .flatten()
+            .map(|ru| ru.name().to_owned())
+            .filter(|name| spec.is_included(name.as_bstr(), Some(false)))
+            .collect()
+    };
+    super::checkout::unmerge_index(&mut index, |p| undo.contains(p));
+
     let mut spec = repo.pathspec(
         true,
         &patterns,
@@ -641,6 +707,7 @@ pub fn repo_rerere(repo: &gix::Repository, autoupdate: Option<bool>) -> Result<(
         return Ok(());
     }
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
+    let _merge_rr_lock = hold_merge_rr(repo)?;
 
     // `git_rerere_config()` reads `rerere.autoupdate`; the `RERERE_AUTOUPDATE`
     // / `RERERE_NOAUTOUPDATE` flags then override it for this run.
@@ -1267,31 +1334,14 @@ fn handle_cache(
         }
     }
 
-    let mut input = InternedInput::default();
-    let mut merged = Vec::new();
-    let labels = text::Labels {
-        ancestor: None,
-        current: Some(BStr::new(b"ours")),
-        other: Some(BStr::new(b"theirs")),
-    };
-    text(
-        &mut merged,
-        &mut input,
-        labels,
-        &stages[1],
-        &stages[0],
-        &stages[2],
-        text::Options {
-            conflict: text::Conflict::Keep {
-                style: text::ConflictStyle::Merge,
-                marker_size: u8::try_from(marker_size)
-                    .ok()
-                    .and_then(|n| n.try_into().ok())
-                    .unwrap_or_else(|| text::Conflict::DEFAULT_MARKER_SIZE.try_into().unwrap()),
-            },
-            ..Default::default()
-        },
-    );
+    // `ll_merge(&result, path, &mmfile[0], NULL, &mmfile[1], "ours", &mmfile[2],
+    // "theirs", istate, NULL)` (rerere.c:990-993): the driver the `merge`
+    // attribute picks, so a binary side (or `-merge`) leaves our version without
+    // conflict markers and the caller reports `could not parse conflict hunks`.
+    let path_str = path.to_str_lossy();
+    let (_, merged) =
+        super::notes::ll_merge(repo, &path_str, &stages[0], "ours", &stages[1], "theirs", &stages[2])?;
+    let merged = merged.unwrap_or_default();
 
     let mut buf = output.map(|_| Vec::new());
     let (found, hash) = handle_path(
@@ -1311,6 +1361,41 @@ fn handle_cache(
 // ---------------------------------------------------------------------------
 // On-disk state
 // ---------------------------------------------------------------------------
+
+/// `repo_hold_lock_file_for_update(r, &write_lock, git_path_merge_rr(r),
+/// LOCK_DIE_ON_ERROR)`, the lock `setup_rerere()` takes for every caller but the
+/// read-only `status` and `diff` (rerere.c:883-890): `MERGE_RR.lock`, created
+/// exclusively, so a held one is `unable_to_lock_die()`'s fatal (lockfile.c:254-308).
+/// `write_rr()` renames it into place; otherwise it is rolled back when dropped.
+fn hold_merge_rr(repo: &gix::Repository) -> Result<MergeRrLock> {
+    let lock = merge_rr_path(repo).with_file_name("MERGE_RR.lock");
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+        Ok(_) => Ok(MergeRrLock(lock)),
+        Err(e) => {
+            let abs = std::fs::canonicalize(repo.git_dir())
+                .unwrap_or_else(|_| crate::pathspec::absolute_path(repo.git_dir()))
+                .join("MERGE_RR.lock");
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                crate::git_fatal!(
+                    "Unable to create '{}': {}.\n\nAnother git process seems to be running in this \
+                     repository, or the lock file may be stale",
+                    abs.display(),
+                    crate::external::strerror(&e)
+                );
+            }
+            crate::git_fatal!("Unable to create '{}': {}", abs.display(), crate::external::strerror(&e));
+        }
+    }
+}
+
+/// The held `MERGE_RR.lock`; see [`hold_merge_rr`].
+struct MergeRrLock(PathBuf);
+
+impl Drop for MergeRrLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// `git_path("rr-cache")` — shared across linked worktrees, hence the common dir.
 fn rr_cache_dir(repo: &gix::Repository) -> PathBuf {

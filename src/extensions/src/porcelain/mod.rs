@@ -738,6 +738,7 @@ mod ls_tree;
 pub(crate) mod mailinfo;
 mod mailsplit;
 pub(crate) mod maintenance;
+pub(crate) mod maintenance_schedule;
 mod merge;
 mod merge_base;
 mod merge_file;

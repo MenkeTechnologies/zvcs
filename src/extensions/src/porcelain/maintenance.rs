@@ -1,6 +1,6 @@
 //! `git maintenance` â run tasks to optimize repository data.
 //!
-//! Four of the six subcommands are genuinely ported. Two are pure config
+//! Every subcommand is ported. Two are pure config
 //! manipulation and need nothing beyond `gix-config`:
 //!
 //!   * `register [--config-file <path>]` - appends the repository's realpath to
@@ -81,23 +81,20 @@
 //! --task=loose-objects` silent, since the `pack-objects` it would otherwise
 //! spawn as `--no-quiet` reports its progress meter into the pipe.
 //!
-//! Everything else validates its arguments exactly as git's parse-options does
-//! â `-h` (usage on stdout, exit 0), unknown option/switch, missing option
-//! value, stray positional, invalid `--task`/`--schedule`/`--scheduler` value â
-//! and then bails naming the substrate that is missing, rather than exiting 0
-//! and pretending the work happened:
+//! Every subcommand validates its arguments exactly as git's parse-options does
+//! (`-h` usage on stdout, unknown option/switch, missing option value, stray
+//! positional, invalid `--task`/`--schedule`/`--scheduler` value).
 //!
-//!   * `start` and `stop` are OS scheduler integration â writing launchd plists,
-//!     crontab stanzas, systemd units or schtasks entries and invoking
-//!     `launchctl`/`crontab`/`systemctl`. None of that is repository work, none
-//!     of it lives in gitoxide, and guessing at it would mutate machine-wide
-//!     scheduler state.
+//!   * `start` and `stop` are OS scheduler integration, ported in
+//!     [`super::maintenance_schedule`]: launchd plists, crontab stanzas, systemd
+//!     units or schtasks entries, installed or removed by running
+//!     `launchctl`/`crontab`/`systemctl`/`schtasks` (or the mocks
+//!     `GIT_TEST_MAINT_SCHEDULER` names, as git's own tests do).
 //!
-//! The `--task` name set, the `--schedule` frequency set and the `--scheduler`
-//! value set below are validated so those error paths stay byte-identical
-//! (checked against git 2.55.0).
+//! The `--task` name set and the `--schedule` frequency set below are validated
+//! so those error paths stay byte-identical (checked against git 2.55.0).
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -340,9 +337,6 @@ fn unknown_strategy(value: &str) -> ExitCode {
     ExitCode::from(128)
 }
 
-/// Every `--scheduler=<scheduler>` value git accepts.
-const SCHEDULERS: [&str; 5] = ["auto", "crontab", "systemd-timer", "launchctl", "schtasks"];
-
 /// The multi-valued key holding the registry of maintained repositories.
 const REPO_KEY: &str = "maintenance.repo";
 
@@ -401,9 +395,8 @@ pub fn run_auto_maintenance(repo: &gix::Repository, quiet: bool) -> Result<()> {
 
 /// `git maintenance` â dispatch to a subcommand.
 ///
-/// `run`, `register`, `unregister` and `is-needed` are ported; `start` and
-/// `stop` validate their arguments and then bail, naming the missing substrate.
-/// See the module documentation.
+/// Every subcommand is ported; `start` and `stop` live in
+/// [`super::maintenance_schedule`]. See the module documentation.
 pub fn maintenance(args: &[String]) -> Result<ExitCode> {
     // Dispatch includes the verb at index 0. `maintenance` is never a valid
     // subcommand of itself, so dropping a leading copy is unambiguous.
@@ -491,13 +484,15 @@ fn run_sub(args: &[String]) -> Result<ExitCode> {
     let mut selected: Vec<String> = Vec::new();
     // The `--task` arguments as typed, which is what git tests for a repeat.
     let mut typed_tasks: Vec<String> = Vec::new();
-    let mut end_of_opts = false;
+    // `PARSE_OPT_STOP_AT_NON_OPTION` (builtin/gc.c:1668-1671): the first
+    // positional, or whatever follows `--`, ends parsing and is left in `argc`,
+    // which is refused only after `gc_config()` and `initialize_task_config()`
+    // have run (builtin/gc.c:1678-1683) — so a bad `maintenance.strategy` dies
+    // ahead of the usage block.
+    let mut leftover = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if end_of_opts {
-            return Ok(usage_error(RUN_USAGE, None));
-        }
         match a {
             // `--help-all` joins `-h`: parse_options_step() tests that name with
             // a `strcmp()` of its own ahead of parse_long_opt(), so it never
@@ -507,7 +502,10 @@ fn run_sub(args: &[String]) -> Result<ExitCode> {
             "-h" | "--help-all" => {
                 return Ok(super::show_usage(RUN_USAGE));
             }
-            "--" => end_of_opts = true,
+            "--" => {
+                leftover = i + 1 < args.len();
+                break;
+            }
             "--auto" => auto = true,
             "--no-auto" => auto = false,
             // `--quiet` reaches the tasks that spawn a child: git forwards it as
@@ -560,7 +558,10 @@ fn run_sub(args: &[String]) -> Result<ExitCode> {
             }
             _ => match option_name(a) {
                 Some(msg) => return Ok(usage_error(RUN_USAGE, Some(&msg))),
-                None => return Ok(usage_error(RUN_USAGE, None)),
+                None => {
+                    leftover = true;
+                    break;
+                }
             },
         }
         i += 1;
@@ -607,6 +608,9 @@ fn run_sub(args: &[String]) -> Result<ExitCode> {
     } else {
         None
     };
+    if leftover {
+        return Ok(usage_error(RUN_USAGE, None));
+    }
 
     run_tasks(&repo, &selected, scheduled, strategy, RunOpts { auto, quiet, detach })
 }
@@ -1929,8 +1933,10 @@ fn check_value(
     Ok(None)
 }
 
-/// `git maintenance start` â validates arguments, then bails: no scheduler.
+/// `git maintenance start [--scheduler=<scheduler>]` (builtin/gc.c:3013-3045).
 fn start_sub(args: &[String]) -> Result<ExitCode> {
+    // `struct maintenance_start_opts opts = { 0 }`: `SCHEDULER_AUTO`.
+    let mut scheduler = super::maintenance_schedule::Scheduler::Auto;
     let mut end_of_opts = false;
     let mut i = 0;
     while i < args.len() {
@@ -1952,16 +1958,16 @@ fn start_sub(args: &[String]) -> Result<ExitCode> {
                 let Some(value) = args.get(i + 1) else {
                     return Ok(bare_error("option `scheduler' requires a value"));
                 };
-                if let Some(code) = check_scheduler(value) {
-                    return Ok(code);
+                match check_scheduler(value) {
+                    Ok(s) => scheduler = s,
+                    Err(code) => return Ok(code),
                 }
                 i += 1;
             }
-            _ if a.starts_with("--scheduler=") => {
-                if let Some(code) = check_scheduler(&a["--scheduler=".len()..]) {
-                    return Ok(code);
-                }
-            }
+            _ if a.starts_with("--scheduler=") => match check_scheduler(&a["--scheduler=".len()..]) {
+                Ok(s) => scheduler = s,
+                Err(code) => return Ok(code),
+            },
             _ => match option_name(a) {
                 Some(msg) => return Ok(usage_error(START_USAGE, Some(&msg))),
                 None => return Ok(usage_error(START_USAGE, None)),
@@ -1970,22 +1976,18 @@ fn start_sub(args: &[String]) -> Result<ExitCode> {
         i += 1;
     }
 
-    bail!(
-        "maintenance start is not ported: it installs an OS scheduler entry (launchd plist, \
-         crontab stanza, systemd timer or schtasks task) and invokes launchctl/crontab/systemctl â \
-         machine-wide state with no counterpart in the vendored crates"
-    );
+    let repo = crate::setup::discover()?;
+    super::maintenance_schedule::start(&repo, scheduler)
 }
 
-/// Reject an unknown `--scheduler` value the way git's callback does: a lone
-/// `error:` line, exit 129.
-fn check_scheduler(value: &str) -> Option<ExitCode> {
-    (!SCHEDULERS.contains(&value)).then(|| {
-        bare_error(&format!("unrecognized --scheduler argument '{value}'"))
-    })
+/// `maintenance_opt_scheduler()` (builtin/gc.c:2924-2936): `parse_scheduler()`,
+/// or a lone `error:` line and exit 129 for a value it does not know.
+fn check_scheduler(value: &str) -> std::result::Result<super::maintenance_schedule::Scheduler, ExitCode> {
+    super::maintenance_schedule::parse_scheduler(value)
+        .ok_or_else(|| bare_error(&format!("unrecognized --scheduler argument '{value}'")))
 }
 
-/// `git maintenance stop` â takes no options at all; validates, then bails.
+/// `git maintenance stop` (builtin/gc.c:3047-3059): takes no options at all.
 fn stop_sub(args: &[String]) -> Result<ExitCode> {
     let mut end_of_opts = false;
     for a in args {
@@ -2010,11 +2012,8 @@ fn stop_sub(args: &[String]) -> Result<ExitCode> {
         }
     }
 
-    bail!(
-        "maintenance stop is not ported: it removes the OS scheduler entry installed by \
-         `maintenance start` (launchd, crontab, systemd timer or schtasks) â machine-wide state \
-         with no counterpart in the vendored crates"
-    );
+    let repo = crate::setup::discover()?;
+    super::maintenance_schedule::stop(&repo)
 }
 
 /// `git maintenance register [--config-file <path>]`.
@@ -2034,7 +2033,13 @@ fn register_sub(args: &[String]) -> Result<ExitCode> {
     };
 
     let repo = crate::setup::discover()?;
-    let maintpath = maintpath(&repo)?;
+    register_repo(&repo, config_file)
+}
+
+/// `maintenance_register()` past its option parsing (builtin/gc.c:1726-1763),
+/// which `maintenance start` runs too (builtin/gc.c:3041-3042).
+pub(super) fn register_repo(repo: &gix::Repository, config_file: Option<PathBuf>) -> Result<ExitCode> {
+    let maintpath = maintpath(repo)?;
 
     // Repository-local config first, matching git's ordering: `auto` is set
     // unconditionally, `strategy` only when nothing already provides a value.
@@ -2052,7 +2057,7 @@ fn register_sub(args: &[String]) -> Result<ExitCode> {
         // could not perform rather than carrying on.
         if let Err(err) = store_key(&local_path, key, Some(value.as_bytes()), ValuePattern::Any, false)
         {
-            report_store_error(&err);
+            report_store_error(&err, &local_path);
             eprintln!("fatal: could not set '{key}' to '{value}'");
             return Ok(ExitCode::from(128));
         }
@@ -2063,7 +2068,7 @@ fn register_sub(args: &[String]) -> Result<ExitCode> {
     // &list)` (builtin/gc.c:2127) never consults `config_file`, which only names
     // where the new value would be written. So a repository already listed in its
     // own local config — or in the system one — is not registered again.
-    let found = registered_paths(&repo_registry(&repo))
+    let found = registered_paths(&repo_registry(repo))
         .is_some_and(|paths| paths.iter().any(|value| value == &maintpath));
 
     // Then the registry itself: the global config, or `--config-file`.
@@ -2077,7 +2082,7 @@ fn register_sub(args: &[String]) -> Result<ExitCode> {
         // value is appended rather than replacing one of the existing ones.
         if let Err(err) = store_repo_key(&target, Some(maintpath.as_slice()), ValuePattern::Never, false)
         {
-            return Ok(store_failure(err, "unable to add", &maintpath));
+            return Ok(store_failure(err, &target, "unable to add", &maintpath));
         }
     }
 
@@ -2142,9 +2147,10 @@ fn store_repo_key(
     store_key(target, REPO_KEY, value, pattern, multi_replace)
 }
 
-/// The same for any `<section>.<name>` key, with the parent directory created
-/// first the way `git_config_set_multivar_in_file_gently()` does before it takes
-/// the lock.
+/// The same for any `<section>.<name>` key. No directory is created: the lock
+/// is taken on `<file>.lock` as it stands (config.c:3062-3071), so a file in a
+/// missing directory is `could not lock config file <file>: No such file or
+/// directory`.
 fn store_key(
     target: &Path,
     key: &str,
@@ -2152,9 +2158,6 @@ fn store_key(
     pattern: ValuePattern<'_>,
     multi_replace: bool,
 ) -> std::result::Result<(), crate::config_store::StoreError> {
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
-    }
     crate::config_store::set_multivar_in_file(
         target,
         key,
@@ -2169,10 +2172,10 @@ fn store_key(
 
 /// The `error:` line `config.c` prints for a store failure before the caller's
 /// own `fatal:`. `CONFIG_NOTHING_SET` has none — it is not a file problem.
-fn report_store_error(err: &crate::config_store::StoreError) {
+fn report_store_error(err: &crate::config_store::StoreError, path: &Path) {
     use crate::config_store::StoreError;
     match err {
-        StoreError::Io(io) => eprintln!("error: could not lock config file: {}", errno_text(io)),
+        StoreError::Io(io) => eprintln!("error: could not lock config file {}: {}", path.display(), errno_text(io)),
         StoreError::InvalidFile => eprintln!("error: invalid config file"),
         StoreError::InvalidPattern(pattern) => eprintln!("error: invalid pattern: {pattern}"),
         StoreError::NothingSet => {}
@@ -2181,8 +2184,8 @@ fn report_store_error(err: &crate::config_store::StoreError) {
 
 /// git's `die(_("unable to {add,unset} '%s' value of '%s'"), key, maintpath)`,
 /// preceded by whatever `config.c` already had to say about the file itself.
-fn store_failure(err: crate::config_store::StoreError, verb: &str, maintpath: &BString) -> ExitCode {
-    report_store_error(&err);
+fn store_failure(err: crate::config_store::StoreError, path: &Path, verb: &str, maintpath: &BString) -> ExitCode {
+    report_store_error(&err, path);
     eprintln!(
         "fatal: {verb} '{REPO_KEY}' value of '{}'",
         maintpath.to_str_lossy()
@@ -2252,7 +2255,7 @@ fn unregister_sub(args: &[String]) -> Result<ExitCode> {
     if force && !matches!(err, crate::config_store::StoreError::NothingSet) {
         return Ok(ExitCode::SUCCESS);
     }
-    Ok(store_failure(err, "unable to unset", &maintpath))
+    Ok(store_failure(err, &target, "unable to unset", &maintpath))
 }
 
 /// Outcome of parsing the option set shared by `register` and `unregister`.

@@ -3369,7 +3369,7 @@ fn ll_merge_in_worktree(
 
 /// `enum ll_merge_result` (merge-ll.h).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LlMergeResult {
+pub(super) enum LlMergeResult {
     Ok,
     Error,
     Conflict,
@@ -3392,7 +3392,7 @@ enum LlMergeDriver {
 /// `ll_merge()` (merge-ll.c:409-451) with `LL_MERGE_OPTIONS_INIT`: no
 /// renormalization, no virtual ancestor, no extra marker size. Returns the status
 /// and the result buffer, `None` when the driver produced none.
-fn ll_merge(
+pub(super) fn ll_merge(
     repo: &gix::Repository,
     path: &str,
     ancestor: &[u8],

@@ -16,6 +16,8 @@ pub struct Simple<Find, Predicate> {
     sorting: simple::Sorting,
     /// The graft table, if the repository has one — see [`Simple::grafts()`].
     grafts: Option<std::sync::Arc<gix_revwalk::graft::Table>>,
+    /// `try_to_simplify_commit()`'s merge pruning — see [`Simple::treesame()`].
+    treesame: Option<simple::TreeSame>,
 }
 
 /// Simple ancestors traversal, without the need to keep track of graph-state.

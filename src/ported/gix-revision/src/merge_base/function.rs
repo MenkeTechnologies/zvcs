@@ -201,7 +201,9 @@ fn paint_down_to_common(
                         queue.insert(GenThenTime::from(&*parent), parent_id);
                     }
                 })
-                .map_err(|_| Simple::Graph("could not insert parent commit into graph"))?;
+                // A parent that is there but does not decode is the same failed
+                // `repo_parse_commit()`: `parse_commit_buffer()` refused it.
+                .map_err(|_| Simple::UnparsableCommit(parent_id))?;
             if queued.is_none() {
                 return Err(Simple::UnparsableCommit(parent_id));
             }

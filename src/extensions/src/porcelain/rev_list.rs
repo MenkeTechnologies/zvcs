@@ -2768,6 +2768,25 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
         if !hidden.is_empty() && !exclude_first_parent_only {
             platform = platform.with_hidden(hidden.clone());
         }
+        // `try_to_simplify_commit()` (revision.c:1014-1054) runs on every interesting
+        // commit `process_parents()` takes, in `limit_list()` and the streaming walk
+        // alike: with a pathspec and `simplify_history` (no `--full-history` or
+        // `--simplify-merges`), a merge TREESAME to a relevant parent keeps that parent
+        // alone, so the parents after it are never read. `--show-pulls` keeps the whole
+        // list for the passes below, which read `PULL_MERGE` off the first parent
+        // (revision.c:1062-1067, 1094-1095).
+        let prunes =
+            !pathspecs.is_empty() && !full_history && !show_pulls && !simplify_merges_opt && !remove_empty && !walk_reflogs;
+        if prunes {
+            let repo = repo.clone();
+            let mut specs = super::log::PathspecMatcher::new(&repo, &pathspecs)?;
+            let treesame: gix::traverse::commit::simple::TreeSame = Box::new(move |commit, parent| {
+                use super::simplify::TreeDiff;
+                let mut diff = PathDiff { repo: &repo, specs: &mut specs, decorations: None, pathspec: true };
+                !diff.differs(commit.to_owned(), Some(parent.to_owned())).unwrap_or(true)
+            });
+            platform = platform.with_treesame(Some(treesame));
+        }
         let mut walk = platform.all()?;
         loop {
             // `get_revision()` reads a commit's parents as it hands the commit out
@@ -2782,10 +2801,16 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
             // shown (revision.c:4466-4471), while a limited one dies inside
             // `prepare_revision_walk()`'s `limit_list()` before anything is shown.
             let mut next = || gix::odb::store::defer_die(|| walk.next());
-            let (info, lines) = match streams_objects {
-                true => gix::odb::store::capture_errors(next),
-                false => (next(), Vec::new()),
-            };
+            let ((info, lines), gentle) = gix::traverse::commit::simple::collect_gentle_parse_failures(|| {
+                match streams_objects {
+                    true => gix::odb::store::capture_errors(next),
+                    false => (next(), Vec::new()),
+                }
+            });
+            // `limit_list()` parses an uninteresting commit's parents gently and goes on
+            // (revision.c:1155-1159); what those parses printed comes out here, before
+            // the walk hands out anything.
+            super::log::report_gentle_parse_failures(&repo, &gentle);
             let info = match info {
                 Ok(info) => info,
                 Err(fatal) if limited => {
@@ -2836,6 +2861,22 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
             };
             parents_of.insert(info.id, info.parent_ids.to_vec());
             commits.push(info.id);
+        }
+    }
+
+    // A limited walk reads every commit inside `prepare_revision_walk()`'s
+    // `limit_list()` (revision.c:4033-4036), so a parent it cannot read fails the
+    // setup before anything is listed: `process_parents()` returns -1 and
+    // `cmd_rev_list()` dies with `revision walk setup failed`, unless a pathspec
+    // put `try_to_simplify_commit()`'s `cannot simplify commit` die ahead of it
+    // (revision.c:1034-1037, 1182).
+    if limited && !no_walk && !walk_reflogs {
+        if let Some(abort) = abort.take() {
+            print_lines(std::mem::take(&mut abort_lines));
+            return Ok(match pathspecs.is_empty() {
+                true => abort.die_setup(),
+                false => abort.die_simplify(),
+            });
         }
     }
 
@@ -4958,9 +4999,20 @@ fn seed_revision(
         if let Some(message) = non_filename(spec) {
             return Err(message);
         }
-        let bases = repo
-            .merge_bases_many(left, &[right])
-            .map_err(|e| e.to_string())?;
+        // `repo_get_merge_bases()` failing makes `handle_dotdot_1()` return -1
+        // (revision.c:2105-2108): `paint_down_to_common()` has printed the parse's
+        // own line and `could not parse commit %s` (commit-reach.c:252-266), and the
+        // operand goes on to be diagnosed as one that names no revision.
+        let bases = match repo.merge_bases_many(left, &[right]) {
+            Ok(bases) => bases,
+            Err(gix::repository::merge_bases_many::Error::MergeBase(
+                gix::revision::plumbing::merge_base::Simple::UnparsableCommit(id),
+            )) => {
+                super::log::report_parse_failure(repo, id);
+                return Err(format!("error: could not parse commit {id}\n{}", unknown(spec)));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         for base in bases {
             seeds.push(Seed {
                 id: base.detach(),

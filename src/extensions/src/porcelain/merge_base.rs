@@ -176,7 +176,7 @@ pub fn merge_base(args: &[String]) -> Result<ExitCode> {
                 // `ret = repo_in_merge_bases(...); if (ret < 0) exit(128);`
                 // (builtin/merge-base.c:119-121).
                 Err(id) => {
-                    report_unparsable(id);
+                    report_unparsable(&repo, id);
                     ExitCode::from(128)
                 }
             })
@@ -205,7 +205,7 @@ pub fn merge_base(args: &[String]) -> Result<ExitCode> {
             let heads = match reduce_heads(&repo, &commits)? {
                 Ok(heads) => heads,
                 Err(id) => {
-                    report_unparsable(id);
+                    report_unparsable(&repo, id);
                     return Ok(ExitCode::from(1));
                 }
             };
@@ -228,14 +228,14 @@ pub fn merge_base(args: &[String]) -> Result<ExitCode> {
                 Ok(Some(bases)) => bases,
                 Ok(None) => return Ok(ExitCode::from(1)),
                 Err(id) => {
-                    report_unparsable(id);
+                    report_unparsable(&repo, id);
                     return Ok(ExitCode::from(128));
                 }
             };
             let heads = match reduce_heads(&repo, &bases)? {
                 Ok(heads) => heads,
                 Err(id) => {
-                    report_unparsable(id);
+                    report_unparsable(&repo, id);
                     return Ok(ExitCode::from(1));
                 }
             };
@@ -260,7 +260,7 @@ pub fn merge_base(args: &[String]) -> Result<ExitCode> {
             let bases = match merge_bases(&repo, commits[0], &commits[1..])? {
                 Ok(bases) => bases,
                 Err(id) => {
-                    report_unparsable(id);
+                    report_unparsable(&repo, id);
                     return Ok(ExitCode::from(255));
                 }
             };
@@ -427,14 +427,15 @@ fn merge_bases(
 }
 
 /// The two lines git has already written by the time a mode handler sees the
-/// failure, in order: `error("Could not read %s")` from the parse itself
-/// (commit.c:641-645), then `error(_("could not parse commit %s"))` from
+/// failure, in order: the parse's own line (`Could not read %s` for an absent
+/// object, commit.c:641-645, `parse_commit_buffer()`'s refusal, or the die of a
+/// corrupt loose object), then `error(_("could not parse commit %s"))` from
 /// `paint_down_to_common()` (commit-reach.c:184-185).
 ///
 /// Both name the same object, and neither is a `die()` — the exit code is
 /// whatever the mode's handler goes on to return.
-fn report_unparsable(id: ObjectId) {
-    eprintln!("error: Could not read {id}");
+fn report_unparsable(repo: &Repository, id: ObjectId) {
+    super::log::report_parse_failure(repo, id);
     eprintln!("error: could not parse commit {id}");
 }
 
@@ -661,7 +662,7 @@ fn fork_point(repo: &Repository, refname: &str, commitname: &str) -> Result<Exit
     let bases = match merge_bases(repo, derived, &candidates)? {
         Ok(bases) => bases,
         Err(id) => {
-            report_unparsable(id);
+            report_unparsable(repo, id);
             return Ok(ExitCode::from(128));
         }
     };

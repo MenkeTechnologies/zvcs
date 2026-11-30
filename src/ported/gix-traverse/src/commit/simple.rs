@@ -155,6 +155,9 @@ pub(super) struct State {
     parent_ids: SmallVec<[(ObjectId, SecondsSinceUnixEpoch); 2]>,
     /// Queued parents whose commit could not be read for its time, with why.
     unreadable: gix_hashtable::HashMap<ObjectId, Unreadable>,
+    /// The hidden tips once the frontier was derived from them: git's `BOTTOM` commits, which
+    /// `relevant_commit()` still counts as relevant though they are uninteresting.
+    bottoms: Vec<ObjectId>,
 }
 
 /// Why a parent's commit could not be read when it was queued. Popping the parent reports the same
@@ -202,6 +205,57 @@ fn to_queue_key(i: i64, order: CommitTimeOrder) -> QueueKey<i64> {
 /// everything still queued is uninteresting and older than the last interesting commit.
 const SLOP: u32 = 5;
 
+/// Whether a commit is TREESAME to one of its parents over the caller's pathspec: git's
+/// `rev_compare_tree()` answering `REV_TREE_SAME` — see [`Simple::treesame()`].
+pub type TreeSame = Box<dyn FnMut(&gix_hash::oid, &gix_hash::oid) -> bool>;
+
+/// `try_to_simplify_commit()`'s parent pruning for a merge (revision.c:1014-1054): the parents
+/// are compared in order — only the first under `--first-parent` — and the first *relevant* one
+/// the commit is TREESAME to is the only parent the walk keeps. `relevant_commit()` is a parent
+/// not yet painted uninteresting, or a bottom (a hidden tip).
+fn treesame_parent(
+    treesame: &mut TreeSame,
+    commit: &gix_hash::oid,
+    parents: &[ObjectId],
+    first_parent_only: bool,
+    relevant: impl Fn(&ObjectId) -> bool,
+) -> Option<ObjectId> {
+    if parents.len() < 2 {
+        return None;
+    }
+    for (nth, parent) in parents.iter().enumerate() {
+        if nth == 1 && first_parent_only {
+            break;
+        }
+        if relevant(parent) && treesame(commit, parent) {
+            return Some(*parent);
+        }
+    }
+    None
+}
+
+thread_local! {
+    /// Set by [`collect_gentle_parse_failures()`]: the parents of uninteresting commits the hidden
+    /// paint could not read or decode, in the order it tried them.
+    static GENTLE_FAILURES: std::cell::RefCell<Option<Vec<ObjectId>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, handing back the parents of uninteresting commits the hidden paint skipped because it
+/// could not read or decode them, in the order it tried them, once per attempt.
+///
+/// git parses those parents with `repo_parse_commit_gently(revs->repo, p, 1)` (revision.c:1155):
+/// the walk goes on past them, but the parse still prints what it prints — `parse_commit_buffer()`'s
+/// `error()`s, `Object %s not a commit`, or the `die()` of a corrupt loose object
+/// (commit.c:539-563, 641-650) — and only `Could not read %s` is silenced. That output belongs to
+/// the caller, which can reproduce it from the ids; and since a failed parse leaves the commit
+/// unparsed, a second child reaching it parses, and prints, again.
+pub fn collect_gentle_parse_failures<T>(f: impl FnOnce() -> T) -> (T, Vec<ObjectId>) {
+    let before = GENTLE_FAILURES.replace(Some(Vec::new()));
+    let out = f();
+    let failures = GENTLE_FAILURES.replace(before).unwrap_or_default();
+    (out, failures)
+}
+
 /// Compute the boundary at which the visible walk must stop because commits become reachable from
 /// both the visible tips and the hidden tips.
 ///
@@ -230,6 +284,8 @@ fn compute_hidden_frontier(
     objects: &impl gix_object::Find,
     cache: Option<&gix_commitgraph::Graph>,
     grafts: Option<std::sync::Arc<gix_revwalk::graft::Table>>,
+    first_parent_only: bool,
+    mut treesame: Option<&mut TreeSame>,
     predicate: &mut impl FnMut(&gix_hash::oid) -> bool,
 ) -> Result<gix_revwalk::graph::IdMap<()>, Error> {
     // The painting has to see the same parents the visible walk will, or it paints
@@ -248,6 +304,7 @@ fn compute_hidden_frontier(
     // its descendant (clock skew) still reaches what the visible side already passed.
     let mut slop = SLOP;
     let mut date = SecondsSinceUnixEpoch::MAX;
+    let mut processed: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
 
     for &visible in visible_tips {
         graph.get_or_insert_full_commit(visible, |commit| {
@@ -268,8 +325,28 @@ fn compute_hidden_frontier(
         visible_pending -= usize::from(was_visible_only);
         let commit = graph.get_mut(&commit_id).expect("queued commits are in the graph");
         let flags = commit.data;
+        let uninteresting = flags.contains(PaintFlags::HIDDEN);
+        // `ADDED` (revision.c:1126-1131): git hands a commit to `process_parents()` once, so
+        // only that first time parses, and reports, its parents; this paint pops a commit
+        // again whenever it gains a flag.
+        let first_time = processed.insert(commit_id);
+        // `if (revs->first_parent_only) break;` (revision.c:1215-1216): an interesting
+        // commit hands its flags to its first parent only, so the other parents are
+        // never read. An uninteresting one paints them all (revision.c:1149-1173).
+        let follow = if first_parent_only && !uninteresting { 1 } else { usize::MAX };
+        let mut parents = commit.parents.clone();
+        // An interesting merge TREESAME to a relevant parent keeps only that one
+        // (`try_to_simplify_commit()`, revision.c:1182, 1014-1054).
+        if let Some(treesame) = treesame.as_deref_mut().filter(|_| !uninteresting) {
+            let relevant = |p: &ObjectId| {
+                hidden_tips.contains(p) || graph.get(p).is_none_or(|c| !c.data.contains(PaintFlags::HIDDEN))
+            };
+            if let Some(kept) = treesame_parent(treesame, &commit_id, &parents, first_parent_only, relevant) {
+                parents = std::iter::once(kept).collect();
+            }
+        }
 
-        for parent_id in commit.parents.clone() {
+        for parent_id in parents.into_iter().take(follow) {
             // The same predicate the visible walk consults, which is where the
             // caller expresses a graft: a shallow boundary commit's parents are
             // deliberately absent from the object database, and reading one is
@@ -280,7 +357,7 @@ fn compute_hidden_frontier(
                 continue;
             }
             let mut newly_hidden = false;
-            graph.get_or_insert_full_commit(parent_id, |parent| {
+            let inserted = graph.get_or_insert_full_commit(parent_id, |parent| {
                 if (parent.data & flags) != flags {
                     newly_hidden = flags.contains(PaintFlags::HIDDEN) && !parent.data.contains(PaintFlags::HIDDEN);
                     parent.data |= flags;
@@ -288,7 +365,31 @@ fn compute_hidden_frontier(
                     visible_pending += usize::from(visible_only);
                     queue.insert(GenThenTime::from(&*parent), (parent_id, visible_only));
                 }
-            })?;
+            });
+            // The parents of an uninteresting commit are parsed gently
+            // (`repo_parse_commit_gently(revs->repo, p, 1) < 0` → `continue`,
+            // revision.c:1155-1159): one that cannot be read or parsed is skipped,
+            // neither queued nor descended into, and the walk goes on. What the
+            // failed parse printed is the caller's to report — see
+            // [`collect_gentle_parse_failures()`].
+            match inserted {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) if uninteresting => {
+                    if first_time {
+                        GENTLE_FAILURES.with_borrow_mut(|failures| {
+                            if let Some(failures) = failures {
+                                failures.push(parent_id);
+                            }
+                        });
+                    }
+                    continue;
+                }
+                // An interesting commit's parent is parsed non-gently and failing ends
+                // `limit_list()` (revision.c:1194-1205). That failure is the walk's to
+                // report: it reads the parent again when it gets there and fails on it
+                // with the commit that named it in hand, which the paint does not have.
+                Ok(None) | Err(_) => continue,
+            }
             if newly_hidden {
                 mark_ancestors_hidden(&mut graph, parent_id);
             }
@@ -353,8 +454,8 @@ fn mark_ancestors_hidden(
 ///
 mod init {
     use super::{
-        CommitDateQueue, CommitTimeOrder, Error, Sorting, State, collect_parents, compute_hidden_frontier,
-        parent_commit_time, to_queue_key,
+        CommitDateQueue, CommitTimeOrder, Error, Sorting, State, TreeSame, collect_parents, compute_hidden_frontier,
+        parent_commit_time, to_queue_key, treesame_parent,
     };
     use crate::commit::{Either, Info, ParentIds, Parents, Simple};
     use gix_date::SecondsSinceUnixEpoch;
@@ -375,6 +476,7 @@ mod init {
                 parents_buf: vec![],
                 parent_ids: Default::default(),
                 unreadable: Default::default(),
+                bottoms: Vec::new(),
             }
         }
     }
@@ -392,6 +494,7 @@ mod init {
                 parents_buf: _,
                 parent_ids: _,
                 unreadable,
+                bottoms,
             } = self;
             next.clear();
             queue.clear();
@@ -401,6 +504,7 @@ mod init {
             hidden.clear();
             hidden_tips.clear();
             unreadable.clear();
+            bottoms.clear();
         }
     }
 
@@ -489,6 +593,16 @@ mod init {
             self
         }
 
+        /// Prune a merge's parents as `try_to_simplify_commit()` does for a path-limited walk with
+        /// `simplify_history` (revision.c:1014-1054): the parents are compared in order and the first
+        /// relevant one `treesame` says the merge is TREESAME to becomes its only parent, so the
+        /// parents after it are never read or walked, and the yielded parent list is the pruned one,
+        /// as git rewrites `commit->parents` in place. Applies to the commit-date walks.
+        pub fn treesame(mut self, treesame: Option<TreeSame>) -> Self {
+            self.treesame = treesame;
+            self
+        }
+
         fn queue_to_vecdeque(&mut self) {
             let state = &mut self.state;
             state.next.extend(
@@ -520,12 +634,15 @@ mod init {
             if visible_tips.is_empty() {
                 return Ok(());
             }
+            self.state.bottoms = hidden_tips.clone();
             self.state.hidden = compute_hidden_frontier(
                 &visible_tips,
                 &hidden_tips,
                 &self.objects,
                 self.cache.as_ref(),
                 self.grafts.clone(),
+                matches!(self.parents, Parents::First),
+                self.treesame.as_mut(),
                 &mut self.predicate,
             )?;
             self.state.next.retain(|id| !self.state.hidden.contains_key(id));
@@ -614,6 +731,7 @@ mod init {
                 parents: Default::default(),
                 sorting: Default::default(),
                 grafts: None,
+                treesame: None,
             }
         }
     }
@@ -723,7 +841,15 @@ mod init {
                             self.cache = None;
                             return self.next_by_commit_date(order, cutoff);
                         }
+                        let kept = self.treesame.as_mut().and_then(|treesame| {
+                            let ids: Vec<ObjectId> = state.parent_ids.iter().map(|(id, _)| *id).collect();
+                            let relevant = |p: &ObjectId| !state.hidden.contains_key(p) || state.bottoms.contains(p);
+                            treesame_parent(treesame, &oid, &ids, follow_first_parent_only, relevant)
+                        });
                         for (id, parent_commit_time) in state.parent_ids.drain(..) {
+                            if kept.is_some_and(|kept| kept != id) {
+                                continue;
+                            }
                             parents.push(id);
                             if follow_first_parent_only && parents.len() > 1 {
                                 // `--first-parent` stops the *walk* here, not the parent list:
@@ -751,7 +877,14 @@ mod init {
                             Ok(info) => info,
                             Err(err) => return Some(Err(err.into())),
                         };
+                        let kept = self.treesame.as_mut().and_then(|treesame| {
+                            let relevant = |p: &ObjectId| !state.hidden.contains_key(p) || state.bottoms.contains(p);
+                            treesame_parent(treesame, &oid, &info.parents, follow_first_parent_only, relevant)
+                        });
                         for id in info.parents {
+                            if kept.is_some_and(|kept| kept != id) {
+                                continue;
+                            }
                             parents.push(id);
                             if follow_first_parent_only && parents.len() > 1 {
                                 // See the comment in the cached-commit arm above: the

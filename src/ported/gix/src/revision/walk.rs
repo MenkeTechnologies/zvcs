@@ -163,6 +163,7 @@ pub struct Platform<'repo> {
     pub(crate) parents: gix_traverse::commit::Parents,
     pub(crate) use_commit_graph: Option<bool>,
     pub(crate) commit_graph: Option<gix_commitgraph::Graph>,
+    pub(crate) treesame: Option<gix_traverse::commit::simple::TreeSame>,
 }
 
 impl<'repo> Platform<'repo> {
@@ -176,6 +177,7 @@ impl<'repo> Platform<'repo> {
             use_commit_graph: None,
             commit_graph: None,
             boundary: Vec::new(),
+            treesame: None,
         }
     }
 }
@@ -260,6 +262,14 @@ impl Platform<'_> {
         self.hidden = tips.into_iter().map(Into::into).collect();
         self
     }
+
+    /// Prune each merge to the first relevant parent `treesame` says it is TREESAME to, as git's
+    /// `try_to_simplify_commit()` does for a path-limited walk — see
+    /// [`Simple::treesame()`](gix_traverse::commit::Simple::treesame()).
+    pub fn with_treesame(mut self, treesame: Option<gix_traverse::commit::simple::TreeSame>) -> Self {
+        self.treesame = treesame;
+        self
+    }
 }
 
 /// Produce the iterator
@@ -281,6 +291,7 @@ impl<'repo> Platform<'repo> {
             commit_graph,
             mut boundary,
             hidden,
+            treesame,
         } = self;
         boundary.sort();
         Ok(revision::Walk {
@@ -312,6 +323,7 @@ impl<'repo> Platform<'repo> {
                         .then(|| repo.commit_graph().ok())
                         .flatten()),
                 )
+                .treesame(treesame)
                 .hide(hidden)?
                 .map(|res| res.map_err(iter::Error::from)),
             ),

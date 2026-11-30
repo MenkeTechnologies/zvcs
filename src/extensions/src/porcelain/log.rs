@@ -3090,7 +3090,23 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             // them `UNINTERESTING`, which is what keeps a criss-cross history's second base — and
             // its ancestry — out of the symmetric difference.
             if let (Ok(ia), Ok(ib)) = (resolve_rev(&repo, a), resolve_rev(&repo, b)) {
-                if let Ok(bases) = repo.merge_bases_many(ia, &[ib]) {
+                let bases = repo.merge_bases_many(ia, &[ib]);
+                // `repo_get_merge_bases()` failing makes `handle_dotdot_1()` return -1
+                // (revision.c:2105-2108): `paint_down_to_common()` has printed the
+                // parse's own line and `could not parse commit %s`
+                // (commit-reach.c:252-266), and the operand is then diagnosed as one
+                // that names no revision.
+                if let Err(gix::repository::merge_bases_many::Error::MergeBase(
+                    gix::revision::plumbing::merge_base::Simple::UnparsableCommit(id),
+                )) = &bases
+                {
+                    report_parse_failure(&repo, *id);
+                    eprintln!("error: could not parse commit {id}");
+                    eprint!("{}", crate::objname::revision_arg_report(&repo, spec, committish, gated, false));
+                    eprint!("{}", bad_revision_message_in_gated(&repo, spec, gated));
+                    return Ok(ExitCode::from(128));
+                }
+                if let Ok(bases) = bases {
                     // `get_merge_bases()` parses what its paint reaches, and those are the
                     // parent lists `mark_parents_uninteresting()` can follow afterwards.
                     let painted = merge_base_parsed(&repo, ia, &[ib]);
@@ -3951,11 +3967,38 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         || simplify_merges_opt
         || simplify_by_decoration
         || show_merge;
+    // `try_to_simplify_commit()`'s merge pruning (revision.c:1038-1054), which
+    // `process_parents()` runs on every interesting commit, in `limit_list()` and in
+    // the streaming walk alike: with a pathspec and `simplify_history` (no
+    // `--full-history`), a merge TREESAME to a relevant parent keeps that parent
+    // alone, so the parents after it are never read. `--follow` turns pruning off
+    // (revision.c:3164-3165). Under `--show-pulls` the passes below still need the
+    // parents a merge was not TREESAME to, to see `PULL_MERGE` (revision.c:1062-1067,
+    // 1094-1095), so those merges keep their whole list here.
+    let prunes = !pathspecs.is_empty()
+        && !full_history
+        && !show_pulls
+        && !remove_empty
+        && !(follow || (default_follow && pathspecs.len() == 1))
+        && !line_level
+        && !walk_reflogs
+        && no_walk.is_none();
+    let mut prune_specs = match prunes {
+        true => Some(PathspecMatcher::new(&repo, &pathspecs)?),
+        false => None,
+    };
     let limit_paint = (limited && !neg_ids.is_empty() && no_walk.is_none() && !walk_reflogs && !line_level)
         .then(|| {
             let tips_left: Vec<(ObjectId, bool)> =
                 tips.iter().copied().zip(tip_left.iter().copied()).collect();
-            limit_list_paint(
+            let mut treesame = prune_specs.as_mut().map(|specs| {
+                let mut diff = super::rev_list::PathDiff { repo: &repo, specs, decorations: None, pathspec: true };
+                move |commit: ObjectId, parent: ObjectId| -> Result<bool> {
+                    use super::simplify::TreeDiff;
+                    Ok(!diff.differs(commit, Some(parent))?)
+                }
+            });
+            limit_list_paint_simplified(
                 &repo,
                 &LimitInput {
                     tips: &tips_left,
@@ -3965,6 +4008,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     exclude_first_parent_only,
                     ages: &ages,
                 },
+                treesame.as_mut().map(|f| f as &mut dyn FnMut(ObjectId, ObjectId) -> Result<bool>),
             )
         });
     // Commits reachable from the negative tips are hidden from the walk (the `..`
@@ -4040,8 +4084,49 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         nodes.retain(|n| !hidden.contains(&n.id));
         (nodes, None)
     } else {
-        walk_reporting(&repo, &tips, &tip_sources, first_parent, &hidden, budget, no_walk)?
+        // The walk prunes a merge's parents as `try_to_simplify_commit()` did: where
+        // `limit_list()` ran, the parent it kept (which also weighed whether the
+        // parent was UNINTERESTING by then, `relevant_commit()`), and otherwise the
+        // first parent the merge is TREESAME to, every parent being relevant when
+        // nothing is UNINTERESTING.
+        let paint_pruned = limit_paint.as_ref().map(|paint| &paint.pruned);
+        let mut treesame = prune_specs.as_mut().map(|specs| {
+            let mut diff = super::rev_list::PathDiff { repo: &repo, specs, decorations: None, pathspec: true };
+            move |commit: ObjectId, parent: ObjectId| -> Result<bool> {
+                use super::simplify::TreeDiff;
+                match paint_pruned {
+                    Some(pruned) => Ok(pruned.get(&commit) == Some(&parent)),
+                    None => Ok(!diff.differs(commit, Some(parent))?),
+                }
+            }
+        });
+        walk_reporting(
+            &repo,
+            &tips,
+            &tip_sources,
+            first_parent,
+            &hidden,
+            budget,
+            no_walk,
+            treesame.as_mut().map(|f| f as &mut dyn FnMut(ObjectId, ObjectId) -> Result<bool>),
+        )?
     };
+    // A limited walk reads every commit inside `prepare_revision_walk()`'s
+    // `limit_list()` (revision.c:4033-4036), so a parent it cannot read fails the
+    // setup before `cmd_log_walk()` prints anything: `process_parents()` returns -1
+    // and `cmd_log()` dies with `revision walk setup failed`, unless a pathspec put
+    // `try_to_simplify_commit()`'s `cannot simplify commit` die ahead of it
+    // (revision.c:1034-1037, 1182). What `limit_list()` itself stopped on comes
+    // first: it is the earlier read.
+    if limited && no_walk.is_none() && !walk_reflogs && !line_level {
+        let paint_abort = limit_paint.as_ref().and_then(|paint| paint.abort.clone());
+        if let Some(abort) = paint_abort.or_else(|| abort.clone()) {
+            return Ok(match pathspecs.is_empty() {
+                true => abort.die_setup(),
+                false => abort.die_simplify(),
+            });
+        }
+    }
     // `revs->max_age` outside a reflog walk (that one is tested entry by entry
     // below). The walk is limited by an UNINTERESTING pending commit
     // (revision.c:431-436), by `topo_order` without generation numbers
@@ -9897,6 +9982,13 @@ pub(super) fn merge_base_parsed(
 pub(super) struct LimitPaint {
     pub(super) uninteresting: HashSet<ObjectId>,
     pub(super) left: HashSet<ObjectId>,
+    /// The parent of an interesting commit `process_parents()` could not parse,
+    /// which makes `limit_list()` return -1 (revision.c:1189-1205): the paint
+    /// stops there, and the caller's setup fails.
+    pub(super) abort: Option<WalkAbort>,
+    /// The merges `try_to_simplify_commit()` cut down to one parent, with that
+    /// parent (revision.c:1038-1054).
+    pub(super) pruned: HashMap<ObjectId, ObjectId>,
 }
 
 /// The inputs of [`limit_list_paint`] that come from the command line.
@@ -9927,6 +10019,17 @@ pub(super) struct LimitInput<'a> {
 /// `try_to_simplify_commit()`'s parent pruning under a pathspec is not modelled:
 /// every parent of an interesting commit is followed.
 pub(super) fn limit_list_paint(repo: &gix::Repository, input: &LimitInput<'_>) -> LimitPaint {
+    limit_list_paint_simplified(repo, input, None)
+}
+
+/// [`limit_list_paint`] with `try_to_simplify_commit()`'s merge pruning: `treesame`
+/// answers whether a commit is TREESAME to a parent over the pathspec
+/// (`rev_compare_tree()`), and is absent when nothing prunes.
+pub(super) fn limit_list_paint_simplified(
+    repo: &gix::Repository,
+    input: &LimitInput<'_>,
+    mut treesame: Option<&mut dyn FnMut(ObjectId, ObjectId) -> Result<bool>>,
+) -> LimitPaint {
     const UNINTERESTING: u8 = 1;
     const SEEN: u8 = 2;
     const LEFT: u8 = 4;
@@ -9953,6 +10056,29 @@ pub(super) fn limit_list_paint(repo: &gix::Repository, input: &LimitInput<'_>) -
             }
         }
     };
+    // `repo_parse_commit_gently()` inside `limit_list()`'s walk: the same read, but
+    // one that fails hands back what it printed and leaves the commit unparsed, so
+    // the next child to reach it parses it, and fails, again (commit.c:525-534,
+    // 641-660).
+    let try_parse =
+        |commits: &mut HashMap<ObjectId, Entry>, id: ObjectId, child: ObjectId| -> Result<(), WalkAbort> {
+            let entry = commits.entry(id).or_insert(Entry { flags: 0, time: 0, parents: None });
+            if entry.parents.is_some() {
+                return Ok(());
+            }
+            match reader.read_parent(repo, id) {
+                Ok(node) => {
+                    entry.time = node.time;
+                    entry.parents = Some(node.parents);
+                    Ok(())
+                }
+                Err(_) => Err(WalkAbort::rediagnose(repo, id, child).unwrap_or(WalkAbort {
+                    missing: id,
+                    child,
+                    cause: ParentReadFailure::Unreadable,
+                })),
+            }
+        };
     // `mark_parents_uninteresting()`: descend through parsed commits only, and stop
     // at one already marked (`mark_one_parent_uninteresting()`, revision.c:254-276).
     let exclude_first = input.exclude_first_parent_only;
@@ -10018,6 +10144,8 @@ pub(super) fn limit_list_paint(repo: &gix::Repository, input: &LimitInput<'_>) -
     let mut slop = SLOP;
     let mut date = i64::MAX;
     let mut interesting_cache: Option<ObjectId> = None;
+    let mut abort: Option<WalkAbort> = None;
+    let mut pruned: HashMap<ObjectId, ObjectId> = HashMap::new();
     while let Some((_, _, id)) = queue.pop() {
         if interesting_cache == Some(id) {
             interesting_cache = None;
@@ -10033,8 +10161,17 @@ pub(super) fn limit_list_paint(repo: &gix::Repository, input: &LimitInput<'_>) -
         let parents = commits[&id].parents.clone().unwrap_or_default();
         if flags & UNINTERESTING != 0 {
             for p in parents {
-                parse(&mut commits, p);
-                commits.get_mut(&p).expect("parsed").flags |= UNINTERESTING;
+                commits.entry(p).or_insert(Entry { flags: 0, time: 0, parents: None }).flags |= UNINTERESTING;
+                // `if (repo_parse_commit_gently(revs->repo, p, 1) < 0) continue;`
+                // (revision.c:1155-1159): `quiet_on_missing` silences only `Could
+                // not read %s`, and a corrupt loose object still dies in the read.
+                if let Err(failed) = try_parse(&mut commits, p, id) {
+                    failed.report_gently();
+                    if exclude_first {
+                        break;
+                    }
+                    continue;
+                }
                 mark_parents_uninteresting(&mut commits, p);
                 let entry = commits.get_mut(&p).expect("parsed");
                 if entry.flags & SEEN == 0 {
@@ -10048,8 +10185,41 @@ pub(super) fn limit_list_paint(repo: &gix::Repository, input: &LimitInput<'_>) -
             }
         } else {
             let pass = flags & LEFT;
+            let mut parents = parents;
+            // `try_to_simplify_commit()` (revision.c:1182, 1014-1054): a merge's
+            // parents are parsed in order up to the first relevant one it is
+            // TREESAME to, which then stands alone in `commit->parents`. A parent
+            // it cannot parse dies with `cannot simplify commit`, which the caller
+            // raises from the abort.
+            if let Some(same) = treesame.as_deref_mut().filter(|_| parents.len() > 1) {
+                for (nth, &p) in parents.clone().iter().enumerate() {
+                    if nth == 1 && input.first_parent {
+                        break;
+                    }
+                    if let Err(failed) = try_parse(&mut commits, p, id) {
+                        abort = Some(failed);
+                        break;
+                    }
+                    // `relevant_commit()`: not UNINTERESTING, or a BOTTOM one.
+                    let relevant = commits[&p].flags & UNINTERESTING == 0 || input.negatives.contains(&p);
+                    if relevant && same(id, p).unwrap_or(false) {
+                        parents = vec![p];
+                        commits.get_mut(&id).expect("queued").parents = Some(vec![p]);
+                        pruned.insert(id, p);
+                        break;
+                    }
+                }
+                if abort.is_some() {
+                    break;
+                }
+            }
             for p in parents {
-                parse(&mut commits, p);
+                // `repo_parse_commit_gently(revs->repo, p, 0) < 0` → `return -1`
+                // (revision.c:1194-1205): `limit_list()` gives up on the spot.
+                if let Err(failed) = try_parse(&mut commits, p, id) {
+                    abort = Some(failed);
+                    break;
+                }
                 let entry = commits.get_mut(&p).expect("parsed");
                 entry.flags |= pass;
                 if entry.flags & SEEN == 0 {
@@ -10060,6 +10230,9 @@ pub(super) fn limit_list_paint(repo: &gix::Repository, input: &LimitInput<'_>) -
                 if input.first_parent {
                     break;
                 }
+            }
+            if abort.is_some() {
+                break;
             }
         }
         if flags & UNINTERESTING != 0 {
@@ -10093,7 +10266,7 @@ pub(super) fn limit_list_paint(repo: &gix::Repository, input: &LimitInput<'_>) -
         }
         date = time;
     }
-    let mut paint = LimitPaint { uninteresting: HashSet::new(), left: HashSet::new() };
+    let mut paint = LimitPaint { uninteresting: HashSet::new(), left: HashSet::new(), abort, pruned };
     for (id, entry) in commits {
         if entry.flags & UNINTERESTING != 0 {
             paint.uninteresting.insert(id);
@@ -10411,6 +10584,27 @@ impl WalkAbort {
         }
     }
 
+    /// A [`ParentReadFailure::Died`] read's `die()`: its `error:` lines, then
+    /// `fatal:` and 128, on the spot.
+    fn die_if_died(&self) {
+        if let ParentReadFailure::Died { errors, fatal } = &self.cause {
+            for line in errors {
+                eprintln!("{line}");
+            }
+            gix::odb::store::die(fatal);
+        }
+    }
+
+    /// What `repo_parse_commit_gently(r, p, 1)` printed for the failure: `Could
+    /// not read %s` is the line `quiet_on_missing` silences (commit.c:641-645); the
+    /// others print, and a died read dies.
+    pub(super) fn report_gently(&self) {
+        self.die_if_died();
+        if let ParentReadFailure::Refused(line) = &self.cause {
+            eprintln!("{line}");
+        }
+    }
+
     /// The `error:` lines and `fatal:` of a [`ParentReadFailure::Died`] read, which every ending below
     /// gives way to: that `die()` fired inside the read, before the walk could
     /// report anything of its own.
@@ -10474,6 +10668,37 @@ impl WalkAbort {
     }
 }
 
+/// What `repo_parse_commit_gently(revs->repo, p, 1)` prints for each parent of an
+/// uninteresting commit `limit_list()` could not parse (revision.c:1155-1159), in
+/// the order it tried them: `quiet_on_missing` silences only `Could not read %s`
+/// (commit.c:641-645), so `Object %s not a commit` and `parse_commit_buffer()`'s
+/// lines still print, and a corrupt loose object still dies under
+/// `OBJECT_INFO_DIE_IF_CORRUPT` (commit.c:617-618) — the `Err`, after its own
+/// `error:` lines and `fatal:`.
+pub(super) fn report_gentle_parse_failures(repo: &gix::Repository, failed: &[ObjectId]) {
+    for &id in failed {
+        if let Some(abort) = WalkAbort::rediagnose(repo, id, id) {
+            abort.report_gently();
+        }
+    }
+}
+
+/// What `repo_parse_commit()` printed for a commit it could not parse, which is
+/// the caller's line to follow: `Could not read %s` for an absent object
+/// (commit.c:641-645), `Object %s not a commit` (commit.c:646-650), or
+/// `parse_commit_buffer()`'s refusal (commit.c:539-563). A corrupt loose object
+/// never returns: `OBJECT_INFO_DIE_IF_CORRUPT` (commit.c:617-618) dies in the read,
+/// after the inflate's `error:` lines.
+pub(super) fn report_parse_failure(repo: &gix::Repository, id: ObjectId) {
+    let abort = WalkAbort::rediagnose(repo, id, id).unwrap_or(WalkAbort {
+        missing: id,
+        child: id,
+        cause: ParentReadFailure::Unreadable,
+    });
+    abort.die_if_died();
+    abort.report();
+}
+
 /// Breadth-first walk over the reachable history, newest commit first. With
 /// `first_parent`, only the first parent of each commit is followed — git's
 /// `--first-parent`.
@@ -10486,7 +10711,7 @@ pub(super) fn walk(
     budget: Option<usize>,
     no_walk: Option<NoWalk>,
 ) -> Result<Vec<Node>> {
-    let (nodes, abort) = walk_reporting(repo, tips, tip_sources, first_parent, hidden, budget, no_walk)?;
+    let (nodes, abort) = walk_reporting(repo, tips, tip_sources, first_parent, hidden, budget, no_walk, None)?;
     match abort {
         // A caller that has nowhere to stream a partial history to sees the read
         // failure as an ordinary error, which is what it was before the walk
@@ -10523,6 +10748,7 @@ pub(super) fn walk_reporting(
     hidden: &HashSet<ObjectId>,
     budget: Option<usize>,
     no_walk: Option<NoWalk>,
+    mut treesame: Option<&mut dyn FnMut(ObjectId, ObjectId) -> Result<bool>>,
 ) -> Result<(Vec<Node>, Option<WalkAbort>)> {
     // Shallow commits (from `.git/shallow`, as a `--depth` clone leaves) are grafted
     // to have no parents: the walk must stop at them, not try to read their absent
@@ -10577,13 +10803,45 @@ pub(super) fn walk_reporting(
     }
 
     let mut out: Vec<Node> = Vec::new();
-    while let Some(node) = pending.pop() {
+    while let Some(mut node) = pending.pop() {
         // `budget` is `skip + max-count` when the caller has established that
         // nothing downstream can drop a commit (no pathspec, no parent/date/grep
         // filter, default order). Stopping there turns `log -n 100` on a
         // 6000-commit history from a full-history read into 100 object reads.
         if budget.is_some_and(|b| out.len() >= b) {
             break;
+        }
+        // `try_to_simplify_commit()` runs ahead of `process_parents()`' parent loop
+        // (revision.c:1182): it parses a merge's parents in order and stops at the
+        // first one the commit is TREESAME to, rewriting `commit->parents` to that
+        // parent alone (revision.c:1014-1054), so the parents after it are never
+        // read and the walk follows only it. A parent it cannot parse dies with
+        // `cannot simplify commit` (revision.c:1034-1037), which is the caller's to
+        // raise as with any abort.
+        if let Some(same) = treesame.as_deref_mut() {
+            if node.parents.len() > 1 && !shallow.contains(&node.id) {
+                for (nth, &p) in node.parents.clone().iter().enumerate() {
+                    if nth == 1 && first_parent {
+                        break;
+                    }
+                    match gix::odb::store::defer_die(|| reader.read_parent(repo, p)) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) => {
+                            let abort = WalkAbort::rediagnose(repo, p, node.id).unwrap_or(WalkAbort {
+                                missing: p,
+                                child: node.id,
+                                cause: ParentReadFailure::Unreadable,
+                            });
+                            return Ok((out, Some(abort)));
+                        }
+                        Err(fatal) => return Ok((out, Some(WalkAbort::died(node.id, fatal)))),
+                    }
+                    if same(node.id, p)? {
+                        node.parents = vec![p];
+                        break;
+                    }
+                }
+            }
         }
         let parents: &[ObjectId] = if shallow.contains(&node.id) {
             &[] // grafted: a shallow commit's parents are outside the clone
@@ -10768,19 +11026,15 @@ fn topo_sort_keyed(
                 }
             }
         }
+        // `*(indegree_slab_at(&indegree, commit)) = 0;` (commit.c:1032-1036): an
+        // emitted commit counts no more children, so an edge back to it is skipped.
+        indegree.insert(nodes[i].id, 0);
         out.push(i);
     }
-
-    // Anything the drain could not reach keeps its original relative position.
-    let mut placed: Vec<bool> = vec![false; nodes.len()];
-    for &i in &out {
-        placed[i] = true;
-    }
-    for (i, &is_placed) in placed.iter().enumerate() {
-        if !is_placed {
-            out.push(i);
-        }
-    }
+    // A commit the drain never reaches is dropped: only a cycle (a replacement
+    // that makes a commit its own ancestor) keeps its indegree above 1, and
+    // `sort_in_topological_order()` rebuilds the list from the queue alone
+    // (commit.c:1011-1038).
 
     let mut slots: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
     out.into_iter()

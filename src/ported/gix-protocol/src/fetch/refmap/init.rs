@@ -17,6 +17,15 @@ pub enum Error {
     UnknownObjectFormat { format: BString },
     #[error(transparent)]
     MappingValidation(#[from] gix_refspec::match_group::validate::Error),
+    /// Two *opportunistic* mappings, both `FETCH_HEAD_IGNORE`, from different remote refs onto one
+    /// local ref: `handle_duplicate()` (remote.c:898-901) dies
+    /// `"%s tracks both %s and %s", ref2->peer_ref->name, ref1->name, ref2->name`.
+    #[error("{destination} tracks both {first} and {second}")]
+    TracksBoth {
+        destination: BString,
+        first: BString,
+        second: BString,
+    },
     #[error(transparent)]
     ListRefs(#[from] crate::ls_refs::Error),
 }
@@ -68,24 +77,44 @@ impl RefMap {
         let group = gix_refspec::MatchGroup::from_fetch_specs(all_refspecs.iter().map(gix_refspec::RefSpec::to_ref));
         let object_hash = extract_object_hash(capabilities)?;
         let null = object_hash.null();
-        let (res, fixes) = group
-            .match_lhs(remote_refs.iter().map(|r| {
-                let (full_ref_name, target, object) = r.unpack();
-                gix_refspec::match_group::Item {
-                    full_ref_name,
-                    target: target.unwrap_or(&null),
-                    object,
-                }
-            }))
-            .validated()?;
+        let outcome = group.match_lhs(remote_refs.iter().map(|r| {
+            let (full_ref_name, target, object) = r.unpack();
+            gix_refspec::match_group::Item {
+                full_ref_name,
+                target: target.unwrap_or(&null),
+                object,
+            }
+        }));
+        // `ref_remove_duplicates()` (remote.c:915-947) runs once over everything `get_ref_map()` put in
+        // the list (builtin/fetch.c:629), and the tags automatic following appends are only the ones
+        // `find_non_local_tags()` yields (:609, :407-410): a tag the repository already has, or whose
+        // object is neither local nor about to be fetched, never enters the list and so never collides
+        // with a command-line destination. Which of the implicit mappings are such entries depends on
+        // the local repository this function cannot see, so a destination an explicit mapping shares
+        // with an implicit one is left to the caller's port of that check; explicit mappings are
+        // checked against each other, and implicit ones against each other, here.
+        let (explicit, implicit): (Vec<_>, Vec<_>) = outcome
+            .mappings
+            .into_iter()
+            .partition(|m| m.spec_index < num_explicit_specs);
+        let (explicit, mut fixes) = gix_refspec::match_group::match_lhs::Outcome {
+            group: outcome.group.clone(),
+            mappings: explicit,
+        }
+        .validated()?;
+        let (implicit, implicit_fixes) = gix_refspec::match_group::match_lhs::Outcome {
+            group: outcome.group,
+            mappings: implicit,
+        }
+        .validated()?;
+        fixes.extend(implicit_fixes);
 
-        let mappings = res.mappings;
+        let mappings = explicit.mappings.into_iter().chain(implicit.mappings);
         // Remote refs that the *explicit* refspecs selected, in the order they were matched. They are the input
         // to the second matching stage below, mirroring git passing the stage-one `ref_map` list into
         // `get_fetch_map()` again.
         let mut selected: Vec<usize> = Vec::new();
         let mut mappings: Vec<Mapping> = mappings
-            .into_iter()
             .map(|m| {
                 let spec_index = if m.spec_index < num_explicit_specs {
                     if let Some(idx) = m.item_index {
@@ -125,16 +154,43 @@ impl RefMap {
                 let group = gix_refspec::MatchGroup::from_fetch_specs(
                     opportunistic_refspecs.iter().map(gix_refspec::RefSpec::to_ref),
                 );
-                let (res, _fixes) = group
-                    .match_lhs(selected.iter().map(|&idx| {
-                        let (full_ref_name, target, object) = remote_refs[idx].unpack();
-                        gix_refspec::match_group::Item {
-                            full_ref_name,
-                            target: target.unwrap_or(&null),
-                            object,
+                let mut outcome = group.match_lhs(selected.iter().map(|&idx| {
+                    let (full_ref_name, target, object) = remote_refs[idx].unpack();
+                    gix_refspec::match_group::Item {
+                        full_ref_name,
+                        target: target.unwrap_or(&null),
+                        object,
+                    }
+                }));
+                // `ref_remove_duplicates()` over the `FETCH_HEAD_IGNORE` tail (remote.c:915-947,
+                // builtin/fetch.c:612-617): an entry whose destination a stage-one entry holds is dropped,
+                // the caller printing `handle_duplicate()`'s `usually tracks` warning when the names differ
+                // (remote.c:894-897); one an earlier opportunistic entry holds is dropped silently under
+                // the same name and is fatal under another (:898-901).
+                let mut claimed: Vec<(BString, BString)> = Vec::new();
+                let mut kept = Vec::with_capacity(outcome.mappings.len());
+                for m in outcome.mappings {
+                    if let Some(dst) = m.rhs.as_ref() {
+                        if taken.iter().any(|t| t.as_bstr() == dst.as_ref()) {
+                            continue;
                         }
-                    }))
-                    .validated()?;
+                        let name = BString::from(m.lhs.to_string());
+                        if let Some((_, first)) = claimed.iter().find(|(d, _)| d.as_bstr() == dst.as_ref()) {
+                            if *first != name {
+                                return Err(Error::TracksBoth {
+                                    destination: dst.as_ref().to_owned(),
+                                    first: first.clone(),
+                                    second: name,
+                                });
+                            }
+                            continue;
+                        }
+                        claimed.push((dst.as_ref().to_owned(), name));
+                    }
+                    kept.push(m);
+                }
+                outcome.mappings = kept;
+                let (res, _fixes) = outcome.validated()?;
                 for m in res.mappings {
                     let Some(item_index) = m.item_index else {
                         continue;
@@ -144,9 +200,6 @@ impl RefMap {
                     // `FETCH_HEAD` as `FETCH_HEAD_IGNORE` but still reports it as a `* branch <name> ->
                     // FETCH_HEAD` row (builtin/fetch.c:1353-1366), next to the command-line entry's own.
                     let local = m.rhs.map(std::borrow::Cow::into_owned);
-                    if local.as_ref().is_some_and(|local| taken.contains(local)) {
-                        continue;
-                    }
                     opportunistic.push(Mapping {
                         remote: Source::Ref(remote_refs[selected[item_index]].clone()),
                         local,

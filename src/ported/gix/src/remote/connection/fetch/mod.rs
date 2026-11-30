@@ -254,6 +254,15 @@ where
             con.transport.skip_end_of_interaction();
         }
     }
+
+    /// Keep only the mappings `keep` accepts, before anything is fetched.
+    ///
+    /// The ref map holds every remote tag under automatic tag following, where git's
+    /// `get_ref_map()` appends only those `find_non_local_tags()` proposes (builtin/fetch.c:608-609),
+    /// and deciding which needs the local repository this map was built without.
+    pub fn retain_mappings(&mut self, keep: impl FnMut(&gix_protocol::fetch::refmap::Mapping) -> bool) {
+        self.inner.ref_map.mappings.retain(keep);
+    }
 }
 
 impl<T> PrepareDetached<'_, T>

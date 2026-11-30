@@ -1525,6 +1525,116 @@ fn backfilled_tags(repo: &gix::Repository, map: &gix::remote::fetch::RefMap) -> 
     passes
 }
 
+/// Whether `m` comes from the `refs/tags/*:refs/tags/*` spec gitoxide supplies for automatic tag
+/// following, rather than from a refspec anybody wrote.
+fn is_tag_following(
+    refspecs: &[gix::refspec::RefSpec],
+    extra_refspecs: &[gix::refspec::RefSpec],
+    m: &gix::protocol::fetch::refmap::Mapping,
+) -> bool {
+    m.spec_index.implicit_index().is_some()
+        && m.spec_index
+            .get(refspecs, extra_refspecs)
+            .is_some_and(|spec| Some(spec.to_ref()) == Tags::Included.to_refspec())
+}
+
+/// `ref_remove_duplicates()` (remote.c:915-947) over the ref map `get_ref_map()` built
+/// (builtin/fetch.c:629): `Err` is the `die()` of `handle_duplicate()` as the message after
+/// `fatal: `, `Ok` the `warning()`s it printed on the way, in list order.
+///
+/// The list git dedupes is the refspec matches (`get_fetch_map()` per refspec, :526-530 or
+/// :572-590, with `add_merge_config()`'s entries after them), then the tags (`TAG_REFSPEC` under
+/// `--tags`, :600-607, or what the first `find_non_local_tags()` call yields, :608-609), then the
+/// opportunistic `FETCH_HEAD_IGNORE` entries (:612-617). Entries are folded by destination: a second
+/// claim to one under the same name is dropped, under another it is fatal unless the second is an
+/// opportunistic entry, which is then dropped with a warning (`handle_duplicate()`, remote.c:887-913).
+///
+/// The vendored ref map holds every remote tag under automatic tag following, so only the ones
+/// [`backfilled_tags`] says the first call proposes take part here: `git fetch origin
+/// main:refs/tags/t1` over a local `t1` fetches into the tag (and is refused as clobbering it),
+/// where checking the whole map died `Cannot fetch both`. Conflicts within the refspec matches
+/// were already refused by the ref map itself in the same words, as were two opportunistic
+/// entries (`tracks both`); the opportunistic entries a refspec match displaced were dropped
+/// there, and are matched again here only for their warning.
+fn ref_remove_duplicates(
+    repo: &gix::Repository,
+    map: &gix::remote::fetch::RefMap,
+    follows_tags: bool,
+) -> std::result::Result<Vec<String>, String> {
+    let is_followed_tag = |m: &gix::protocol::fetch::refmap::Mapping| {
+        follows_tags && is_tag_following(&map.refspecs, &map.extra_refspecs, m)
+    };
+    let first_pass = match follows_tags {
+        true => backfilled_tags(repo, map).first,
+        false => Default::default(),
+    };
+    let name_of = |m: &gix::protocol::fetch::refmap::Mapping| match &m.remote {
+        gix::protocol::fetch::refmap::Source::Ref(r) => r.unpack().0.to_string(),
+        gix::protocol::fetch::refmap::Source::ObjectId(id) => id.to_hex().to_string(),
+    };
+
+    // `string_list_insert(&refs, ref->peer_ref->name)`: the first entry to claim a destination.
+    let mut claimed: Vec<(BString, String)> = Vec::new();
+    for m in map.mappings.iter().filter(|m| !map.is_opportunistic(m)) {
+        let Some(dst) = m.local.as_ref() else { continue };
+        if is_followed_tag(m) {
+            let followed = match &m.remote {
+                gix::protocol::fetch::refmap::Source::Ref(r) => first_pass.contains(r.unpack().0),
+                gix::protocol::fetch::refmap::Source::ObjectId(_) => false,
+            };
+            if !followed {
+                continue;
+            }
+        }
+        let name = name_of(m);
+        match claimed.iter().find(|(d, _)| d == dst) {
+            Some((_, first)) if *first != name => {
+                return Err(format!("Cannot fetch both {first} and {name} to {dst}"));
+            }
+            Some(_) => {}
+            None => claimed.push((dst.clone(), name)),
+        }
+    }
+
+    // The opportunistic tail, matched again over the remote refs the refspecs selected, in the
+    // order `get_fetch_map(ref_map, &fetch_refspec->items[i], &oref_tail, 1)` walks them
+    // (builtin/fetch.c:560-561).
+    let mut warnings = Vec::new();
+    let Some(offset) = map.opportunistic_specs_offset else {
+        return Ok(warnings);
+    };
+    let mut selected: Vec<&gix::protocol::handshake::Ref> = Vec::new();
+    for m in &map.mappings {
+        if let (gix::protocol::fetch::refmap::SpecIndex::ExplicitInRemote(_), gix::protocol::fetch::refmap::Source::Ref(r)) =
+            (&m.spec_index, &m.remote)
+        {
+            if !selected.iter().any(|s| s.unpack().0 == r.unpack().0) {
+                selected.push(r);
+            }
+        }
+    }
+    let group = gix::refspec::MatchGroup::from_fetch_specs(map.extra_refspecs[offset..].iter().map(|s| s.to_ref()));
+    let null = map.object_hash.null();
+    let outcome = group.match_lhs(selected.iter().map(|r| {
+        let (full_ref_name, target, object) = r.unpack();
+        gix::refspec::match_group::Item {
+            full_ref_name,
+            target: target.unwrap_or(&null),
+            object,
+        }
+    }));
+    for m in outcome.mappings {
+        let Some(dst) = m.rhs.as_ref() else { continue };
+        let name = m.lhs.to_string();
+        if let Some((_, first)) = claimed.iter().find(|(d, _)| d.as_bstr() == dst.as_ref()) {
+            if *first != name {
+                warnings.push(format!("{dst} usually tracks {name}, not {first}"));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
 /// The tags a non-atomic `--prune` deleted that `backfill_tags()` brings back, as tag-following
 /// entries of their own.
 ///
@@ -3633,6 +3743,13 @@ fn fetch_one(
             }
             return Ok(Verdict::Fatal);
         }
+        // Two opportunistic entries from different remote refs onto one tracking ref.
+        Err(gix::remote::fetch::prepare::Error::RefMap(gix::remote::ref_map::Error::InitRefMap(
+            e @ gix::protocol::fetch::refmap::init::Error::TracksBoth { .. },
+        ))) => {
+            eprintln!("fatal: {e}");
+            return Ok(Verdict::Fatal);
+        }
         Err(e) => {
             // An ssh transport that never connected is git's own `die()`: the
             // child's stderr, then the fixed block, exit 128.
@@ -3687,6 +3804,36 @@ fn fetch_one(
     if let Some(missing) = missing_remote_ref(prepared.ref_map()) {
         eprintln!("fatal: couldn't find remote ref {missing}");
         return Ok(Verdict::Fatal);
+    }
+    match ref_remove_duplicates(repo, prepared.ref_map(), follows_tags) {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        Err(msg) => {
+            eprintln!("fatal: {msg}");
+            return Ok(Verdict::Fatal);
+        }
+    }
+    // A tag the repository already has is proposed by neither `find_non_local_tags()` call
+    // (builtin/fetch.c:407-410), so it is not in git's ref map at all: not updated, not listed,
+    // not re-created after `--prune` deleted it, and no second claim on a destination a refspec
+    // fetches into.
+    if follows_tags {
+        let passes = backfilled_tags(repo, prepared.ref_map());
+        let refspecs = prepared.ref_map().refspecs.clone();
+        let extra_refspecs = prepared.ref_map().extra_refspecs.clone();
+        prepared.retain_mappings(|m| {
+            !is_tag_following(&refspecs, &extra_refspecs, m)
+                || match &m.remote {
+                    gix::protocol::fetch::refmap::Source::Ref(r) => {
+                        let name = r.unpack().0;
+                        passes.first.contains(name) || passes.deferred.contains(name)
+                    }
+                    gix::protocol::fetch::refmap::Source::ObjectId(_) => true,
+                }
+        });
     }
 
     // ```c
@@ -3750,6 +3897,8 @@ fn fetch_one(
     // The tags among them, which `backfill_tags()` may bring back; see [`pruned_tags_refollowed`].
     let pruned_tags: Vec<FullName> =
         pruned.keys().filter(|name| name.category() == Some(Category::Tag)).cloned().collect();
+    // And their values, for the `--porcelain` row of an update the same fetch then refused.
+    let pruned_values = pruned.clone();
     // `display_state_init()` sizes the `<from>` column from the ref map before anything is
     // pruned or fetched (builtin/fetch.c:2017-2018), and `prune_refs()` prints its rows there and
     // then, padded to `transport_summary_width(stale_refs)`, with the dangling symrefs after them
@@ -4662,6 +4811,9 @@ fn fetch_one(
                             .flatten()
                             .and_then(|r| r.target().try_id().map(ToOwned::to_owned))
                     })
+                    // A ref `--prune` deleted first still had `ref->old_oid` read before it went
+                    // (builtin/fetch.c:631-651).
+                    .or_else(|| pruned_values.get(&local_full).copied())
                     .or(remote_id)
                     .unwrap_or(null),
                 new_id.or(remote_id).unwrap_or(null),

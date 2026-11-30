@@ -1949,8 +1949,15 @@ fn merge_into_unborn(repo: &gix::Repository, refs: &[String], opts: &Opts) -> Re
     // `get_merge_parent()`, then `reduce_parents()`. With no `head_commit` in
     // the list the reduction is just "keep the independent ones", so
     // `git merge <tip> <ancestor-of-tip>` is a single-head merge here too.
+    // A lone `FETCH_HEAD` takes `handle_fetch_head()`'s arm here too
+    // (builtin/merge.c:1299-1301), so the heads are the file's for-merge lines,
+    // and a file without one leaves none for the refusal below.
     let mut targets: Vec<ObjectId> = Vec::with_capacity(refs.len());
-    for spec in refs {
+    let from_fetch_head = refs.len() == 1 && refs[0] == "FETCH_HEAD";
+    if from_fetch_head {
+        targets.extend(handle_fetch_head(repo)?.into_iter().map(|(_, commit, _)| commit));
+    }
+    for spec in refs.iter().filter(|_| !from_fetch_head) {
         crate::objname::warn_ambiguous_refname(repo, spec.as_str());
         let Some(commit) = merge_parent_commit(repo, spec) else {
             // `help_unknown_ref()`, the same refusal the born-`HEAD` path gives.
@@ -2146,48 +2153,40 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     // however many there are, and the description each line carries is what the
     // message is built from. That is why a pull records
     // `Merge branch 'main' of <url>` and not the name of a tracking ref.
-    let fetch_head = match refs.len() == 1 && refs[0] == "FETCH_HEAD" {
-        true => fetch_head_for_merge(&repo)?,
+    //
+    // Whether the heads came from the file is `collect_parents()`'s own test
+    // (builtin/merge.c:1299), made once: a file with no for-merge line still
+    // took that arm and has merely no heads, so nothing downstream may read an
+    // empty list as "the operand was typed on the command line".
+    let from_fetch_head = refs.len() == 1 && refs[0] == "FETCH_HEAD";
+    let fetch_head = match from_fetch_head {
+        true => handle_fetch_head(&repo)?,
         false => Vec::new(),
     };
     // What the message names each head as: the FETCH_HEAD descriptions when they
     // are what we merged, and the specs as typed otherwise. The specs themselves
     // stay in `refs` for the reflog and the conflict labels, which git writes
     // from the command line rather than from FETCH_HEAD.
-    let msg_specs: Vec<String> = match fetch_head.is_empty() {
-        true => refs.to_vec(),
-        false => fetch_head.iter().map(|(_, described)| described.clone()).collect(),
+    let msg_specs: Vec<String> = match from_fetch_head {
+        false => refs.to_vec(),
+        true => fetch_head.iter().map(|(_, _, described)| described.clone()).collect(),
     };
     // What a *strategy* was handed, which is what `git-merge-octopus` echoes in
     // its per-head lines: the object id for a FETCH_HEAD merge, since that is
     // what `cmd_merge()` passes on, and the spec as typed otherwise.
-    let head_labels: Vec<String> = match fetch_head.is_empty() {
-        true => refs.to_vec(),
-        false => fetch_head.iter().map(|(id, _)| id.to_string()).collect(),
+    let head_labels: Vec<String> = match from_fetch_head {
+        false => refs.to_vec(),
+        true => fetch_head.iter().map(|(id, _, _)| id.to_string()).collect(),
     };
 
     // Resolve every ref to merge and peel it to a commit (tags included).
     let mut targets: Vec<ObjectId> = Vec::with_capacity(refs.len());
-    for (id, _) in &fetch_head {
-        // `handle_fetch_head()` turns each id it reads out of the file into a
-        // *commit* — `lookup_commit_or_die()`, which peels — before it becomes a
-        // merge head. A tag fetched into `FETCH_HEAD` (`git pull . v0.2.0` on an
-        // annotated tag) otherwise arrives here as the tag object, and every
-        // merge-base question asked of it answers "unrelated histories".
-        // The label the head carries stays the id as `FETCH_HEAD` spells it; only
-        // the object merged is peeled.
-        let commit = repo
-            .find_object(*id)
-            .ok()
-            .and_then(|object| object.peel_to_kind(gix::objs::Kind::Commit).ok())
-            .map(|commit| commit.id)
-            .unwrap_or(*id);
-        // `get_merge_parent(<hex>)` (builtin/merge.c:1267) records the line's
-        // own object as the head's `merge_remote_util()->obj`.
-        set_merge_remote_obj(commit, *id);
-        targets.push(commit);
-    }
-    for spec in refs.iter().filter(|_| fetch_head.is_empty()) {
+    // `handle_fetch_head()` has already peeled each line's object to a commit
+    // with `get_merge_parent()` (builtin/merge.c:1267), which also records the
+    // line's own object as the head's `merge_remote_util()->obj`; the label a
+    // head carries stays the id as `FETCH_HEAD` spells it.
+    targets.extend(fetch_head.iter().map(|(_, commit, _)| *commit));
+    for spec in refs.iter().filter(|_| !from_fetch_head) {
         // `collect_parents()`'s `get_merge_parent(argv[i])`, which opens with a
         // single `repo_get_oid()` (`commit.c:1881`) — one trip through
         // `get_oid_basic()`, and so one `refname … is ambiguous.` per operand,
@@ -2222,9 +2221,9 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     // standing, so two lines naming one commit (`pull <remote> main other` with
     // both at one tip) are both in the title and the shortlog, where the merge
     // itself has one head (builtin/merge.c:1296-1300).
-    let fetch_head_lines: Vec<(String, ObjectId)> = match fetch_head.is_empty() {
-        true => Vec::new(),
-        false => msg_specs.iter().cloned().zip(targets.iter().copied()).collect(),
+    let fetch_head_lines: Vec<(String, ObjectId)> = match from_fetch_head {
+        false => Vec::new(),
+        true => msg_specs.iter().cloned().zip(targets.iter().copied()).collect(),
     };
     let keep = independent_heads(&repo, local_id, &targets)?;
     let targets = mask(targets, &keep);
@@ -2232,20 +2231,19 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     // the command line; a `FETCH_HEAD` merge has one operand and any number of
     // heads, and `FETCH_HEAD` stays the label whichever survive.
     let refs_owned: Vec<String>;
-    let refs: &[String] = match fetch_head.is_empty() {
-        true => {
+    let refs: &[String] = match from_fetch_head {
+        false => {
             refs_owned = mask(refs.to_vec(), &keep);
             &refs_owned
         }
-        false => refs,
+        true => refs,
     };
     let msg_specs = mask(msg_specs, &keep);
     let head_labels = mask(head_labels, &keep);
-    let (title_specs, title_targets): (Vec<String>, Vec<ObjectId>) = match fetch_head.is_empty() {
-        true => (msg_specs.clone(), targets.clone()),
-        false => fetch_head_lines.into_iter().filter(|(_, commit)| targets.contains(commit)).unzip(),
+    let (title_specs, title_targets): (Vec<String>, Vec<ObjectId>) = match from_fetch_head {
+        false => (msg_specs.clone(), targets.clone()),
+        true => fetch_head_lines.into_iter().filter(|(_, commit)| targets.contains(commit)).unzip(),
     };
-    let from_fetch_head = !fetch_head.is_empty();
     // `GIT_REFLOG_ACTION` is `merge` plus `merge_remote_util(p->item)->name` for
     // each *surviving* head (merge.c:1493-1496) — the same names the strategies
     // are handed, which is why a `FETCH_HEAD` merge reflogs `merge <oid>`.
@@ -2287,7 +2285,7 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     // The message itself is composed much later here (`compose_message`), after
     // `Already up to date.` has had its chance to return, so the pass cannot ride
     // along with it and is done here where git does it.
-    if (opts.message.is_none() || opts.log_len != 0) && fetch_head.is_empty() {
+    if (opts.message.is_none() || opts.log_len != 0) && !from_fetch_head {
         for spec in refs {
             crate::objname::warn_ambiguous_refname(&repo, spec.as_str());
         }
@@ -3914,9 +3912,11 @@ fn octopus_attempt(repo: &gix::Repository, ctx: &MergeCtx<'_>, opts: &Opts) -> R
         }
         let common = repo.merge_base(tip, *head_id)?.detach();
         if common == *head_id {
-            if !opts.quiet {
-                println!("Already up to date with {spec}");
-            }
+            // `git-merge-octopus` never reads the merge's verbosity: this line,
+            // `Fast-forwarding to:` and `Trying simple merge with` are bare
+            // `eval_gettextln`s (git-merge-octopus.sh:77, :89, :97), so `-q`
+            // keeps all three.
+            println!("Already up to date with {spec}");
             continue;
         }
         let head_tree = repo.find_object(*head_id)?.peel_to_tree()?.id;
@@ -3925,9 +3925,7 @@ fn octopus_attempt(repo: &gix::Repository, ctx: &MergeCtx<'_>, opts: &Opts) -> R
         // git advances the base line to this head rather than recording a parent.
         if mrc.len() == 1 && common == mrc[0] {
             // `git-merge-octopus` announces each step it takes.
-            if !opts.quiet {
-                println!("Fast-forwarding to: {spec}");
-            }
+            println!("Fast-forwarding to: {spec}");
             // Each head is folded in by `git read-tree -u -m`, whose refusals
             // carry the plumbing wording — `setup_unpack_trees_porcelain()`
             // never runs for a strategy script.
@@ -3943,9 +3941,7 @@ fn octopus_attempt(repo: &gix::Repository, ctx: &MergeCtx<'_>, opts: &Opts) -> R
             continue;
         }
 
-        if !opts.quiet {
-            println!("Trying simple merge with {spec}");
-        }
+        println!("Trying simple merge with {spec}");
         let base_tree = repo.find_object(common)?.peel_to_tree()?.id;
         // `git read-tree -u -m --aggressive $common $MRT $SHA1`, then
         // `git write-tree`, then — only if that failed — `git merge-index -o
@@ -4170,7 +4166,11 @@ fn print_joined(singular: &str, plural: &str, list: &[String]) -> String {
 ///   resolved to a ref (builtin/merge.c:566-580, :609-623) and nothing at all
 ///   for a raw commit (builtin/merge.c:634-635) — so every ref shares the `.`
 ///   source while each raw commit becomes a source of its own, printed verbatim
-///   under `head_status == 1` and separated by `; `.
+///   under `head_status == 1` and separated by `; `. A tag object named by
+///   anything but a tag ref (its id, `FETCH_HEAD`) is written as a bare
+///   `tag '<operand>'` line with no ` of .` (builtin/merge.c:625-631), so it is
+///   such a source too: `merge <tag-id> origin/other` is
+///   `Merge tag '<tag-id>'; remote-tracking branch 'origin/other'`.
 fn octopus_message(
     repo: &gix::Repository,
     refs: &[&str],
@@ -4189,7 +4189,10 @@ fn octopus_message(
         let key = if let Some(rest) = described.strip_prefix("branch ") {
             branches.push(rest.to_string());
             None
-        } else if let Some(rest) = described.strip_prefix("tag ") {
+        } else if let Some(rest) = described
+            .strip_prefix("tag ")
+            .filter(|_| dwim_full_name(repo, spec).is_some_and(|full| full.starts_with("refs/tags/")))
+        {
             tags.push(rest.to_string());
             None
         } else if let Some(rest) = described.strip_prefix("remote-tracking branch ") {
@@ -4396,6 +4399,62 @@ pub(super) fn fetch_head_for_merge(repo: &gix::Repository) -> Result<Vec<(Object
             continue;
         };
         heads.push((id, description.unwrap_or_default().to_string()));
+    }
+    Ok(heads)
+}
+
+/// `handle_fetch_head()` (builtin/merge.c:1230-1281): the heads `git merge
+/// FETCH_HEAD` merges, as `(line id, commit, description)` in file order.
+///
+/// Unlike `pull`'s reading of the file this is strict. The file is opened with
+/// `xopen()`, so an absent one dies with `could not open '<path>' for reading`
+/// (wrapper.c:201). A record shorter than `<hex>` plus two bytes (its newline
+/// counted) or not opening with a full hex id is bad, as is a for-merge line
+/// whose id `get_merge_parent()` cannot turn into a commit; either dies with
+/// `not something we can merge in <path>: <line>`. A line whose id is not
+/// followed by two tabs is not-for-merge and skipped, so a file of only such
+/// lines, or an empty one, yields no heads at all, and the merge is then
+/// already up to date (builtin/merge.c:1617, :1646-1653).
+fn handle_fetch_head(repo: &gix::Repository) -> Result<Vec<(ObjectId, ObjectId, String)>> {
+    let path = repo.git_dir().join("FETCH_HEAD");
+    let shown = crate::setup::git_path_display(repo, &path);
+    let buf = std::fs::read(&path).map_err(|err| {
+        crate::fatal::die(format!(
+            "could not open '{shown}' for reading: {}",
+            crate::external::strerror(&err)
+        ))
+    })?;
+    let hexsz = repo.object_hash().len_in_hex();
+    let mut heads = Vec::new();
+    let mut pos = 0;
+    while pos < buf.len() {
+        let (end, npos) = match buf[pos..].iter().position(|&b| b == b'\n') {
+            Some(at) => (pos + at, pos + at + 1),
+            None => (buf.len(), buf.len()),
+        };
+        let line = &buf[pos..end];
+        let hex = buf.get(pos..pos + hexsz).unwrap_or_default();
+        let commit = if npos - pos < hexsz + 2 || ObjectId::from_hex(hex).is_err() {
+            None // bad
+        } else if &buf[pos + hexsz..pos + hexsz + 2] != b"\t\t" {
+            pos = npos;
+            continue; // not-for-merge
+        } else {
+            // `get_merge_parent(<hex>)`: the line's object peeled to a commit,
+            // with the line's own object recorded as the head's
+            // `merge_remote_util()->obj` (commit.c:1876-1889).
+            merge_parent_commit(repo, &String::from_utf8_lossy(hex))
+        };
+        let Some(commit) = commit else {
+            return Err(crate::fatal::die(format!(
+                "not something we can merge in {shown}: {}",
+                String::from_utf8_lossy(line)
+            )));
+        };
+        let line_id = ObjectId::from_hex(hex)?;
+        let description = line.get(hexsz + 2..).unwrap_or_default();
+        heads.push((line_id, commit, String::from_utf8_lossy(description).into_owned()));
+        pos = npos;
     }
     Ok(heads)
 }

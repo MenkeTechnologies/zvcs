@@ -18,10 +18,17 @@ const GITATTRIBUTES_FILE: &str = ".gitattributes";
 /// `blob_merge.attr_stack`, for the merge of `trees` (`[base, side1, side2]`).
 ///
 /// It does nothing unless `blob_merge` renormalizes, as merge-ort leaves the fake index empty then.
+///
+/// `bootstrapped` is the root frame an earlier merge of the same operation already built (see
+/// [`Options::renormalize_attr_root`](crate::tree::Options::renormalize_attr_root)). attr.c keeps
+/// that frame (attr.c:910-913, 982-1006), so it, and not this merge's fake index, is the root the
+/// stack converts with; the fake index still decides nothing else, as only the root
+/// `.gitattributes` is in it.
 pub(super) fn install_attr_index(
     blob_merge: &mut crate::blob::Platform,
     objects: &impl gix_object::FindObjectOrHeader,
     trees: [&gix_hash::oid; 3],
+    bootstrapped: Option<Option<ObjectId>>,
 ) -> Result<(), Error> {
     if blob_merge.filter_mode != crate::blob::pipeline::Mode::Renormalize {
         return Ok(());
@@ -32,8 +39,12 @@ pub(super) fn install_attr_index(
     let mut stack = template.clone();
     let root = attr_index_blob(objects, trees)?;
     blob_merge.attr_index_root = root;
-    let mappings = root
-        .flatten()
+    if let Some(bootstrapped) = bootstrapped {
+        blob_merge.renormalize_attr_root.get_or_insert(bootstrapped);
+    }
+    let mappings = blob_merge
+        .renormalize_attr_root
+        .unwrap_or_else(|| root.flatten())
         .map(|id| (BString::from(GITATTRIBUTES_FILE), id))
         .into_iter()
         .collect();

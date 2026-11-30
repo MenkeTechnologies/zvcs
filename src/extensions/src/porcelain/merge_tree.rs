@@ -681,7 +681,7 @@ fn resolve_outcome<'repo>(
         // (`make_virtual_commit()`, merge-ort.c), which `merge_commits()` cannot express.
         // It is chosen exactly as `gix_merge::commit()` chooses it, including the ancestor
         // label the diff3 styles print.
-        let options = strategy.apply(repo.tree_merge_options()?)?;
+        let mut options = strategy.apply(repo.tree_merge_options()?)?;
         let base = match bases.len() {
             0 => {
                 ancestor_name = "empty tree".into();
@@ -694,7 +694,12 @@ fn resolve_outcome<'repo>(
             _ => {
                 ancestor_name = "merged common ancestors".into();
                 let bases: Vec<ObjectId> = bases.iter().map(|id| id.detach()).collect();
-                super::merge::virtual_base_tree(repo, &bases)?
+                // The recursion's first `convert_attrs()` fixes the root frame of attr.c's stack
+                // for the merge below too (attr.c:910-913, 982-1006).
+                let (tree, _messages, _needed, attr_root) =
+                    super::merge::virtual_base_tree_reporting(repo, &bases, None, false)?;
+                options = options.with_renormalize_attr_root(attr_root);
+                tree
             }
         };
         labels.ancestor = Some(BStr::new(ancestor_name.as_bytes()));

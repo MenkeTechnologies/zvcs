@@ -82,8 +82,9 @@ where
 
     let side_tree_ids = [base_tree, our_tree, their_tree];
     // `clear_or_reinit_internal_opts()` discards the attribute index at the start of every merge,
-    // virtual merge bases included (merge-ort.c:708), so each one reads its own `.gitattributes`.
-    crate::tree::renormalize::install_attr_index(blob_merge, objects, side_tree_ids)?;
+    // virtual merge bases included (merge-ort.c:708), so each one reads its own `.gitattributes`;
+    // the root frame attr.c built from the first of them is kept (`options.renormalize_attr_root`).
+    crate::tree::renormalize::install_attr_index(blob_merge, objects, side_tree_ids, options.renormalize_attr_root)?;
     // merge-ort compares each side with the base without renames
     // (`collect_merge_info()`, merge-ort.c:1738-1769) and pairs the deletions with the
     // additions afterwards, in `detect_regular_renames()` (merge-ort.c:3429-3483).

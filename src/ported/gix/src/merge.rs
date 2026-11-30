@@ -261,6 +261,14 @@ pub mod tree {
             self
         }
 
+        /// The root `.gitattributes` an earlier merge of the same renormalizing operation left attr.c's
+        /// stack built with, which this merge then converts with in place of its own fake index's.
+        /// See [`gix_merge::tree::Options::renormalize_attr_root`].
+        pub fn with_renormalize_attr_root(mut self, root: Option<Option<gix_hash::ObjectId>>) -> Self {
+            self.inner.renormalize_attr_root = root;
+            self
+        }
+
         /// If `Some(what-is-unresolved)`, the first unresolved conflict will cause the entire merge to stop.
         /// This is useful to see if there is any conflict, without performing the whole operation, something
         /// that can be very relevant during merges that would cause a lot of blob-diffs.

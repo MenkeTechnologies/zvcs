@@ -1083,6 +1083,13 @@ fn revert_one(
     for x in &o.xopts {
         strategy.absorb(x);
     }
+    // `do_recursive_merge()` hands a revert's `-X` to `parse_merge_opt()` as it does a pick's
+    // (sequencer.c:779-780), so `-Xrenormalize` sets `opt->renormalize` (merge-ort.c:5585-5588):
+    // it governs the merge, the direction `merge_switch_to_result()` checks out in and the
+    // racily clean files `checkout()` hashes. It overrides `merge.renormalize` on a private
+    // copy of the repository, as cherry-pick does.
+    let renormalized = crate::merge_apply::with_renormalize(repo, strategy.renormalize())?;
+    let repo = renormalized.as_ref().unwrap_or(repo);
     let mut merge = crate::merge_apply::merge_trees(
         repo,
         base_tree,
@@ -1189,6 +1196,49 @@ fn revert_one(
     // and `git diff AUTO_MERGE` read it as a merge in progress.
     crate::merge_apply::write_auto_merge(repo, merged_tree)?;
 
+    let unresolved = gix::merge::tree::TreatAsUnresolved::git();
+    let mut conflicted: Vec<BString> = Vec::new();
+    for conflict in &merge.conflicts {
+        if conflict.is_unresolved(unresolved) {
+            conflicted.push(crate::merge_msg::conflict_location(conflict));
+        }
+    }
+
+    // --- apply to index + worktree ---------------------------------------
+    //
+    // `merge_switch_to_result()` checks the result out and records the conflicted entries
+    // before it displays a single message (merge-ort.c:4934-4974), so whatever the checkout
+    // reports, such as an `is not a valid attribute name` line from the `.gitattributes` it
+    // converts with, comes ahead of the `Auto-merging` lines.
+    let changed_set: HashSet<BString> = changed.iter().cloned().collect();
+    let mut new_index = apply(repo, &changed_set, merged_tree, &merged, attr_root)?;
+    // An unresolved merge gives the conflicting paths stage 1/2/3 index entries
+    // (`record_conflicted_index_entries()`, merge-ort.c:4945-4957).
+    let conflicted_paths = if conflicted.is_empty() {
+        Vec::new()
+    } else {
+        merge.index_changed_after_applying_conflicts(
+            &mut new_index,
+            unresolved,
+            gix::merge::tree::apply_index_entries::RemovalMode::Prune,
+        );
+        // Every unresolved path just had its stage-0 entry replaced by stages 1/2/3. In git
+        // that happens through `add_index_entry()`, which invalidates the path in the
+        // cache-tree (read-cache.c:1273-1274) — and the repair inside `apply()` validated
+        // those nodes against the *merged* entries, which no longer exist. Marking them
+        // invalid again is not optional: `write-tree` reuses a valid node without looking at
+        // the entries under it (cache-tree.c:336-339), so stock git reading this index would
+        // answer with a tree for an index it must refuse. Nothing re-validates them
+        // afterwards, because `cache_tree_update()` returns at `verify_cache()` on an
+        // unmerged index before touching the extension (cache-tree.c:218-234, :523-526) —
+        // which is why stock's index here still carries `TREE` with the touched nodes at -1.
+        let conflicted_paths = crate::merge_apply::unmerged_paths(&new_index);
+        for path in &conflicted_paths {
+            new_index.invalidate_path_in_tree(path.as_ref());
+        }
+        conflicted_paths
+    };
+
     // `merge_display_update_messages()` (merge-ort.c:4973-4974), the call after
     // the write above and therefore also after the refusals: merge-ort emits an
     // `Auto-merging` line for every path it ran a blob merge on, then a
@@ -1208,13 +1258,6 @@ fn revert_one(
     // *Ours* is `HEAD` and *theirs* is the reverted commit named the way the
     // sequencer names it, with operand 1's tree telling the renderer which side
     // a path belongs to.
-    let unresolved = gix::merge::tree::TreatAsUnresolved::git();
-    let mut conflicted: Vec<BString> = Vec::new();
-    for conflict in &merge.conflicts {
-        if conflict.is_unresolved(unresolved) {
-            conflicted.push(crate::merge_msg::conflict_location(conflict));
-        }
-    }
     for msg in crate::merge_msg::render(
         repo,
         &merge.conflicts,
@@ -1235,6 +1278,12 @@ fn revert_one(
         degraded_cc_to_c: false,
     }
     .emit("merge.renamelimit");
+
+    // `do_recursive_merge()` writes the index once, after `merge_switch_to_result()` returns
+    // (sequencer.c:800-801); a write with nothing changed is skipped (`SKIP_IF_UNCHANGED`).
+    if !changed_set.is_empty() || !conflicted.is_empty() {
+        crate::index_racy::write(repo, &mut new_index)?;
+    }
 
     // --- message ----------------------------------------------------------
     let committer = repo
@@ -1257,36 +1306,11 @@ fn revert_one(
     // result is empty leaves exactly this.
     std::fs::write(repo.git_dir().join("MERGE_MSG"), &message)?;
 
-    // --- apply to index + worktree ---------------------------------------
-    let changed_set: HashSet<BString> = changed.iter().cloned().collect();
-
-    // An unresolved merge stops the revert the way git's sequencer does: check out
-    // the marker'd tree, give the conflicting paths stage 1/2/3 index entries, and
-    // record `REVERT_HEAD` and `MERGE_MSG` before exiting 1 (`AUTO_MERGE` was
-    // already written above, by the merge itself).
+    // An unresolved merge stops the revert the way git's sequencer does: with the
+    // marker'd tree checked out and the conflicting paths staged above, record
+    // `REVERT_HEAD` and `MERGE_MSG` before exiting 1 (`AUTO_MERGE` was already
+    // written above, by the merge itself).
     if !conflicted.is_empty() {
-        let mut new_index = apply(repo, &changed_set, merged_tree, &merged, attr_root)?;
-        merge.index_changed_after_applying_conflicts(
-            &mut new_index,
-            unresolved,
-            gix::merge::tree::apply_index_entries::RemovalMode::Prune,
-        );
-        // Every unresolved path just had its stage-0 entry replaced by stages 1/2/3. In git
-        // that happens through `add_index_entry()`, which invalidates the path in the
-        // cache-tree (read-cache.c:1273-1274) — and the repair inside `apply()` validated
-        // those nodes against the *merged* entries, which no longer exist. Marking them
-        // invalid again is not optional: `write-tree` reuses a valid node without looking at
-        // the entries under it (cache-tree.c:336-339), so stock git reading this index would
-        // answer with a tree for an index it must refuse. Nothing re-validates them
-        // afterwards, because `cache_tree_update()` returns at `verify_cache()` on an
-        // unmerged index before touching the extension (cache-tree.c:218-234, :523-526) —
-        // which is why stock's index here still carries `TREE` with the touched nodes at -1.
-        let conflicted_paths = crate::merge_apply::unmerged_paths(&new_index);
-        for path in &conflicted_paths {
-            new_index.invalidate_path_in_tree(path.as_ref());
-        }
-        crate::index_racy::write(repo, &mut new_index)?;
-
         let git_dir = repo.git_dir();
         crate::sequencer::write_state_oid(repo, "REVERT_HEAD", target_id, "")?;
 
@@ -1331,11 +1355,6 @@ fn revert_one(
         // behind.
         super::rerere::repo_rerere(repo, o.rerere)?;
         return Ok(Step::Failed(ExitCode::from(1)));
-    }
-
-    let mut index = apply(repo, &changed_set, merged_tree, &merged, attr_root)?;
-    if !changed_set.is_empty() {
-        crate::index_racy::write(repo, &mut index)?;
     }
 
     if o.no_commit {

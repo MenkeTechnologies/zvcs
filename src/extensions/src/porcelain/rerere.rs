@@ -598,11 +598,12 @@ fn cmd_forget(repo: &gix::Repository, paths: &[&str]) -> Result<ExitCode> {
     )?
     // `PATHSPEC_PREFER_CWD` (builtin/rerere.c:85-86).
     .prefer_cwd();
+    let mut marker_sizes = MarkerSizeCheck::new(repo, &index)?;
     for path in find_conflict(&index) {
         if !spec.is_included(path.as_bstr(), Some(false)) {
             continue;
         }
-        let _ = forget_one_path(repo, &index, &path, &mut rr, &mut dirs);
+        let _ = forget_one_path(repo, &index, &mut marker_sizes, &path, &mut rr, &mut dirs);
     }
 
     write_rr(repo, &rr)?;
@@ -615,12 +616,13 @@ fn cmd_forget(repo: &gix::Repository, paths: &[&str]) -> Result<ExitCode> {
 fn forget_one_path(
     repo: &gix::Repository,
     index: &gix::index::File,
+    marker_sizes: &mut MarkerSizeCheck<'_>,
     path: &BString,
     rr: &mut Vec<RrEntry>,
     dirs: &mut RrDirs,
 ) -> Result<()> {
     let rr_cache = rr_cache_dir(repo);
-    let marker_size = ll_merge_marker_size(repo, index, path.as_ref())?;
+    let marker_size = marker_sizes.marker_size(path.as_ref())?;
 
     let (found, hash) = handle_cache(repo, index, path, marker_size, true, None)?;
     if found < 1 {
@@ -739,12 +741,14 @@ fn do_plain_rerere(
     let index = read_index(repo)?;
     let rr_cache = rr_cache_dir(repo);
     let mut update: Vec<BString> = Vec::new();
+    // One `static struct attr_check` serves every path below (merge-ll.c:455-459).
+    let mut marker_sizes = MarkerSizeCheck::new(repo, &index)?;
 
     // `MERGE_RR` records paths with conflicts immediately after the merge failed.
     // Some of them may have been hand-resolved since, but the first run catches
     // them all and registers their preimages.
     for path in find_conflict(&index) {
-        let marker_size = ll_merge_marker_size(repo, &index, path.as_ref())?;
+        let marker_size = marker_sizes.marker_size(path.as_ref())?;
         let (found, hash) = handle_file(repo, &path, marker_size, true, None)?;
         if found != 0 {
             if let Ok(i) = rr.binary_search_by(|e| e.path.cmp(&path)) {
@@ -773,7 +777,7 @@ fn do_plain_rerere(
     }
 
     for i in 0..rr.len() {
-        rerere_one_path(repo, &index, rr, i, dirs, &mut update, autoupdate)?;
+        rerere_one_path(repo, &mut marker_sizes, rr, i, dirs, &mut update, autoupdate)?;
     }
     if !update.is_empty() {
         update_paths(repo, &update)?;
@@ -785,7 +789,7 @@ fn do_plain_rerere(
 /// resolution already on file, or (failing both) record a fresh preimage.
 fn rerere_one_path(
     repo: &gix::Repository,
-    index: &gix::index::File,
+    marker_sizes: &mut MarkerSizeCheck<'_>,
     rr: &mut [RrEntry],
     at: usize,
     dirs: &mut RrDirs,
@@ -803,7 +807,7 @@ fn rerere_one_path(
         (e.path.clone(), e.hex.clone(), e.variant)
     };
     let id_dir = rr_cache.join(&hex);
-    let marker_size = ll_merge_marker_size(repo, index, path.as_ref())?;
+    let marker_size = marker_sizes.marker_size(path.as_ref())?;
 
     // Has the user resolved it already? A conflict-marker-free worktree file
     // with a preimage on record *is* the resolution.
@@ -1066,19 +1070,45 @@ pub(crate) fn ll_merge_marker_size(
     index: &gix::index::File,
     path: &BStr,
 ) -> Result<usize> {
-    let mut stack = repo.attributes_only(
-        index,
-        gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-    )?;
-    let mode = Some(Mode::FILE);
-    // The first descent loads the `.gitattributes` files along the path so the
-    // collection knows the attribute name before the outcome is sized.
-    let _ = stack.at_entry(path, mode)?;
-    let mut outcome = gix::attrs::search::Outcome::default();
-    outcome.initialize_with_selection(stack.attributes_collection(), ["conflict-marker-size"]);
-    stack.at_entry(path, mode)?.matching_attributes(&mut outcome);
-    let size = marker_size_from_attr(outcome.iter_selected().next().map(|m| m.assignment.state));
-    Ok(size)
+    MarkerSizeCheck::new(repo, index)?.marker_size(path)
+}
+
+/// `ll_merge_marker_size()`'s `static struct attr_check *check` (merge-ll.c:455-459): one
+/// attribute stack, bootstrapped by the first lookup and kept for every later one
+/// (attr.c:910-913, :973), so a `.gitattributes` on the way is parsed, and any
+/// `is not a valid attribute name` line in it reported, once rather than per path. Nothing
+/// between the lookups of one rerere run changes the attribute direction, which is the only
+/// thing that drops the stack (attr.c:682-691).
+pub(crate) struct MarkerSizeCheck<'repo> {
+    stack: gix::AttributeStack<'repo>,
+    outcome: gix::attrs::search::Outcome,
+}
+
+impl<'repo> MarkerSizeCheck<'repo> {
+    /// A stack in the check-in direction: the worktree's `.gitattributes` first, `index`'s as
+    /// the fallback.
+    pub(crate) fn new(repo: &'repo gix::Repository, index: &gix::index::File) -> Result<Self> {
+        let stack = repo.attributes_only(
+            index,
+            gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+        )?;
+        Ok(Self {
+            stack,
+            outcome: gix::attrs::search::Outcome::default(),
+        })
+    }
+
+    /// `ll_merge_marker_size(istate, path)`.
+    pub(crate) fn marker_size(&mut self, path: &BStr) -> Result<usize> {
+        let mode = Some(Mode::FILE);
+        // The first descent loads the `.gitattributes` files along the path so the
+        // collection knows the attribute name before the outcome is sized.
+        let _ = self.stack.at_entry(path, mode)?;
+        self.outcome
+            .initialize_with_selection(self.stack.attributes_collection(), ["conflict-marker-size"]);
+        self.stack.at_entry(path, mode)?.matching_attributes(&mut self.outcome);
+        Ok(marker_size_from_attr(self.outcome.iter_selected().next().map(|m| m.assignment.state)))
+    }
 }
 
 /// The value half of `ll_merge_marker_size()` (merge-ll.c:461-468), for a caller

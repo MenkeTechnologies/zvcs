@@ -518,6 +518,16 @@ pub struct Options {
     /// What to do when a change lands inside a directory the other side renamed.
     /// Defaults to git's own default, [`DirectoryRenames::Conflict`].
     pub directory_renames: DirectoryRenames,
+    /// The root `.gitattributes` attr.c's stack already holds from an earlier merge of the same
+    /// renormalizing operation, `Some(None)` for the worktree's file, as that merge's
+    /// [`blob::Platform::renormalize_attr_root`](crate::blob::Platform::renormalize_attr_root) left it.
+    ///
+    /// The stack is built once, by the first `convert_attrs()` of the process, and its root frame is
+    /// never rebuilt while the direction merge-ort set stays `GIT_ATTR_CHECKOUT` (attr.c:682-691,
+    /// 950-1006, merge-ort.c:5084-5085): when a merge base is itself a merge of the bases, the inner
+    /// merge that first asks for attributes fixes the root frame every later merge renormalizes with.
+    /// `None` leaves the merge to build it from its own fake index.
+    pub renormalize_attr_root: Option<Option<gix_hash::ObjectId>>,
 }
 
 /// Decide how to resolve tree-related conflicts, but only those that have [no way of being correct](ResolutionFailure).

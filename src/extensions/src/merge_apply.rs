@@ -335,6 +335,7 @@ pub fn three_way_merge_with_options(
         xopts,
         &[],
         0,
+        None,
     )
 }
 
@@ -354,6 +355,7 @@ pub fn three_way_merge_with_options_recursive(
     xopts: &StrategyOptions,
     inner: &[crate::merge_msg::Message],
     inner_needed_rename_limit: usize,
+    inner_attr_root: Option<Option<ObjectId>>,
 ) -> Result<Applied> {
     let merged = merge_and_apply(
         repo,
@@ -369,6 +371,7 @@ pub fn three_way_merge_with_options_recursive(
         None,
         inner,
         inner_needed_rename_limit,
+        inner_attr_root,
     )?;
     let Merged::Applied(applied) = merged else {
         unreachable!("no worktree tree was handed over, so no checkout guard ran")
@@ -411,6 +414,7 @@ pub fn three_way_merge_guarded(
         None,
         &[],
         0,
+        None,
     )
 }
 
@@ -439,6 +443,7 @@ pub fn three_way_merge_guarded_recursive(
     worktree_tree: ObjectId,
     inner: &[crate::merge_msg::Message],
     inner_needed_rename_limit: usize,
+    inner_attr_root: Option<Option<ObjectId>>,
 ) -> Result<Merged> {
     merge_and_apply(
         repo,
@@ -454,6 +459,7 @@ pub fn three_way_merge_guarded_recursive(
         None,
         inner,
         inner_needed_rename_limit,
+        inner_attr_root,
     )
 }
 
@@ -497,6 +503,7 @@ pub fn three_way_merge_styled(
         style,
         &[],
         0,
+        None,
     )?;
     let Merged::Applied(applied) = merged else {
         unreachable!("no worktree tree was handed over, so no checkout guard ran")
@@ -621,6 +628,10 @@ fn merge_and_apply(
     inner: &[crate::merge_msg::Message],
     // The `renames.needed_limit` those recursive merges left, `0` without them.
     inner_needed_rename_limit: usize,
+    // The root `.gitattributes` those recursive merges left attr.c's stack built with, if they
+    // renormalized and asked for attributes; this merge converts with it rather than building its
+    // own (attr.c:910-913, 982-1006).
+    inner_attr_root: Option<Option<ObjectId>>,
 ) -> Result<Merged> {
     // `merge_ort_nonrecursive_internal()` (merge-ort.c) shifts *their* tree and
     // the merge base to match the shape of *our* tree, before any merge info is
@@ -650,7 +661,7 @@ fn merge_and_apply(
         labels,
         // `git merge` and every sequencer verb that reaches here go through
         // `init_ui_merge_options()`, so `diff.algorithm` applies.
-        tree_merge_options(repo, xopts, style, true)?,
+        tree_merge_options(repo, xopts, style, true)?.with_renormalize_attr_root(inner_attr_root),
     )?;
     let tree_id = merge.tree.write()?.detach();
 

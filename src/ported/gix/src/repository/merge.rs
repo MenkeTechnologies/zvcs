@@ -151,6 +151,7 @@ impl Repository {
             symlink_conflicts: None,
             tree_conflicts: None,
             directory_renames,
+            renormalize_attr_root: None,
         }
         .into())
     }

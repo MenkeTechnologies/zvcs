@@ -1467,7 +1467,11 @@ fn pick_one(
     // `-Xrenormalize` overrides `merge.renormalize` on a private copy of the repository, which
     // has to outlive the merge outcome borrowing it.
     let renormalized: Option<gix::Repository>;
-    let (tree_id, mut merge) = match opts.strategy {
+    // The index `merge_switch_to_result()` checked out and recorded the conflicts in, which
+    // `do_recursive_merge()` has written by the time the pick goes on (sequencer.c:800-801).
+    // `None` after a `merge-<strategy>` child, which moves the index and worktree itself.
+    let mut checked_out: Option<gix::index::File> = None;
+    let (tree_id, merge) = match opts.strategy {
         None | Some("recursive") | Some("ort") => {
             // git hands every `-X` to `parse_merge_opt()` here and *discards*
             // the result, so an unknown one is silently ignored rather than
@@ -1552,6 +1556,61 @@ fn pick_one(
             // leave none.
             crate::merge_apply::write_auto_merge(repo, tree_id)?;
 
+            for conflict in &merge.conflicts {
+                if conflict.is_unresolved(unresolved) {
+                    conflicted.push(crate::merge_msg::conflict_location(conflict));
+                }
+            }
+            // `merge_switch_to_result()` checks the result out and records the conflicted
+            // entries before it displays a single message (merge-ort.c:4934-4974), so whatever
+            // the checkout reports, such as an `is not a valid attribute name` line from the
+            // `.gitattributes` it converts with, comes ahead of the `Auto-merging` lines.
+            let mut new_index = checkout_merge_result(
+                repo,
+                &state.index,
+                tree_id,
+                unpack.as_ref(),
+                &conflicted,
+                merge.renormalize_attr_root,
+                &should_interrupt,
+            )?;
+            if !conflicted.is_empty() {
+                // The two steps below are `merge_switch_to_result()`'s, in its order
+                // (merge-ort.c), and the order is the whole of what the extension ends up
+                // looking like:
+                //
+                // 1. `checkout(opt, head, result->tree)` — an `unpack_trees()` onto the
+                //    as-merged-as-possible tree, ending in `cache_tree_update(...,
+                //    WRITE_TREE_SILENT | WRITE_TREE_REPAIR)` (unpack-trees.c:2088-2092).
+                //    Every path is stage 0 at that moment, so `verify_cache()` passes and
+                //    the extension is rebuilt in full — including nodes for directories
+                //    the pre-pick index did not have, which is how a pick that turns
+                //    `mm/fd` into a directory leaves stock a valid `mm/fd` node.
+                // 2. `record_conflicted_index_entries()` — the conflicted paths' stage-0
+                //    entries are swapped for their stage 1/2/3 ones, and
+                //    `remove_marked_cache_entries(index, 1)` (merge-ort.c:4509)
+                //    invalidates each on its way out. That is what leaves the root at
+                //    `-1` while the directories the conflict did not reach keep their
+                //    ids, and it is why a stale-valid root cannot survive here — stock's
+                //    `git write-tree` must die with `error building trees` on this index,
+                //    not hand back a cached root for a merge nobody resolved.
+                //
+                // Repairing after the conflicts instead made step 1 a no-op:
+                // `verify_cache()` refuses an unmerged entry (cache-tree.c:218-234) and
+                // `cache_tree_update()` returns before touching `istate->cache_tree`, so
+                // only what the pre-pick index carried survived.
+                super::write_tree::carry_and_repair_cache_tree(repo, &state.index, &mut new_index);
+                merge.index_changed_after_applying_conflicts(
+                    &mut new_index,
+                    unresolved,
+                    gix::merge::tree::apply_index_entries::RemovalMode::Prune,
+                );
+                for path in crate::merge_apply::unmerged_paths(&new_index) {
+                    new_index.invalidate_path_in_tree(path.as_ref());
+                }
+                super::write_tree::prepare_offset_table(repo, &mut new_index);
+            }
+
             // git's merge-ort emits messages grouped per path: an
             // `Auto-merging` line for every attempted blob merge, then a
             // `CONFLICT (...)` line for the ones it could not resolve.
@@ -1578,11 +1637,6 @@ fn pick_one(
             // the sequencer names it everywhere else, `<short> (<subject>)`;
             // operand 1's tree is `HEAD`'s, which is what tells the renderer
             // which side a path belongs to.
-            for conflict in &merge.conflicts {
-                if conflict.is_unresolved(unresolved) {
-                    conflicted.push(crate::merge_msg::conflict_location(conflict));
-                }
-            }
             for msg in crate::merge_msg::render(
                 repo,
                 &merge.conflicts,
@@ -1603,6 +1657,11 @@ fn pick_one(
                 degraded_cc_to_c: false,
             }
             .emit("merge.renamelimit");
+
+            // `do_recursive_merge()` writes the index once, after `merge_switch_to_result()`
+            // returns (sequencer.c:800-801).
+            crate::index_racy::write(repo, &mut new_index)?;
+            checked_out = Some(new_index);
 
             // `res |= write_message(ctx->message…, git_path_merge_msg(r), 0);`
             // — sequencer.c:2450, immediately after `do_recursive_merge()` and
@@ -1681,45 +1740,7 @@ fn pick_one(
     //
     // Checked before the empty-result guards, as git does: a conflicted pick
     // never reaches the point where emptiness would be decided.
-    if let Some(merge) = merge.as_mut().filter(|_| !conflicted.is_empty()) {
-        let mut new_index =
-            update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &conflicted, attr_root, &should_interrupt)?;
-        // The two steps below are `merge_switch_to_result()`'s, in its order
-        // (merge-ort.c), and the order is the whole of what the extension ends up
-        // looking like:
-        //
-        // 1. `checkout(opt, head, result->tree)` — an `unpack_trees()` onto the
-        //    as-merged-as-possible tree, ending in `cache_tree_update(...,
-        //    WRITE_TREE_SILENT | WRITE_TREE_REPAIR)` (unpack-trees.c:2088-2092).
-        //    Every path is stage 0 at that moment, so `verify_cache()` passes and
-        //    the extension is rebuilt in full — including nodes for directories
-        //    the pre-pick index did not have, which is how a pick that turns
-        //    `mm/fd` into a directory leaves stock a valid `mm/fd` node.
-        // 2. `record_conflicted_index_entries()` — the conflicted paths' stage-0
-        //    entries are swapped for their stage 1/2/3 ones, and
-        //    `remove_marked_cache_entries(index, 1)` (merge-ort.c:4509)
-        //    invalidates each on its way out. That is what leaves the root at
-        //    `-1` while the directories the conflict did not reach keep their
-        //    ids, and it is why a stale-valid root cannot survive here — stock's
-        //    `git write-tree` must die with `error building trees` on this index,
-        //    not hand back a cached root for a merge nobody resolved.
-        //
-        // Repairing after the conflicts instead made step 1 a no-op:
-        // `verify_cache()` refuses an unmerged entry (cache-tree.c:218-234) and
-        // `cache_tree_update()` returns before touching `istate->cache_tree`, so
-        // only what the pre-pick index carried survived.
-        super::write_tree::carry_and_repair_cache_tree(&repo, &state.index, &mut new_index);
-        merge.index_changed_after_applying_conflicts(
-            &mut new_index,
-            unresolved,
-            gix::merge::tree::apply_index_entries::RemovalMode::Prune,
-        );
-        for path in crate::merge_apply::unmerged_paths(&new_index) {
-            new_index.invalidate_path_in_tree(path.as_ref());
-        }
-        super::write_tree::prepare_offset_table(&repo, &mut new_index);
-        crate::index_racy::write(repo, &mut new_index)?;
-
+    if let Some(new_index) = checked_out.as_ref().filter(|_| !conflicted.is_empty()) {
         let git_dir = repo.git_dir();
         // `AUTO_MERGE` — the merge result with its conflict markers — was
         // already recorded by `merge_switch_to_result()` above.
@@ -1791,7 +1812,10 @@ fn pick_one(
     // git leaves the result in the index and worktree and never moves HEAD;
     // a following pick reads the index it wrote as its *ours* side.
     if opts.no_commit {
-        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
+        state.index = match checked_out.take() {
+            Some(index) => index,
+            None => update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?,
+        };
         return Ok(PickOutcome::Done);
     }
 
@@ -1873,7 +1897,10 @@ fn pick_one(
     //
     // (sequencer.c:2474-2479); a landing pick has it removed again by the commit.
     if super::replay_commit::should_edit(opts.edit_given, super::replay_commit::Action::Pick) {
-        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
+        state.index = match checked_out.take() {
+            Some(index) => index,
+            None => update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?,
+        };
         let code = super::replay_commit::run_git_commit(
             super::replay_commit::Action::Pick,
             opts.gpg_sign,
@@ -1945,13 +1972,19 @@ fn pick_one(
     // sequencer.c:2506-2511 wrote `CHERRY_PICK_HEAD`, all of which stay behind with
     // `MERGE_MSG` and `AUTO_MERGE`.
     if let Some(refusal) = crate::commit_tree_refusal(true) {
-        state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
+        state.index = match checked_out.take() {
+            Some(index) => index,
+            None => update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?,
+        };
         return Ok(PickOutcome::Stopped(refusal.die()));
     }
     // `do_recursive_merge()` has written the merged index and work tree before
     // `do_commit()` runs, so they are in place ahead of the commit object, the
     // `HEAD` update and the `post-commit` hook, which reads that index.
-    state.index = update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?;
+    state.index = match checked_out.take() {
+        Some(index) => index,
+        None => update_clean_worktree(&repo, &state.index, tree_id, unpack.as_ref(), &[], attr_root, &should_interrupt)?,
+    };
     // `commit_tree_extended(msg, ..., opts->gpg_sign, extra)` (sequencer.c:1685).
     // A signature gpg refused is `res = error(_("failed to write commit object"))`
     // (sequencer.c:1687-1690), which `do_pick_commit()` folds to `res = !!res`
@@ -2797,6 +2830,22 @@ fn update_clean_worktree(
     attr_root: Option<Option<ObjectId>>,
     should_interrupt: &AtomicBool,
 ) -> Result<gix::index::File> {
+    let mut new_index = checkout_merge_result(repo, old, new_tree_id, sparse, conflicts, attr_root, should_interrupt)?;
+    crate::index_racy::write(repo, &mut new_index)?;
+    Ok(new_index)
+}
+
+/// [`update_clean_worktree`] without the index write: the `unpack_trees()` alone, whose result
+/// `merge_switch_to_result()` records the conflicts in before the sequencer writes it.
+fn checkout_merge_result(
+    repo: &gix::Repository,
+    old: &gix::index::File,
+    new_tree_id: ObjectId,
+    sparse: Option<&crate::unpack_sparse::SparseCheckout>,
+    conflicts: &[BString],
+    attr_root: Option<Option<ObjectId>>,
+    should_interrupt: &AtomicBool,
+) -> Result<gix::index::File> {
     let workdir = repo
         .workdir()
         .ok_or_else(|| anyhow::anyhow!("bare repository has no worktree to update"))?
@@ -2897,13 +2946,9 @@ fn update_clean_worktree(
     super::write_tree::carry_untracked_cache(old, &mut new_index);
     super::write_tree::rebuild_cache_tree(repo, &mut new_index);
     // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
-    // `post-index-change` hook. A conflicted pick is written once, by the caller, after
-    // `record_conflicted_index_entries()`: `do_recursive_merge()` has the one
-    // `write_locked_index()` (sequencer.c:800).
+    // `post-index-change` hook. The index is written once, by the caller: `do_recursive_merge()`
+    // has the one `write_locked_index()` (sequencer.c:800).
     crate::index_racy::mark_updated_workdir();
-    if conflicts.is_empty() {
-        crate::index_racy::write(repo, &mut new_index)?;
-    }
     Ok(new_index)
 }
 

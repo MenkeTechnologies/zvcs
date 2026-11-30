@@ -6735,22 +6735,26 @@ impl<'r> Sequencer<'r> {
         // abbreviated id. The name is what a `diff3`/`zdiff3` conflict prints on
         // its `|||||||` line.
         let base_ids: Vec<ObjectId> = bases.iter().map(|b| b.detach()).collect();
-        let (base_tree, ancestor, inner_messages, inner_needed_rename_limit) = match base_ids.as_slice() {
-            [] => (ObjectId::empty_tree(repo.object_hash()), "empty tree".to_string(), Vec::new(), 0),
+        let (base_tree, ancestor, inner_messages, inner_needed_rename_limit, inner_attr_root) = match base_ids.as_slice() {
+            [] => (ObjectId::empty_tree(repo.object_hash()), "empty tree".to_string(), Vec::new(), 0, None),
             [base] => (
                 repo.find_object(*base)?.peel_to_tree()?.id,
                 bases[0].shorten_or_id().to_string(),
                 Vec::new(),
                 0,
+                None,
             ),
             _ => {
-                let (tree, messages, needed_rename_limit) = super::merge::virtual_base_tree_reporting(
-                    repo,
+                // `-Xrenormalize` is `opt->renormalize`, which the recursion into the merge bases
+                // shares with the outer merge (merge-ort.c:5373, 5585-5588).
+                let renormalized = crate::merge_apply::renormalized_repo(repo, &self.xopts)?;
+                let (tree, messages, needed_rename_limit, attr_root) = super::merge::virtual_base_tree_reporting(
+                    renormalized.as_ref().unwrap_or(repo),
                     &base_ids,
                     None,
                     super::merge::merge_verbosity(repo) >= 5,
                 )?;
-                (tree, "merged common ancestors".to_string(), messages, needed_rename_limit)
+                (tree, "merged common ancestors".to_string(), messages, needed_rename_limit, attr_root)
             }
         };
         let head_tree = repo.find_commit(head)?.tree_id()?.detach();
@@ -6772,6 +6776,7 @@ impl<'r> Sequencer<'r> {
             &self.xopts,
             &inner_messages,
             inner_needed_rename_limit,
+            inner_attr_root,
         )?;
         // `merge_switch_to_result()` records the merged tree as `AUTO_MERGE`,
         // clean or not (merge-ort.c:4959-4962).

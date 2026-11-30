@@ -3468,14 +3468,15 @@ fn finalize_clean(
 
     // `--squash`: no commit, no ref move, no MERGE_HEAD — just SQUASH_MSG.
     if opts.squash {
-        // `cmd_merge()` reports this with `fprintf(stderr, …)` after `finish()`,
-        // and — like the squash notice — with no verbosity check of its own.
-        eprintln!("Automatic merge went well; stopped before committing as requested");
         // No verbosity check on this one in git — `squash_message()` prints it
         // before it writes the file, whatever `-q` says.
         println!("Squash commit -- not updating HEAD");
         write_squash_msg(repo, targets, local_id)?;
         run_post_merge(repo, true)?;
+        // `cmd_merge()` reports this with `fprintf(stderr, …)` after `finish()`
+        // (builtin/merge.c:1863-1872), so behind the `post-merge` hook `finish()`
+        // ran (:537), and — like the squash notice — with no verbosity check.
+        eprintln!("Automatic merge went well; stopped before committing as requested");
         print_autostash_notice(opts);
         end_autostash(repo, stash, false)?;
         return Ok(ExitCode::SUCCESS);

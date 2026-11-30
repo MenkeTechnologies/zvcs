@@ -1552,7 +1552,8 @@ pub fn prepare_commit_msg(
     message: &[u8],
     amend: bool,
 ) -> Result<Prepared> {
-    if crate::hooks::find(repo, "prepare-commit-msg")?.is_none() {
+    // `hook_exists()` (sequencer.c:1608), configured hooks included.
+    if !crate::hooks::exists(repo, "prepare-commit-msg")? {
         return Ok(Prepared::NoHook);
     }
     let path = repo.git_dir().join("COMMIT_EDITMSG");
@@ -1565,19 +1566,15 @@ pub fn prepare_commit_msg(
     let spelled = crate::setup::git_path_spelled(repo, "COMMIT_EDITMSG")
         .to_string_lossy()
         .into_owned();
-    let index = crate::hooks::absolutize(&repo.index_path());
     let args: Vec<&str> = if amend {
         vec![spelled.as_str(), "commit", "HEAD"]
     } else {
         vec![spelled.as_str(), "message"]
     };
-    let outcome = crate::hooks::run_with_env(
-        repo,
-        "prepare-commit-msg",
-        &args,
-        None,
-        &[("GIT_INDEX_FILE", index.as_path())],
-    )?;
+    // `run_commit_hook(0, r->index_file, …)` (sequencer.c:1367): `GIT_INDEX_FILE` as
+    // setup spells it and `GIT_EDITOR=:` (commit.c:1994-2016).
+    let index = crate::setup::index_file_spelled(repo);
+    let outcome = crate::hooks::run_commit_hook(repo, false, &index, "prepare-commit-msg", &args)?;
     if !outcome.ok {
         eprintln!("error: 'prepare-commit-msg' hook failed");
         return Ok(Prepared::Failed);

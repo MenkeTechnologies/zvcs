@@ -3863,7 +3863,7 @@ impl HookIndexLock {
         // Nothing can observe the lock when there is no hook to spawn, and a
         // repository without hooks is the common case: creating and removing the
         // file anyway would be three writes per `commit -a` that no one reads.
-        if !armed || crate::hooks::find(repo, event)?.is_none() {
+        if !armed || !crate::hooks::exists(repo, event)? {
             return hook();
         }
         Self::hold(repo, true, index_file, hook)

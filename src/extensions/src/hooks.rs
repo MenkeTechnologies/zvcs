@@ -2,8 +2,10 @@
 //! merges, pushes and rebases (`pre-commit`, `commit-msg`, `pre-push`,
 //! `pre-rebase`, `pre-merge-commit`, `post-commit`, `post-merge`, …).
 //!
-//! A hook is the executable file `<hooks-dir>/<event>` (`core.hooksPath` or
-//! `<git-dir>/hooks`). It runs at the top of the work tree with `GIT_PREFIX`
+//! The hooks for an event are every `hook.<friendly-name>.command` configured
+//! for it, run through the shell, followed by the executable file
+//! `<hooks-dir>/<event>` (`core.hooksPath` or `<git-dir>/hooks`) — git's
+//! `list_hooks()` (hook.c:536-553). Each runs at the top of the work tree with `GIT_PREFIX`
 //! naming the directory the command was typed in, its stdout pointed at stderr
 //! (`hook.h:174`; `pre-push` alone keeps them apart, `transport.c:1411`), and —
 //! for hooks that receive one — a payload on stdin. A non-zero exit aborts the
@@ -65,13 +67,29 @@ pub(crate) fn find(repo: &gix::Repository, event: &str) -> Result<Option<PathBuf
 /// `hook.c:50-53`'s `advise_given` string list: true the first time this process
 /// is asked about `event`, false afterwards.
 fn advise_once(event: &str) -> bool {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SEEN.get_or_init(Default::default)
+    ADVISED
+        .get_or_init(Default::default)
         .lock()
         .map(|mut s| s.insert(event.to_owned()))
         .unwrap_or(true)
+}
+
+static ADVISED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+/// Run `f` as the `git commit` child git starts for it (`run_git_commit()`,
+/// sequencer.c:1133-1175), which zvcs runs in process: the child begins with an
+/// empty `advise_given` list (hook.c:50-53) and its own hook config cache
+/// (hook.c:453-477), so it repeats the hints and warnings its parent has
+/// already printed. The parent's state is back in place afterwards.
+pub(crate) fn as_child_process<T>(f: impl FnOnce() -> T) -> T {
+    let take = || ADVISED.get_or_init(Default::default).lock().map(|mut s| std::mem::take(&mut *s)).ok();
+    let parent = take();
+    let out = crate::porcelain::hook::with_fresh_config_cache(f);
+    if let (Some(parent), Ok(mut s)) = (parent, ADVISED.get_or_init(Default::default).lock()) {
+        *s = parent;
+    }
+    out
 }
 
 /// The hook file as two strings: the path to stat and run, and the path git would
@@ -246,13 +264,13 @@ pub fn run_with_env(
     stdin: Option<&[u8]>,
     env: &[(&str, &Path)],
 ) -> Result<Outcome> {
-    let Some(path) = find(repo, event)? else {
+    // `list_hooks()` (hook.c:536-553): every `hook.<friendly-name>.command`
+    // configured for the event first, then the hookdir script.
+    let configured = crate::porcelain::hook::configured_commands(repo, event)?;
+    let traditional = find(repo, event)?;
+    if configured.is_empty() && traditional.is_none() {
         return Ok(Outcome { invoked: false, ok: true });
-    };
-    // The path git would name in a diagnostic about this hook — the one
-    // `find_hook()` handed `start_command()` as `argv[0]`, not the absolutized
-    // rewrite the spawn below needs.
-    let shown = paths(repo, event)?.1;
+    }
 
     // Hooks run in the worktree (or the git dir for a bare repo), and git points
     // their stdout at stderr so hook chatter never pollutes the command's own
@@ -280,64 +298,120 @@ pub fn run_with_env(
         Some(s) => s.cwd.clone(),
         None => absolutize(repo.workdir().unwrap_or_else(|| repo.git_dir())),
     };
-    let program = spawn_spelling(&shown, &path, &workdir, setup.is_some());
-    let mut cmd = Command::new(&program);
-    cmd.args(args).current_dir(&workdir);
-    // `GIT_PREFIX` — the work-tree-relative directory the command was typed in,
-    // with a trailing `/` — plus, under the setup model, the `GIT_DIR` and
-    // `GIT_WORK_TREE` setup left in git's environment.
-    crate::setup::export_to_child(repo, setup.as_ref(), &mut cmd);
-    if setup.is_none() {
-        cmd.envs(git_dir_env(repo, &workdir).map(|v| ("GIT_DIR", v)));
-    }
-    cmd.envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
-        // `RUN_HOOKS_OPT_INIT` sets `.stdout_to_stderr = 1` (`hook.h:171-176`), so
-        // a hook's own chatter can never land on the command's stdout; `pre-push`
-        // is the single caller that clears it, for backwards compatibility
-        // (`transport.c:1405-1411`).
-        .stdout(if event == "pre-push" {
-            Stdio::inherit()
-        } else {
-            use std::os::fd::AsFd;
-            Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?)
-        })
-        .stderr(Stdio::inherit())
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
 
-    // `start_command()`'s `fflush(NULL)` (run-command.c:743) — a hook's output
-    // must not overtake the buffered output of the command that ran it.
-    crate::cstdio::before_spawn();
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            // The exec fails inside the forked child, whose errno comes back up
-            // the notify pipe as `fatal: cannot exec '<argv[0]>': <strerror>`
-            // (`run-command.c:403-405`, printed through the *die* routine
-            // `child_err_spew()` installs at `run-command.c:384`). `argv[0]` is
-            // the path `find_hook()` returned — git's spelling of it, not the
-            // absolute one zvcs has to hand `Command`. `notify_start_failure()`
-            // ORs 1 into the result (`hook.c:638-647`) and, unlike
-            // `notify_hook_finished()`, never sets `*invoked_hook`.
-            eprintln!("fatal: cannot exec '{shown}': {}", crate::external::strerror(&e));
-            return Ok(Outcome { invoked: false, ok: false });
-        }
-    };
-    if let Some(data) = stdin {
-        if let Some(mut sink) = child.stdin.take() {
-            // A hook that exits without reading its input is no error: the feeders
-            // ignore `EPIPE` (refs.c:2635-2637, hook.c), as `SIGPIPE` is ignored here.
-            if let Err(e) = sink.write_all(data) {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(e.into());
+    let mut rc = 0;
+    let mut invoked = false;
+    let hooks = configured
+        .iter()
+        .map(|command| (command.as_slice(), None))
+        .chain(traditional.iter().map(|path| (&b""[..], Some(path.as_path()))));
+    for (command, path) in hooks {
+        // `pick_next_hook()` (hook.c:611-626): a `HOOK_CONFIGURED` command is a
+        // one-liner run with `cp->use_shell`, a `HOOK_TRADITIONAL` hook the path
+        // `find_hook()` returned, pushed as argv[0] — git's spelling of it, not the
+        // absolutized rewrite the spawn needs.
+        let shown = match path {
+            Some(_) => paths(repo, event)?.1,
+            None => String::from_utf8_lossy(command).into_owned(),
+        };
+        let mut cmd = match path {
+            Some(path) => {
+                let mut cmd = Command::new(spawn_spelling(&shown, path, &workdir, setup.is_some()));
+                cmd.args(args);
+                cmd
+            }
+            None => {
+                use std::os::unix::ffi::OsStrExt;
+                crate::external::prepare_shell_cmd(std::ffi::OsStr::from_bytes(command), args)
+            }
+        };
+        cmd.current_dir(&workdir);
+        // `GIT_PREFIX` — the work-tree-relative directory the command was typed in,
+        // with a trailing `/` — plus, under the setup model, the `GIT_DIR` and
+        // `GIT_WORK_TREE` setup left in git's environment.
+        export_setup(repo, setup.as_ref(), &workdir, &mut cmd);
+        cmd.envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
+            // `RUN_HOOKS_OPT_INIT` sets `.stdout_to_stderr = 1` (`hook.h:171-176`), so
+            // a hook's own chatter can never land on the command's stdout; `pre-push`
+            // is the single caller that clears it, for backwards compatibility
+            // (`transport.c:1405-1411`).
+            .stdout(if event == "pre-push" {
+                Stdio::inherit()
+            } else {
+                use std::os::fd::AsFd;
+                Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?)
+            })
+            .stderr(Stdio::inherit())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+
+        // `start_command()`'s `fflush(NULL)` (run-command.c:743) — a hook's output
+        // must not overtake the buffered output of the command that ran it.
+        crate::cstdio::before_spawn();
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                match path {
+                    // The exec fails inside the forked child, whose errno comes back
+                    // up the notify pipe as `fatal: cannot exec '<argv[0]>':
+                    // <strerror>` (`run-command.c:403-405`, printed through the
+                    // *die* routine `child_err_spew()` installs at
+                    // `run-command.c:384`).
+                    Some(_) => {
+                        eprintln!("fatal: cannot exec '{shown}': {}", crate::external::strerror(&e))
+                    }
+                    None => crate::porcelain::hook::report_start_failure(command, false, &e),
+                }
+                // `notify_start_failure()` ORs 1 into the result and returns 1
+                // (`hook.c:638-647`), which shuts the run down: no later hook is
+                // started, and `*invoked_hook` is not set for this one.
+                rc |= 1;
+                break;
+            }
+        };
+        if let Some(data) = stdin {
+            if let Some(mut sink) = child.stdin.take() {
+                // A hook that exits without reading its input is no error: the
+                // feeders ignore `EPIPE` (refs.c:2635-2637, hook.c), as `SIGPIPE`
+                // is ignored here.
+                if let Err(e) = sink.write_all(data) {
+                    if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(e.into());
+                    }
                 }
             }
         }
+        // `notify_hook_finished()` (hook.c:650-662) ORs each hook's result in and
+        // sets `*invoked_hook`.
+        let status = child.wait()?;
+        rc |= status.code().unwrap_or(255);
+        invoked = true;
     }
-    Ok(Outcome { invoked: true, ok: child.wait()?.success() })
+    Ok(Outcome { invoked, ok: rc == 0 })
+}
+
+/// What setup leaves a hook started in `workdir` (`cp->dir` NULL): `GIT_PREFIX`, and
+/// the `GIT_DIR`/`GIT_WORK_TREE` git exported — under the [`crate::setup::after_setup`]
+/// model, or by [`git_dir_env`]'s reckoning without it.
+pub(crate) fn export_setup(
+    repo: &gix::Repository,
+    setup: Option<&crate::setup::AfterSetup>,
+    workdir: &Path,
+    cmd: &mut Command,
+) {
+    crate::setup::export_to_child(repo, setup, cmd);
+    if setup.is_none() {
+        cmd.envs(git_dir_env(repo, workdir).map(|v| ("GIT_DIR", v)));
+    }
+}
+
+/// `hook_exists()` (hook.c:555-571): a hookdir script, or a configured hook that
+/// is not disabled.
+pub(crate) fn exists(repo: &gix::Repository, event: &str) -> Result<bool> {
+    Ok(!crate::porcelain::hook::configured_commands(repo, event)?.is_empty() || find(repo, event)?.is_some())
 }
 
 /// The program the hook `event` found at `path` is exec'd as by a caller that

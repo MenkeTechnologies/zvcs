@@ -3200,41 +3200,64 @@ fn add(args: &[String]) -> Result<ExitCode> {
 /// (`RUN_HOOKS_OPT_INIT_FORCE_SERIAL`). Its exit status becomes the command's.
 fn run_post_checkout(repo: &gix::Repository, dir: &Path, oid: ObjectId) -> Result<ExitCode> {
     use std::os::fd::AsFd;
-    let Some(hook) = crate::hooks::find(repo, "post-checkout")? else {
-        return Ok(ExitCode::SUCCESS);
-    };
-    let hook = crate::hooks::absolutize(&hook);
+    use std::os::unix::ffi::OsStrExt;
+    // `list_hooks()` (hook.c:536-553): the configured hooks, then the hookdir one.
+    let configured = crate::porcelain::hook::configured_commands(repo, "post-checkout")?;
+    let traditional = crate::hooks::find(repo, "post-checkout")?.map(|hook| crate::hooks::absolutize(&hook));
     let null = ObjectId::null(repo.object_hash()).to_hex().to_string();
-    let mut cmd = std::process::Command::new(&hook);
-    cmd.args([null.as_str(), oid.to_hex().to_string().as_str(), "1"]);
-    crate::setup::export_to_child(repo, None, &mut cmd);
-    cmd.current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?))
-        .stderr(std::process::Stdio::inherit());
-    crate::cstdio::before_spawn();
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        // `notify_start_failure()` ORs 1 into the result (hook.c:638-647).
-        Err(e) => {
-            eprintln!(
-                "fatal: cannot exec '{}': {}",
-                path_to_string(&hook),
-                crate::external::strerror(&e)
-            );
-            return Ok(ExitCode::from(1));
-        }
-    };
-    let status = child.wait()?;
-    // `finish_command()` reports a signal as `128 + signo` (run-command.c `wait_or_whine()`).
-    let code = status.code().unwrap_or_else(|| {
-        use std::os::unix::process::ExitStatusExt;
-        128 + status.signal().unwrap_or(0)
-    });
-    Ok(ExitCode::from((code & 0xff) as u8))
+    let new = oid.to_hex().to_string();
+    let args = [null.as_str(), new.as_str(), "1"];
+    let mut rc = 0;
+    let hooks = configured
+        .iter()
+        .map(|command| (command.as_slice(), None))
+        .chain(traditional.iter().map(|path| (&b""[..], Some(path))));
+    for (command, hook) in hooks {
+        // `pick_next_hook()` (hook.c:611-626): a configured one-liner through the
+        // shell, the hookdir script as argv[0].
+        let mut cmd = match hook {
+            Some(hook) => {
+                let mut cmd = std::process::Command::new(hook);
+                cmd.args(args);
+                cmd
+            }
+            None => crate::external::prepare_shell_cmd(std::ffi::OsStr::from_bytes(command), args),
+        };
+        crate::setup::export_to_child(repo, None, &mut cmd);
+        cmd.current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?))
+            .stderr(std::process::Stdio::inherit());
+        crate::cstdio::before_spawn();
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            // `notify_start_failure()` ORs 1 into the result and stops the run
+            // (hook.c:638-647).
+            Err(e) => {
+                match hook {
+                    Some(hook) => eprintln!(
+                        "fatal: cannot exec '{}': {}",
+                        path_to_string(hook),
+                        crate::external::strerror(&e)
+                    ),
+                    None => crate::porcelain::hook::report_start_failure(command, false, &e),
+                }
+                rc |= 1;
+                break;
+            }
+        };
+        let status = child.wait()?;
+        // `finish_command()` reports a signal as `128 + signo` (run-command.c `wait_or_whine()`).
+        rc |= status.code().unwrap_or_else(|| {
+            use std::os::unix::process::ExitStatusExt;
+            128 + status.signal().unwrap_or(0)
+        });
+    }
+    Ok(ExitCode::from((rc & 0xff) as u8))
 }
+
 
 /// worktree.c:919-930 — the report for a `<commit-ish>` (or a `HEAD`) that names
 /// no commit, and the `advice.worktreeAddOrphan` hint that precedes it.

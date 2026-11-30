@@ -442,9 +442,11 @@ fn run(args: &[String]) -> Result<ExitCode> {
     // while git writes it into the work tree root.
     // Outside a repository `setup_git_directory_gently()` never moved, so the
     // hook runs where the command was typed.
-    let workdir = match &repo {
-        Some(repo) => crate::hooks::absolutize(repo.workdir().unwrap_or_else(|| repo.git_dir())),
-        None => std::env::current_dir()?,
+    let setup = repo.as_ref().and_then(crate::setup::after_setup);
+    let workdir = match (&repo, &setup) {
+        (Some(_), Some(s)) => s.cwd.clone(),
+        (Some(repo), None) => crate::hooks::absolutize(repo.workdir().unwrap_or_else(|| repo.git_dir())),
+        (None, _) => std::env::current_dir()?,
     };
     let mut rc: i32 = 0;
     for (idx, cmd) in commands.iter().enumerate() {
@@ -480,12 +482,23 @@ fn run(args: &[String]) -> Result<ExitCode> {
             let path = crate::hooks::absolutize(std::path::Path::new(
                 std::ffi::OsStr::from_bytes(cmd),
             ));
-            let mut c = Command::new(path);
+            // ...and then exec it under git's spelling where that names the same
+            // file from the hook's directory, since that is the hook's `$0`.
+            let program = match &repo {
+                Some(repo) => crate::hooks::exec_name(repo, &event, &path, &workdir),
+                None => path,
+            };
+            let mut c = Command::new(program);
             c.args(&hook_args);
             c
         } else {
             shell_command(cmd, &hook_args)
         };
+        // `GIT_PREFIX`, which `setup_git_directory_gently()` exports for every child
+        // (setup.c:2069-2076), and whatever `GIT_DIR` setup left exported.
+        if let Some(repo) = &repo {
+            crate::hooks::export_setup(repo, setup.as_ref(), &workdir, &mut child);
+        }
         child
             .current_dir(&workdir)
             .stdin(stdin)
@@ -510,6 +523,65 @@ fn run(args: &[String]) -> Result<ExitCode> {
     }
 
     Ok(ExitCode::from((rc & 0xff) as u8))
+}
+
+/// The `HOOK_CONFIGURED` half of `list_hooks()` for the hooks git itself runs
+/// (`list_hooks_add_configured()`, hook.c:482-534), filtered as `pick_next_hook()`
+/// filters it (hook.c:590-594): the command of every `hook.<friendly-name>.event`
+/// naming `event`, in config order, that is neither `hook.<friendly-name>.enabled
+/// = false` nor under a `hook.<event>.enabled = false` — which is also what
+/// `hook_exists()` counts (hook.c:555-571).
+///
+/// `get_hook_config_cache()` builds the map once per repository and keeps it in
+/// `r->hook_config_cache` (hook.c:453-477), so `build_hook_config_map()`'s
+/// warnings are printed once per process and its `die()`s happen on the first
+/// lookup; the cache here is keyed by the git directory for the same reason.
+pub(crate) fn configured_commands(repo: &gix::Repository, event: &str) -> Result<Vec<BString>> {
+    use std::rc::Rc;
+    let key = repo.git_dir().to_owned();
+    let cached = CACHE.with(|c| c.borrow().get(&key).cloned());
+    let cfg = match cached {
+        Some(cfg) => cfg,
+        None => {
+            let cfg = match parse_config(repo.config_snapshot().plumbing())? {
+                Ok(cfg) => Rc::new(cfg),
+                // `die()` (hook.c:201-205, :413-416): the message is out, and the
+                // process ends at 128 with its lock files rolled back.
+                Err(_) => {
+                    gix::tempfile::registry::cleanup_tempfiles();
+                    std::process::exit(128);
+                }
+            };
+            CACHE.with(|c| c.borrow_mut().insert(key, cfg.clone()));
+            cfg
+        }
+    };
+    if event_disabled(&cfg, event) {
+        return Ok(Vec::new());
+    }
+    Ok(cfg
+        .regs
+        .iter()
+        .filter(|r| r.event == event)
+        .filter_map(|r| cfg.hooks.get(&r.name))
+        .filter(|h| h.enabled != Some(false))
+        .filter_map(|h| h.command.clone())
+        .collect())
+}
+
+thread_local! {
+    /// `r->hook_config_cache` (hook.c:453-477), by git directory.
+    static CACHE: std::cell::RefCell<std::collections::HashMap<PathBuf, std::rc::Rc<Config>>> =
+        Default::default();
+}
+
+/// Run `f` with an empty [`configured_commands`] cache, as a child process starts,
+/// and put the caller's back afterwards.
+pub(crate) fn with_fresh_config_cache<T>(f: impl FnOnce() -> T) -> T {
+    let parent = CACHE.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let out = f();
+    CACHE.with(|c| *c.borrow_mut() = parent);
+    out
 }
 
 /// Reject a hook event git does not know, unless `--allow-unknown-hook-name`.
@@ -718,7 +790,7 @@ fn shell_command(command: &[u8], args: &[String]) -> Command {
 /// Both name `cmd->args.v[0]`: the command as configured, never the resolved path
 /// and never the `SHELL_PATH` wrapper `prepare_shell_cmd()` may have put in front
 /// of it.
-fn report_start_failure(command: &[u8], traditional: bool, err: &std::io::Error) {
+pub(crate) fn report_start_failure(command: &[u8], traditional: bool, err: &std::io::Error) {
     let shown = String::from_utf8_lossy(command);
     if locate_in_path(program_word(command, traditional)).is_none() {
         // `errno = ENOENT` (run-command.c:442) regardless of why the scan came up

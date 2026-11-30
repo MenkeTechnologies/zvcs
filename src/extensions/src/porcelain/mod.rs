@@ -717,7 +717,7 @@ mod hash_object;
 // command-list tables (`help::topics`, `help::info_dir`).
 pub mod help;
 mod history;
-mod hook;
+pub(crate) mod hook;
 mod http_backend;
 mod http_fetch;
 mod http_push;

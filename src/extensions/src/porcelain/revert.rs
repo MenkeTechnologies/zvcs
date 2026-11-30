@@ -1472,7 +1472,9 @@ fn revert_one(
     // `run_commit_hook(0, r->index_file, NULL, "post-commit", NULL)`
     // (sequencer.c:1697), the last thing `try_to_commit()` does. Its exit status
     // is dropped: git ignores a failing `post-commit`.
-    let _ = crate::hooks::run(repo, "post-commit", &[], None);
+    // `GIT_INDEX_FILE` as setup spells it and `GIT_EDITOR=:` (commit.c:1994-2016).
+    let index_file = crate::setup::index_file_spelled(repo);
+    let _ = crate::hooks::run_commit_hook(repo, false, &index_file, "post-commit", &[]);
 
     // `do_commit()`'s success arm deletes `CHERRY_PICK_HEAD`, whatever the command
     // (sequencer.c:1741-1744): a revert that lands never wrote `REVERT_HEAD`

@@ -1963,7 +1963,9 @@ fn pick_one(
     // `run_commit_hook(0, r->index_file, NULL, "post-commit", NULL)`
     // (sequencer.c:1697), the last thing `try_to_commit()` does. Its exit status
     // is dropped: git ignores a failing `post-commit`.
-    let _ = crate::hooks::run(&repo, "post-commit", &[], None);
+    // `GIT_INDEX_FILE` as setup spells it and `GIT_EDITOR=:` (commit.c:1994-2016).
+    let index_file = crate::setup::index_file_spelled(&repo);
+    let _ = crate::hooks::run_commit_hook(&repo, false, &index_file, "post-commit", &[]);
     // The commit consumes `MERGE_MSG` — `do_commit()` passes it as the message
     // file and `remove_branch_state()` unlinks it — so a landed pick leaves
     // neither it nor `CHERRY_PICK_HEAD` behind, whichever arm wrote them.
@@ -2459,7 +2461,8 @@ pub(super) fn continue_single_pick(
     super::replay_commit::enter_toplevel(repo);
     // A child that cannot lock `HEAD` dies with `die("%s", err.buf)`
     // (builtin/commit.c:1945-1948), and `run_command()` hands back its 128.
-    let code = match super::commit::commit(&args) {
+    // The child's own hook advice and hook config cache ([`crate::hooks::as_child_process`]).
+    let code = match crate::hooks::as_child_process(|| super::commit::commit(&args)) {
         Err(e) => match crate::fatal::lock_held_fatal(&e) {
             Some(message) => {
                 eprintln!("fatal: {message}");

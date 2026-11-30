@@ -128,7 +128,8 @@ pub(crate) fn run_git_commit(
     // sequencer as a status. In process the same failure is an error the
     // dispatcher would read as lock contention and re-run the whole pick for, so
     // it is ended here the way the child would end it.
-    match super::commit::commit(&args) {
+    // The child's own hook advice and hook config cache ([`crate::hooks::as_child_process`]).
+    match crate::hooks::as_child_process(|| super::commit::commit(&args)) {
         Err(e) => match crate::fatal::lock_held_fatal(&e) {
             Some(message) => {
                 eprintln!("fatal: {message}");

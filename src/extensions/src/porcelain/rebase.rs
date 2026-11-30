@@ -2352,6 +2352,10 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
     write_orig_head(&repo, head_oid)?;
 
     // The sequencer detaches HEAD at <onto> first, ...
+    // The `HEAD` `reset_working_tree()` read before moving it is what `post-checkout`
+    // is shown as the old head (reset.c:126-128, :80-83) — `<branch>` of
+    // `rebase <upstream> <branch>` is not checked out yet.
+    let head_before = repo.head_id().ok().map(|id| id.detach());
     set_head_expecting(
         &repo,
         Target::Object(onto_oid),
@@ -2369,7 +2373,7 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
     if !exact_replay {
         update_clean_worktree(&repo, &old_index, onto_oid, &should_interrupt)?;
     }
-    run_post_checkout(&repo, head_oid, onto_oid);
+    run_post_checkout(&repo, head_before, onto_oid);
 
     // ... replays each commit onto the growing tip, ...
     let mut tip = onto_oid;
@@ -2977,7 +2981,9 @@ fn finish_rebase_refs(repo: &gix::Repository) {
     }
 }
 
-fn run_post_checkout(repo: &gix::Repository, from: ObjectId, to: ObjectId) {
+fn run_post_checkout(repo: &gix::Repository, from: Option<ObjectId>, to: ObjectId) {
+    // `oid_to_hex(head ? head : null_oid())` (reset.c:80-83).
+    let from = from.unwrap_or_else(|| ObjectId::null(repo.object_hash()));
     let _ = crate::hooks::run(
         repo,
         "post-checkout",
@@ -2987,7 +2993,10 @@ fn run_post_checkout(repo: &gix::Repository, from: ObjectId, to: ObjectId) {
 }
 
 fn run_commit_hooks(repo: &gix::Repository, amended: Option<ObjectId>, new: ObjectId) {
-    let _ = crate::hooks::run(repo, "post-commit", &[], None);
+    // `run_commit_hook(0, r->index_file, NULL, "post-commit", NULL)` (sequencer.c:1699):
+    // `GIT_INDEX_FILE` as setup spells it and `GIT_EDITOR=:` (commit.c:1994-2016).
+    let index_file = crate::setup::index_file_spelled(repo);
+    let _ = crate::hooks::run_commit_hook(repo, false, &index_file, "post-commit", &[]);
     if let Some(old) = amended {
         let payload = format!("{old} {new}\n");
         let _ = crate::hooks::run(repo, "post-rewrite", &["amend"], Some(payload.as_bytes()));
@@ -4712,6 +4721,10 @@ fn sequencer_rebase(start: SequencerStart<'_>) -> Result<ExitCode> {
         return Ok(ExitCode::from(1));
     }
     write_orig_head(repo, start.state.orig_head)?;
+    // `reset_working_tree()` hands the hook the `HEAD` it read before moving it
+    // (reset.c:126-128, :80-83), not `<orig-head>`: `rebase <upstream> <branch>`
+    // has not switched to `<branch>` yet.
+    let head_before = repo.head_id().ok().map(|id| id.detach());
     set_head_expecting(
         repo,
         Target::Object(base),
@@ -4720,7 +4733,7 @@ fn sequencer_rebase(start: SequencerStart<'_>) -> Result<ExitCode> {
     )?;
     let should_interrupt = AtomicBool::new(false);
     update_clean_worktree(repo, start.old_index, base, &should_interrupt)?;
-    run_post_checkout(repo, start.state.orig_head, base);
+    run_post_checkout(repo, head_before, base);
 
     // "Expand the commit IDs": `complete_action()` renders the edited sheet with
     // `todo_list_to_strbuf()` and parses that before `pick_commits()` runs it
@@ -4915,6 +4928,8 @@ fn checkout_onto(repo: &gix::Repository, start: &SequencerStart<'_>) -> Result<(
         return Ok(());
     }
     write_orig_head(repo, start.state.orig_head)?;
+    // The `HEAD` `reset_working_tree()` read before moving it (reset.c:126-128, :80-83).
+    let head_before = repo.head_id().ok().map(|id| id.detach());
     set_head_expecting(
         repo,
         Target::Object(start.state.onto),
@@ -4923,7 +4938,7 @@ fn checkout_onto(repo: &gix::Repository, start: &SequencerStart<'_>) -> Result<(
     )?;
     let should_interrupt = AtomicBool::new(false);
     update_clean_worktree(repo, start.old_index, start.state.onto, &should_interrupt)?;
-    run_post_checkout(repo, start.state.orig_head, start.state.onto);
+    run_post_checkout(repo, head_before, start.state.onto);
     Ok(())
 }
 
@@ -7689,7 +7704,9 @@ impl<'r> Sequencer<'r> {
             // has finished and no worker holds the environment.
             unsafe { std::env::set_var(k, v) };
         }
-        let out = super::commit::commit(args);
+        // A child process of its own as far as hook advice and the hook config
+        // cache are concerned.
+        let out = crate::hooks::as_child_process(|| super::commit::commit(args));
         for (k, v) in restore {
             unsafe {
                 match v {

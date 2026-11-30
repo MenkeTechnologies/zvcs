@@ -2776,9 +2776,28 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
             // walk here runs ahead of that listing, so what its reads print is held
             // with the commit they were read for, and printed when the listing gets
             // there; a listing that dies first never prints it, as git never read it.
+            //
+            // A read that dies (a replacement cycle, replace-object.c:82) is held the
+            // same way: the streaming walk dies after the commits ahead of it were
+            // shown (revision.c:4466-4471), while a limited one dies inside
+            // `prepare_revision_walk()`'s `limit_list()` before anything is shown.
+            let mut next = || gix::odb::store::defer_die(|| walk.next());
             let (info, lines) = match streams_objects {
-                true => gix::odb::store::capture_errors(|| walk.next()),
-                false => (walk.next(), Vec::new()),
+                true => gix::odb::store::capture_errors(next),
+                false => (next(), Vec::new()),
+            };
+            let info = match info {
+                Ok(info) => info,
+                Err(fatal) if limited => {
+                    print_lines(lines);
+                    gix::odb::store::die(&fatal)
+                }
+                Err(fatal) => {
+                    let child = commits.last().copied().unwrap_or_else(|| ObjectId::null(repo.object_hash()));
+                    abort_lines.extend(lines);
+                    abort = Some(super::log::WalkAbort::died(child, fatal));
+                    break;
+                }
             };
             let Some(info) = info else { break };
             let info = match info {
@@ -3715,7 +3734,9 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
     // runs over the emission order, so it has to happen before `--reverse` — which
     // `get_revision()` applies to the *whole* sequence, boundary commits included
     // (revision.c:4673-4692), putting them in front and reversing their own order.
-    let mut boundary_commits = if boundary {
+    // The list is only made once `get_revision_1()` returns NULL (revision.c:4620-4632),
+    // which a walk that died never does.
+    let mut boundary_commits = if boundary && abort.is_none() {
         boundary_list_by(
             &repo,
             &commits,

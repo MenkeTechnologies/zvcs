@@ -4206,6 +4206,24 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         }
     }
 
+    // The options that set `revs->limited` where they are parsed (revision.c:2049,
+    // 2438-2547, 2750) make `prepare_revision_walk()` run `limit_list()` too
+    // (revision.c:4033-4036), so a read that fails there fails during setup, before
+    // `cmd_log_walk()` prints anything, as it does for the orders below.
+    let limited_by_option = show_children
+        || ancestry_path
+        || cherry_mark
+        || cherry_pick
+        || left_only
+        || right_only
+        || simplify_merges_opt
+        || simplify_by_decoration
+        || show_merge;
+    if limited_by_option && no_walk.is_none() {
+        if let Some(abort) = &abort {
+            return Ok(abort.clone().die_setup());
+        }
+    }
     // `-L` sets `revs->topo_order = 1` without touching `sort_order`, so it walks
     // topologically unless `--date-order` asked for the date-ordered variant.
     let effective_order = match (order, graph || line_level) {
@@ -5830,7 +5848,9 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
     // <path>`, where stock prints the TREESAME ancestor the shown history stops
     // at. [`super::rev_list::boundary_list`] is the shared rule, and it also owns
     // the reverse-marking order and the topological sort that follow.
-    if boundary {
+    // The list is only made once `get_revision_1()` returns NULL (revision.c:4620-4632),
+    // which a walk that died never does.
+    if boundary && abort.is_none() {
         let shown: Vec<ObjectId> = nodes.iter().map(|n| n.id).collect();
         let mut parents_of: HashMap<ObjectId, Vec<ObjectId>> =
             nodes.iter().map(|n| (n.id, n.parents.clone())).collect();
@@ -10109,8 +10129,12 @@ pub(super) fn ancestor_closure_opt(
 }
 
 fn read_node(repo: &gix::Repository, id: ObjectId) -> Result<Node> {
-    let commit = repo.find_object(id)?.try_into_commit()?;
-    Ok(Node {
+    Ok(node_of(id, repo.find_object(id)?.try_into_commit()?))
+}
+
+/// The walk's [`Node`] for the commit `id`, read off its object.
+fn node_of(id: ObjectId, commit: gix::Commit<'_>) -> Node {
+    Node {
         symmetric_left: false,
         patch_same: false,
         id,
@@ -10122,7 +10146,7 @@ fn read_node(repo: &gix::Repository, id: ObjectId) -> Result<Node> {
         source: String::new(),
         graph_width: 0,
         reflog: None,
-    })
+    }
 }
 
 /// The walk needs exactly three things per commit — id, parents, commit time —
@@ -10169,6 +10193,25 @@ impl NodeReader {
         }
         read_node(repo, id)
     }
+
+    /// [`Self::read`] for a parent `process_parents()` parses
+    /// (revision.c:1189-1194): a read from the object database also has to get
+    /// past `parse_commit_buffer()` (commit.c:539-563), which refuses what the
+    /// lenient object decoder takes. A commit the graph carries is parsed from
+    /// the graph instead (commit.c:625-639), so that one is not checked.
+    fn read_parent(&self, repo: &gix::Repository, id: ObjectId) -> Result<Node> {
+        if self.graph.as_ref().is_some_and(|graph| graph.commit_by_id(id).is_some()) {
+            return self.read(repo, id);
+        }
+        let obj = repo.find_object(id)?;
+        if obj.kind == gix::object::Kind::Commit {
+            let hexsz = repo.object_hash().len_in_hex();
+            if super::fsck::parse_commit_buffer(id, &obj.data, hexsz).is_err() {
+                bail!("parse_commit_buffer() refused {id}");
+            }
+        }
+        Ok(node_of(id, obj.try_into_commit()?))
+    }
 }
 
 /// git's `commit_list_insert_by_date`: keep the list newest-first, and place a
@@ -10195,16 +10238,74 @@ fn insert_by_date(list: &mut Vec<Node>, node: Node) {
 /// The pair is reachable without a damaged object database: an `info/grafts` line
 /// may name a parent this repository does not have, and `lookup_commit_graft()`
 /// (commit.c:332-340) substitutes it unconditionally.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct WalkAbort {
     /// The object `error("Could not read %s")` names — the parent that is absent.
     pub(super) missing: ObjectId,
     /// The commit whose parent list named [`missing`](Self::missing), which is what
     /// every one of git's follow-up messages names.
     pub(super) child: ObjectId,
+    /// How `repo_parse_commit_gently()` failed on [`missing`](Self::missing).
+    pub(super) cause: ParentReadFailure,
+}
+
+/// The ways `repo_parse_commit_internal()` (commit.c:600-660) fails on a parent
+/// `process_parents()` reads (revision.c:1189-1194).
+#[derive(Debug, Clone)]
+pub(super) enum ParentReadFailure {
+    /// The odb has no such object: `error("Could not read %s")` (commit.c:641-645).
+    Unreadable,
+    /// The object was read but is no commit (`error("Object %s not a commit")`,
+    /// commit.c:646-650), or `parse_commit_buffer()` refused it (`bogus commit
+    /// object`, `bad tree pointer in commit`, `bad parents in commit`,
+    /// commit.c:539-563): the whole `error:` line it printed.
+    Refused(String),
+    /// The read itself died: `do_lookup_replace_object()`'s `die(_("replace depth
+    /// too high for object %s"))` (replace-object.c:82) on a replacement cycle, or
+    /// `odb_read_object()`'s `die(_("loose object %s (stored in %s) is corrupt"))`
+    /// under `OBJECT_INFO_DIE_IF_CORRUPT` (commit.c:617-618, odb.c:597-605) after
+    /// the `error:` lines of the failed inflate. `die()` exits on the spot, so none
+    /// of the walk's follow-up messages is printed — only these, after what the
+    /// walk had already streamed.
+    Died {
+        /// The `error:` lines the read printed before it died.
+        errors: Vec<String>,
+        /// The message `die()` prints after `fatal: `.
+        fatal: String,
+    },
 }
 
 impl WalkAbort {
+    /// The abort for `child`'s parent `missing`, which `repo_parse_commit_gently()`
+    /// failed on: what that failure printed, found by reading the object again.
+    ///
+    /// `None` when the parent reads and parses after all.
+    pub(super) fn diagnose(repo: &gix::Repository, missing: ObjectId, child: ObjectId) -> Option<WalkAbort> {
+        let cause = match repo.find_object(missing) {
+            Err(_) => match super::fsck::corrupt_loose_object(repo, missing) {
+                Some(corrupt) => ParentReadFailure::Died { errors: corrupt.errors, fatal: corrupt.fatal },
+                None => ParentReadFailure::Unreadable,
+            },
+            Ok(obj) if obj.kind != gix::object::Kind::Commit => {
+                ParentReadFailure::Refused(format!("error: Object {missing} not a commit"))
+            }
+            Ok(obj) => {
+                let hexsz = repo.object_hash().len_in_hex();
+                match super::fsck::parse_commit_buffer(missing, &obj.data, hexsz) {
+                    Ok(_) => return None,
+                    Err(failed) => ParentReadFailure::Refused(failed.diagnostic?),
+                }
+            }
+        };
+        Some(WalkAbort { missing, child, cause })
+    }
+
+    /// The abort for a read of a parent of `child` that died: see
+    /// [`ParentReadFailure::Died`].
+    pub(super) fn died(child: ObjectId, fatal: String) -> WalkAbort {
+        WalkAbort { missing: child, child, cause: ParentReadFailure::Died { errors: Vec::new(), fatal } }
+    }
+
     /// Recover the abort point from a walk that reported the read failure late.
     ///
     /// `gix-traverse`'s `Simple` queues a parent id without reading it and only
@@ -10232,13 +10333,21 @@ impl WalkAbort {
     ) -> Option<(usize, WalkAbort)> {
         for (at, id) in walked.iter().enumerate() {
             for parent in parents_of.get(id).into_iter().flatten() {
-                let unreadable = match failed {
-                    Some(failed) if failed == *parent => true,
-                    _ if parents_of.contains_key(parent) => false,
-                    _ => repo.find_object(*parent).is_err(),
-                };
-                if unreadable {
-                    return Some((at, WalkAbort { missing: *parent, child: *id }));
+                let named = failed == Some(*parent);
+                if parents_of.contains_key(parent) && !named {
+                    continue;
+                }
+                // The id the walk's own read failed on stays the abort point even
+                // when `parse_commit_buffer()` would have taken it.
+                let abort = Self::diagnose(repo, *parent, *id).or_else(|| {
+                    named.then_some(WalkAbort {
+                        missing: *parent,
+                        child: *id,
+                        cause: ParentReadFailure::Unreadable,
+                    })
+                });
+                if let Some(abort) = abort {
+                    return Some((at, abort));
                 }
             }
         }
@@ -10261,8 +10370,26 @@ impl WalkAbort {
     ///
     /// Every one of git's endings for this failure opens with this line, because it
     /// is printed by the parse itself rather than by whoever asked for the parse.
-    pub(super) fn report(self) {
-        eprintln!("error: Could not read {}", self.missing);
+    /// The other two causes print their own line in its place, and a died read
+    /// printed nothing before its `fatal:`.
+    pub(super) fn report(&self) {
+        match &self.cause {
+            ParentReadFailure::Unreadable => eprintln!("error: Could not read {}", self.missing),
+            ParentReadFailure::Refused(line) => eprintln!("{line}"),
+            ParentReadFailure::Died { .. } => {}
+        }
+    }
+
+    /// The `error:` lines and `fatal:` of a [`ParentReadFailure::Died`] read, which every ending below
+    /// gives way to: that `die()` fired inside the read, before the walk could
+    /// report anything of its own.
+    fn died_code(&self) -> Option<ExitCode> {
+        let ParentReadFailure::Died { errors, fatal } = &self.cause else { return None };
+        for line in errors {
+            eprintln!("{line}");
+        }
+        eprintln!("fatal: {fatal}");
+        Some(ExitCode::from(128))
     }
 
     /// `die("Failed to traverse parents of commit %s")` (revision.c:4467-4471 for
@@ -10271,6 +10398,9 @@ impl WalkAbort {
     /// This is the ending for a walk that had already started handing commits to
     /// its caller, so anything printed before the abort stands.
     pub(super) fn die_traverse(self) -> ExitCode {
+        if let Some(code) = self.died_code() {
+            return code;
+        }
         self.report();
         eprintln!("fatal: Failed to traverse parents of commit {}", self.child);
         ExitCode::from(128)
@@ -10286,6 +10416,9 @@ impl WalkAbort {
     /// `prepare_revision_walk()` (revision.c:4033-4039), so the failure happens
     /// before the first commit is printed and the message is the generic one.
     pub(super) fn die_setup(self) -> ExitCode {
+        if let Some(code) = self.died_code() {
+            return code;
+        }
         self.report();
         eprintln!("fatal: revision walk setup failed");
         ExitCode::from(128)
@@ -10298,6 +10431,9 @@ impl WalkAbort {
     /// parent's tree — so the unreadable parent is hit by
     /// `repo_parse_commit(the_repository, p)` there first and this message wins.
     pub(super) fn die_simplify(self) -> ExitCode {
+        if let Some(code) = self.died_code() {
+            return code;
+        }
         self.report();
         eprintln!(
             "fatal: cannot simplify commit {} (because of {})",
@@ -10433,8 +10569,21 @@ pub(super) fn walk_reporting(
                 // line naming an object this repository does not have is the way
                 // to reach it without a corrupt odb — `lookup_commit_graft()`
                 // (commit.c:332-340) hands back whatever the file said.
-                let Ok(mut pnode) = reader.read(repo, *parent) else {
-                    return Ok((out, Some(WalkAbort { missing: *parent, child: node.id })));
+                //
+                // A read that dies (a replacement cycle, replace-object.c:82) dies
+                // here too, after `out` was streamed, so the die is held until the
+                // caller has printed it.
+                let mut pnode = match gix::odb::store::defer_die(|| reader.read_parent(repo, *parent)) {
+                    Ok(Ok(pnode)) => pnode,
+                    Ok(Err(_)) => {
+                        let abort = WalkAbort::diagnose(repo, *parent, node.id).unwrap_or(WalkAbort {
+                            missing: *parent,
+                            child: node.id,
+                            cause: ParentReadFailure::Unreadable,
+                        });
+                        return Ok((out, Some(abort)));
+                    }
+                    Err(fatal) => return Ok((out, Some(WalkAbort::died(node.id, fatal)))),
                 };
                 // git's `add_parents_to_list`: a parent inherits the source of the
                 // commit that first reaches it (an empty-string clone when off).

@@ -2820,10 +2820,10 @@ struct Decoded {
 /// Why `parse_object_buffer()` returned NULL. git prints its own diagnostic
 /// first for some failures and stays quiet for the rest, then `fsck_loose()`
 /// adds `fsck_obj()`'s `object corrupt or missing` line either way.
-struct ParseFailed {
+pub(super) struct ParseFailed {
     /// The `error:` line `parse_commit_buffer()`/`parse_tag_buffer()` printed
     /// before giving up, if it printed one.
-    diagnostic: Option<String>,
+    pub(super) diagnostic: Option<String>,
 }
 
 /// `load_commit_graph_info()` for a commit `parse_object()` just parsed from the object database
@@ -3067,7 +3067,7 @@ fn parent_entry_len(hexsz: usize) -> usize {
 /// `parent` lines and leaves every other header to the message layer. Its
 /// `lookup_*` failures need the process's type table, so the callers make them
 /// with [`State::lookup_links`].
-fn parse_commit_buffer(
+pub(super) fn parse_commit_buffer(
     id: ObjectId,
     data: &[u8],
     hexsz: usize,
@@ -3968,6 +3968,31 @@ fn unreadable_unreachable_object(
     id: ObjectId,
     reads: usize,
 ) -> Option<ExitCode> {
+    let corrupt = corrupt_loose_object(repo, id)?;
+    for _ in 0..reads {
+        for line in &corrupt.errors {
+            eprintln!("{line}");
+        }
+    }
+    eprintln!("fatal: {}", corrupt.fatal);
+    Some(ExitCode::from(128))
+}
+
+/// What reading a loose object that exists but will not inflate prints: the
+/// `error:` lines of one read, which every further read repeats, and the
+/// `die()` message `odb_read_object()` ends in.
+pub(super) struct CorruptLoose {
+    /// One read's `error:` lines, `error: ` prefix included.
+    pub(super) errors: Vec<String>,
+    /// The message `die()` prints after `fatal: `.
+    pub(super) fatal: String,
+}
+
+/// The read of `id` that `OBJECT_INFO_DIE_IF_CORRUPT` turns into a `die()`, for a
+/// loose object that exists and will not inflate (see
+/// [`unreadable_unreachable_object`]). `None` when the object reads after all,
+/// or is not loose.
+pub(super) fn corrupt_loose_object(repo: &gix::Repository, id: ObjectId) -> Option<CorruptLoose> {
     let path = loose_object_path(repo, id)?;
     let map = std::fs::read(&path).ok()?;
     let mut diag: Vec<String> = Vec::new();
@@ -3983,8 +4008,7 @@ fn unreadable_unreachable_object(
             // before anything is printed (odb/source-loose.c:166-172).
             LooseHeader::Ok => match parse_loose_header(&hdr) {
                 Some((None, _)) => {
-                    eprintln!("fatal: invalid object type");
-                    return Some(ExitCode::from(128));
+                    return Some(CorruptLoose { errors: Vec::new(), fatal: "invalid object type".into() });
                 }
                 _ => return None,
             },
@@ -3993,16 +4017,10 @@ fn unreadable_unreachable_object(
             }
         }
     }
-    for _ in 0..reads {
-        for line in &diag {
-            eprintln!("{line}");
-        }
-    }
-    eprintln!(
-        "fatal: loose object {id} (stored in {}) is corrupt",
-        loose_label_of(repo, &path)
-    );
-    Some(ExitCode::from(128))
+    Some(CorruptLoose {
+        errors: diag,
+        fatal: format!("loose object {id} (stored in {}) is corrupt", loose_label_of(repo, &path)),
+    })
 }
 
 /// `parse_object()` of an id the odb does not produce, when a loose file for it

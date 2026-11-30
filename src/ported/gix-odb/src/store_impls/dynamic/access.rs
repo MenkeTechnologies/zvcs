@@ -28,7 +28,8 @@ impl Store {
 ///
 /// A chain that is still replacing after five steps - which includes an object replaced by itself -
 /// is `die("replace depth too high for object %s")`: `fatal:` on stderr and exit 128, from whichever
-/// code asked for the object, so nothing the caller would have done next happens.
+/// code asked for the object, so nothing the caller would have done next happens. It goes through
+/// [`super::packed_read::die()`], so a caller that made the read ahead of git's order can hold it.
 pub(crate) fn follow_replacements<'a>(
     replacements: &'a [(gix_hash::ObjectId, gix_hash::ObjectId)],
     id: &'a gix_hash::oid,
@@ -41,6 +42,5 @@ pub(crate) fn follow_replacements<'a>(
             Err(_) => return current,
         }
     }
-    eprintln!("fatal: replace depth too high for object {id}");
-    std::process::exit(128);
+    super::packed_read::die(&format!("replace depth too high for object {id}"))
 }

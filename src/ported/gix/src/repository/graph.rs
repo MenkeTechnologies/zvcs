@@ -55,10 +55,24 @@ impl crate::Repository {
     /// ```
     ///
     /// The shallow file feeds the same table here, so the one check covers both of
-    /// git's. Replace refs, git's third reason to refuse the graph, are handled by
-    /// the object database rather than here.
+    /// git's. The third reason comes first:
+    ///
+    /// ```c
+    /// if (replace_refs_enabled(r)) {
+    ///         prepare_replace_object(r);
+    ///         if (oidmap_get_size(&r->objects->replace_map))
+    ///                 return 0;
+    /// }
+    /// ```
+    ///
+    /// The object database holds the replacements only while replace refs are
+    /// enabled, and a handle may still be told to ignore them. With the graph in use, a
+    /// walk would take a replaced commit's parents from the graph and never read
+    /// the replacement, missing what reading it does — a replacement cycle's
+    /// `die()` among them.
     pub(crate) fn commit_graph_compatible(&self) -> bool {
-        self.commit_grafts_are_empty()
+        let replacing = !self.objects.ignore_replacements && self.objects.store_ref().replacements().next().is_some();
+        !replacing && self.commit_grafts_are_empty()
     }
 
     /// Return a newly opened commit-graph if it is available *and* enabled in the Git configuration.

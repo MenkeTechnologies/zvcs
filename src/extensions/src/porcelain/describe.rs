@@ -311,6 +311,13 @@ pub fn describe(args: &[String]) -> Result<ExitCode> {
             if let Some(death) = super::read_tree::StatCtx::refresh_dies_on_attr_source(&repo, &index, |_| true)? {
                 return death.die();
             }
+            // `setup_revisions()` over `diff-index --quiet HEAD --` (builtin/describe.c:
+            // 768-771) comes before describe("HEAD"), so on an unborn branch its
+            // handle_revision_arg() refusal, `bad revision 'HEAD'` (revision.c:3119-3120), is
+            // the fatal rather than describe()'s `Not a valid object name HEAD`.
+            if repo.head_id().is_err() {
+                return fatal("bad revision 'HEAD'");
+            }
             dirty_or_die_at_unusable_gitlink(&repo, &index)?.then_some(mark.clone())
         }
     };
@@ -1050,10 +1057,17 @@ fn format_outcome(
                     true => format!("tags/{name}"),
                     false => name.to_string(),
                 };
-                eprintln!(
-                    "warning: tag '{}' is externally known as '{}'",
-                    path, embedded
-                );
+                // `n->name_checked` (builtin/describe.c:304-311) lives on the
+                // commit_name for the whole process, so `describe A B` warns
+                // about a misnamed tag once, however many arguments it names.
+                static NAME_CHECKED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+                    std::sync::Mutex::new(std::collections::BTreeSet::new());
+                if NAME_CHECKED.lock().map_or(true, |mut seen| seen.insert(path.clone())) {
+                    eprintln!(
+                        "warning: tag '{}' is externally known as '{}'",
+                        path, embedded
+                    );
+                }
                 misnamed = true;
             }
             let shown: BString = match opts.prefix_names {

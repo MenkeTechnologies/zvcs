@@ -639,6 +639,22 @@ fn convert_for_checkin<'repo>(
     }
 }
 
+/// `index_path()`'s regular-file arm with `INDEX_WRITE_OBJECT` (object-file.c:996-1003)
+/// for a caller that, like hash-object, hands `index_fd()` an index it never read:
+/// the bytes `rela_path`'s attributes and `core.autocrlf` turn `data` into, with the
+/// `core.safecrlf` warning or refusal a write carries. The `Err` is the `fatal:` body.
+pub(crate) fn convert_blob_for_write(
+    repo: &gix::Repository,
+    rela_path: &str,
+    data: &[u8],
+) -> std::result::Result<Vec<u8>, String> {
+    let mut filters = None;
+    match convert_for_checkin(&mut filters, Some(repo), rela_path, data, true) {
+        Ok(converted) => Ok(converted.unwrap_or_else(|| data.to_vec())),
+        Err(Fatal(msg)) => Err(msg),
+    }
+}
+
 /// The checkin pipeline of `repo`, set up on first use and reused across every input.
 fn filter_pipeline<'a, 'repo>(
     filters: &'a mut Option<FilterPipeline<'repo>>,

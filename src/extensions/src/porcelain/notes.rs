@@ -3324,8 +3324,15 @@ fn check_merge_worktree(repo: &gix::Repository) -> Result<Option<ExitCode>> {
 fn git_path_shown(repo: &gix::Repository, name: &str) -> String {
     // `repo->gitdir` as setup left it, relative to the top of the work tree it
     // moved to, whichever subdirectory the command was typed in.
+    // `repo_git_pathv()` ends in `strbuf_cleanup_path()` (path.c:42-57, :430),
+    // so a git dir of `.` (cwd inside `.git`, or a bare repository) shows as the
+    // bare name.
     if let Some(s) = crate::setup::after_setup(repo) {
-        return s.git_dir.join(name).display().to_string();
+        let shown = s.git_dir.join(name).display().to_string();
+        return match shown.strip_prefix("./") {
+            Some(rest) => rest.trim_start_matches('/').to_string(),
+            None => shown,
+        };
     }
     let path = repo.git_dir().join(name);
     let shown = path.display().to_string();
@@ -3731,29 +3738,67 @@ fn merge_commit(repo: &gix::Repository, verbosity: i32) -> Result<ExitCode> {
     if verbosity >= 1 {
         println!("Committing notes in notes merge worktree at {wt_shown}");
     }
-    if let Ok(entries) = std::fs::read_dir(&wt) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Ok(obj) = ObjectId::from_hex(name.as_bytes()) else {
-                // `notes-merge.c:721-726`.
-                if verbosity >= 1 {
-                    println!("Skipping non-SHA1 entry '{wt_shown}/{name}'");
-                }
-                continue;
-            };
-            let content = std::fs::read(entry.path())?;
-            if content.is_empty() {
-                notes.map.remove(&obj);
-            } else {
-                let blob = repo.write_blob(&content)?.detach();
-                // `notes-merge.c:737-739`.
-                if verbosity >= 2 {
-                    println!("Added resolved note for object {obj}: {blob}");
-                }
-                notes.map.insert(obj, blob);
+    // `opendir()` of the worktree, dying when it is gone (notes-merge.c:711-713).
+    let entries = match std::fs::read_dir(&wt) {
+        Ok(entries) => entries,
+        Err(e) => return Ok(fatal128(&format!("could not open {wt_shown}: {}", os_msg(&e)))),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(obj) = ObjectId::from_hex(name.as_bytes()) else {
+            // `notes-merge.c:721-726`.
+            if verbosity >= 1 {
+                println!("Skipping non-SHA1 entry '{wt_shown}/{name}'");
             }
+            continue;
+        };
+        // `stat()`, `index_path()` with `INDEX_WRITE_OBJECT`, then `add_note()` into a
+        // tree initialised with `combine_notes_overwrite` (notes-merge.c:728-736,
+        // builtin/notes.c:844): every file becomes the note, an emptied one the empty
+        // blob, a dangling symlink dies at the stat.
+        let shown = format!("{wt_shown}/{name}");
+        let md = match std::fs::metadata(entry.path()) {
+            Ok(md) => md,
+            Err(e) => return Ok(fatal128(&format!("Failed to stat '{shown}': {}", os_msg(&e)))),
+        };
+        let written: std::result::Result<ObjectId, Option<String>> = if md.is_file() {
+            // `index_path()`'s S_IFREG arm (object-file.c:996-1003): the bytes go
+            // through `convert_to_git()` under this path's attributes, the index
+            // `git notes` never reads standing in empty.
+            match std::fs::read(entry.path()) {
+                Err(e) => Err(Some(format!("open(\"{shown}\"): {}", os_msg(&e)))),
+                Ok(content) => match super::hash_object::convert_blob_for_write(repo, &shown, &content) {
+                    Ok(data) => Ok(repo.write_blob(&data)?.detach()),
+                    Err(msg) => return Ok(fatal128(&msg)),
+                },
+            }
+        } else if md.is_dir() {
+            // The S_IFDIR arm (object-file.c:1014-1016): `repo_resolve_gitlink_ref(…,
+            // "HEAD")` of a non-bare repository there, whose HEAD becomes the note.
+            let path = entry.path();
+            path.join(".git")
+                .exists()
+                .then(|| gix::open(&path).ok().and_then(|sub| sub.head_id().ok().map(|id| id.detach())))
+                .flatten()
+                .ok_or_else(|| Some(format!("'{shown}' does not have a commit checked out")))
+        } else {
+            Err(Some(format!("{shown}: unsupported file type")))
+        };
+        let blob = match written {
+            Ok(blob) => blob,
+            Err(error) => {
+                if let Some(error) = error {
+                    eprintln!("error: {error}");
+                }
+                return Ok(fatal128(&format!("Failed to write blob object from '{shown}'")));
+            }
+        };
+        // `notes-merge.c:737-739`.
+        if verbosity >= 2 {
+            println!("Added resolved note for object {obj}: {blob}");
         }
+        notes.map.insert(obj, blob);
     }
 
     let tree_id = write_tree(repo, &notes)?;

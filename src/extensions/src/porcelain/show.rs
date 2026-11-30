@@ -2683,6 +2683,20 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // git prefixes each NUL-terminated *record*, not each NUL, so a `--numstat -z`
     // rename (`<counts>\0<from>\0<to>\0`) carries one prefix where splitting on
     // NUL would write three. That combination is refused rather than approximated.
+    // Where each `cmd_log_walk_no_free()`'s report goes, as offsets into the prefixed
+    // output: the prefix is written at line starts only, so prefixing the bytes before
+    // a cut gives exactly the bytes the whole buffer has before it.
+    let cuts: Vec<(usize, super::diffcore_rename::Warnings)> = rename_warn
+        .borrow()
+        .per_commit
+        .iter()
+        .filter(|(_, w)| w.needed_rename_limit != 0 || w.degraded_cc_to_c)
+        .map(|&(at, w)| {
+            let spans: Vec<(usize, usize)> =
+                no_prefix.borrow().iter().filter(|(s, _)| *s < at).map(|&(s, e)| (s, e.min(at))).collect();
+            (apply_line_prefix_except(out[..at].to_vec(), &line_prefix, &spans).len(), w)
+        })
+        .collect();
     let out = apply_line_prefix_except(out, &line_prefix, &no_prefix.borrow());
     // `diff_result_code()` (diff.c): `01` when `--exit-code` saw changes, `02` when
     // `--check` found a whitespace error. The two are or-ed, but they never both
@@ -2690,8 +2704,22 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // reports through `check_failed` alone.
     let (has_changes, check_failed) = diff_status.get();
     let result_code = u8::from(exit_code && has_changes) | (u8::from(check_failed) << 1);
+    // One `cmd_log_walk()` for the whole walk reports once, at the end; under
+    // `no_walk` each pending commit's `diff_result_code()` reports right after it.
+    let cuts = if needs_walk { Vec::new() } else { cuts };
     let mut stdout = std::io::stdout().lock();
-    let rc = match stdout.write_all(&out).and_then(|()| stdout.flush()) {
+    let mut written = 0usize;
+    let mut write_through = |stdout: &mut std::io::StdoutLock<'_>| -> std::io::Result<()> {
+        for &(at, w) in &cuts {
+            stdout.write_all(&out[written..at])?;
+            stdout.flush()?;
+            written = at;
+            w.emit("diff.renameLimit");
+        }
+        stdout.write_all(&out[written..])?;
+        stdout.flush()
+    };
+    let rc = match write_through(&mut stdout) {
         Ok(()) => Ok(ExitCode::from(result_code)),
         // A downstream `| head` closing the pipe is not an error; git leaves by
         // way of SIGPIPE rather than returning a status of its own.
@@ -2703,15 +2731,10 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // `diff_result_code()` reports the rename limit the run would have needed, and
     // `diff_warn_rename_limit()` opens with `fflush(stdout)` — so the warnings land
     // after everything the command printed (diff.c:7038-7040, 7546-7548).
-    let warns = rename_warn.borrow();
     if needs_walk {
         // One `cmd_log_walk()` for the whole walk, so one report: whatever the last
         // commit's rename pass left in `rev.diffopt`.
-        warns.current.emit("diff.renameLimit");
-    } else {
-        for w in &warns.per_commit {
-            w.emit("diff.renameLimit");
-        }
+        rename_warn.borrow().current.emit("diff.renameLimit");
     }
     rc
 }
@@ -2963,8 +2986,9 @@ struct RenameWarnState {
     /// The live `rev.diffopt` fields.
     current: super::diffcore_rename::Warnings,
     /// Their value at the end of each rendered commit — one `diff_result_code()`
-    /// call apiece under `no_walk`.
-    per_commit: Vec<super::diffcore_rename::Warnings>,
+    /// call apiece under `no_walk` — with the length the output had then, which is
+    /// where that call's `fflush(stdout)` puts the report (diff.c:7020).
+    per_commit: Vec<(usize, super::diffcore_rename::Warnings)>,
 }
 
 struct DisplayOpts<'a> {
@@ -3213,7 +3237,7 @@ fn show_one(
                 // (builtin/log.c:745-754) — so each printed commit gets its own
                 // rename-limit report, off the shared `rev.diffopt`.
                 let cur = disp.rename_warn.borrow().current;
-                disp.rename_warn.borrow_mut().per_commit.push(cur);
+                disp.rename_warn.borrow_mut().per_commit.push((out.len(), cur));
                 break;
             }
             Kind::Tag => {

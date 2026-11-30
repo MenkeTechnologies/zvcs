@@ -984,6 +984,12 @@ pub(crate) struct RouteCtx<'a> {
     /// (revision.c:2690-2692), which is why `git diff-pairs -i` is an unknown switch
     /// while a routed `diff-tree -i -S<s>` folds case.
     pub pickaxe_icase: bool,
+    /// Where a routed caller collects what `diffcore_rename()` left for
+    /// `diff_warn_rename_limit()`, which it prints itself once its own standard output
+    /// is flushed (`diff_result_code()`, diff.c:7524-7528), or never, as
+    /// `print_commit_summary()` does. `None` prints the warnings here, as
+    /// `cmd_diff_pairs()` does (builtin/diff-pairs.c:198).
+    pub rename_warnings: Option<&'a std::cell::Cell<diffcore_rename::Warnings>>,
 }
 
 pub(crate) fn render_raw_stream(
@@ -1767,6 +1773,18 @@ pub(crate) fn render_raw_stream(
             opts.ws_error_highlight = v;
         }
     }
+    // `diff_setup_done()` (diff.c:5317-5318): with rename detection on, an unset `-l`
+    // takes `diff_rename_limit_default`, which `git_diff_basic_config()` sets from
+    // `diff.renameLimit` (diff.c:483-484). `cmd_diff_pairs()` and `cmd_diff_tree()`
+    // both load that callback (builtin/diff-pairs.c:59, builtin/diff-tree.c:127), and
+    // the default lives in a static, so the order against `repo_init_revisions()`
+    // does not matter here.
+    if opts.rename.detect_rename != 0 && opts.rename.rename_limit < 0 {
+        opts.rename.rename_limit = repo
+            .config_snapshot()
+            .integer("diff.renameLimit")
+            .unwrap_or(diffcore_rename::DEFAULT_RENAME_LIMIT);
+    }
     // The gitattributes stack and filter pipeline `userdiff_find_by_path()` and
     // `prep_temp_blob()` need, built once for the whole stream as git builds its
     // attribute check once and reuses it for every filespec. `--textconv` and
@@ -1996,7 +2014,17 @@ pub(crate) fn render_raw_stream(
         Err(code) => return Ok(code),
     }
     out.flush()?;
-    warnings.emit("diff.renameLimit");
+    match route.rename_warnings {
+        // `cmd_diff_tree()`'s `--stdin` loop keeps the largest `needed_rename_limit`
+        // and any `degraded_cc_to_c` over every diff it ran (builtin/diff-tree.c:225-232).
+        Some(sink) => {
+            let mut kept = sink.get();
+            kept.needed_rename_limit = kept.needed_rename_limit.max(warnings.needed_rename_limit);
+            kept.degraded_cc_to_c |= warnings.degraded_cc_to_c;
+            sink.set(kept);
+        }
+        None => warnings.emit("diff.renameLimit"),
+    }
 
     // `diff_result_code()`: bit 0 is `--exit-code` with changes, bit 1 is `--check`
     // having reported something. They are independent, so `--check --exit-code` on a

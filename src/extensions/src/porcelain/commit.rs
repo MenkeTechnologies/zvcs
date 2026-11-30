@@ -3180,10 +3180,17 @@ pub fn commit(args: &[String]) -> Result<ExitCode> {
     // `-r` is `log_tree_diff()`'s recursion, without which a change under `src/`
     // would be charged to the `src` tree object; the operands are the two trees
     // rather than the two commits so that `diff-tree` prints no commit-id header.
+    //
+    // The rename limit is `diff_rename_limit_default` untouched: `git_status_config()`
+    // keeps `diff.renameLimit` for `s->rename_limit` and returns before
+    // `git_diff_ui_config()` (builtin/commit.c:1516-1520), so `git commit` never hands
+    // it to `git_diff_basic_config()` (diff.c:483-484), and `diff_setup_done()` fills
+    // the summary's `-l` with the built-in 1000 (diff.c:58, :5317-5318).
     let left = parent_tree_id.unwrap_or_else(|| gix::ObjectId::empty_tree(hash));
-    super::diff_tree::diff_tree(&[
+    super::diff_tree::commit_summary(&[
         "-r".to_string(),
         "-M".to_string(),
+        format!("-l{}", super::diffcore_rename::DEFAULT_RENAME_LIMIT),
         "--shortstat".to_string(),
         "--summary".to_string(),
         left.to_string(),

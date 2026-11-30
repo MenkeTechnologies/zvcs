@@ -1966,7 +1966,7 @@ fn print_summary(
     // stock's ` 3 insertions(+), 3 deletions(-)`. The gitlink hand-count that sat
     // beside it goes too: `diff-tree` sees a `Subproject commit <oid>` line the
     // way git does.
-    super::diff_tree::diff_tree(&[
+    super::diff_tree::commit_summary(&[
         "-r".to_string(),
         "-M".to_string(),
         "--shortstat".to_string(),

@@ -2764,7 +2764,7 @@ fn print_diffstat(repo: &gix::Repository, old_tree: ObjectId, new_tree: ObjectId
             crate::unpack_sparse::path_in_sparse_checkout(repo);
         }
     }
-    super::diff_tree::diff_tree(&[
+    super::diff_tree::commit_summary(&[
         "-r".to_string(),
         "-M".to_string(),
         "--shortstat".to_string(),

@@ -6294,13 +6294,19 @@ fn collect(
         }
         let opts = dcr::Options {
             detect_rename: dcr::DETECT_RENAME,
-            rename_limit: dcr::DEFAULT_RENAME_LIMIT,
+            // `diff_setup_done()` (diff.c:5317-5318) fills the unset `-l` from
+            // `diff_rename_limit_default`, which `git_merge_config()` reaches through
+            // `git_diff_ui_config()` (builtin/merge.c:740, diff.c:483-484).
+            rename_limit: repo
+                .config_snapshot()
+                .integer("diff.renameLimit")
+                .unwrap_or(dcr::DEFAULT_RENAME_LIMIT),
             hash_kind: repo.object_hash(),
             ..Default::default()
         };
-        // The warnings `diff_warn_rename_limit()` would print go to stderr from
-        // `diff_flush()`, which this diffstat does not reach; the limit is the
-        // default one and the shapes here are far below it.
+        // `finish()` ends in `diff_flush()` with no `diff_result_code()` after it
+        // (builtin/merge.c:531-533), so a limit that cuts the rename pass short
+        // prints no `diff_warn_rename_limit()` warning.
         let _ = dcr::run(&mut q, &opts, &mut dcr::OdbContent { repo });
         dcr::resolve_rename_copy(&mut q);
         let mut map = HashMap::new();

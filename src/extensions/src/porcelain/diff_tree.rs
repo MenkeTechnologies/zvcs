@@ -418,6 +418,10 @@ struct Opts {
     /// The object flags the command-line operands left (see [`pend_marked_operand`]),
     /// read by `get_revision_mark()` when a commit header is shown.
     rev_flags: std::rc::Rc<HashMap<ObjectId, u32>>,
+    /// What every routed `diffcore_rename()` left for `diff_warn_rename_limit()`, shared
+    /// by the clones a combined diff makes; `diff_result_code()` reports it once the
+    /// output is flushed.
+    rename_warnings: std::rc::Rc<std::cell::Cell<super::diffcore_rename::Warnings>>,
 }
 
 /// One file-level change, in the form the raw/name output needs.
@@ -438,6 +442,19 @@ struct Change {
 
 /// `git diff-tree` — see the module documentation for the covered surface.
 pub fn diff_tree(args: &[String]) -> Result<ExitCode> {
+    run(args, true)
+}
+
+/// The diff half of `print_commit_summary()` (sequencer.c:1464-1491) for `commit`,
+/// `cherry-pick` and `revert`: `log_tree_commit()` with no `diff_result_code()` after
+/// it, so whatever `diffcore_rename()` left for `diff_warn_rename_limit()` is never
+/// printed.
+pub(crate) fn commit_summary(args: &[String]) -> Result<ExitCode> {
+    run(args, false)
+}
+
+/// `cmd_diff_tree()`; `warn_rename_limit` is whether it ends in `diff_result_code()`.
+fn run(args: &[String], warn_rename_limit: bool) -> Result<ExitCode> {
     // Dispatch passes the subcommand itself at index 0.
     let args = match args.first().map(String::as_str) {
         Some("diff-tree") => &args[1..],
@@ -491,6 +508,7 @@ pub fn diff_tree(args: &[String]) -> Result<ExitCode> {
         line_prefix: Vec::new(),
         pretty: None,
         rev_flags: std::rc::Rc::new(HashMap::new()),
+        rename_warnings: Default::default(),
     };
 
     // The first option git accepts but this port cannot honour. Kept until we know
@@ -1268,6 +1286,12 @@ pub fn diff_tree(args: &[String]) -> Result<ExitCode> {
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&out)?;
     stdout.flush()?;
+    // `diff_result_code()` (builtin/diff-tree.c:237) opens with
+    // `diff_warn_rename_limit("diff.renameLimit", ...)` (diff.c:7526-7528), whose
+    // `fflush(stdout)` puts the warnings after the diff.
+    if warn_rename_limit {
+        opts.rename_warnings.get().emit("diff.renameLimit");
+    }
 
     // `diff_result_code()` answers from `opt->flags.has_changes`, which the *whole*
     // `diffcore_std()` pipeline gets to clear — the pickaxe most of all. A routed run
@@ -3309,6 +3333,7 @@ fn render_all(
                 // (builtin/diff-tree.c:133-134).
                 index_read: true,
                 log_header,
+                rename_warnings: Some(&opts.rename_warnings),
             },
         )?;
         return Ok(status.code());

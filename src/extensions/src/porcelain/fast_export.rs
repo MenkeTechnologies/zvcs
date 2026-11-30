@@ -103,16 +103,25 @@
 //! * `--anonymize` with `--no-data`, `--show-original-ids`, or a gitlink entry —
 //!   `original-oid` keeps git's real id, and hash-named object refs (`--no-data`
 //!   blobs, gitlinks) use git's `anonymize_oid` sequential fake ids
-//! * `--signed-tags=(verbatim|warn|warn-verbatim|warn-strip|strip|abort)`
-//! * `--tag-of-filtered-object=(abort|drop)`
-//! * `--signed-commits=(strip|warn-strip|abort)`, `--reencode=(no|abort)`; the
-//!   two `abort` modes reproduce git's `die()` message and exit 128, and all
-//!   modes are accepted at parse time since most commits trigger none of them
+//! * `--signed-tags=(verbatim|warn|warn-verbatim|warn-strip|strip|abort)`, applied
+//!   to the last line of the (possibly anonymized) message that opens a signature
+//!   block of any format, as `parse_signed_buffer()` finds it
+//! * `--tag-of-filtered-object=(abort|drop|rewrite)`, `rewrite` moving a tag of a
+//!   filtered commit to the ancestor the path limit kept (the same `rewrite_commit()`
+//!   walk the trailing `reset`s use), or deleting its ref when none survives
+//! * `--signed-commits=<mode>`: `verbatim`/`warn-verbatim` write each `gpgsig`
+//!   and `gpgsig-sha256` header as a `gpgsig <hash> <format>` data block,
+//!   `strip`/`warn-strip` drop them, and `abort` dies once the stanza's idents
+//!   are out, as `handle_commit` does
+//! * `--reencode=<mode>` on a commit with an `encoding` header: `yes` re-encodes
+//!   the message to UTF-8 and drops the header (keeping both when the conversion
+//!   fails), `no` writes an `encoding` line, `abort` dies before the stanza;
+//!   `--anonymize` replaces the message and so never consults the mode
 //! * `--anonymize`, and `--anonymize-map=<from>[:<to>]` seeding it: the seed
 //!   table is consulted by every `anonymize_str()` caller — path and ref
 //!   components, idents, object ids and tag messages — ahead of that caller.s own
 //!   table, and a hit never advances the generated `<prefix><n>` counter
-//! * rev-list limiting: `--max-count=<n>`, `--skip=<n>`, `--no-merges`,
+//! * rev-list limiting: `--max-count[=]<n>`, `-n[ ]<n>`, `-<n>`, `--skip[=]<n>`, `--no-merges`,
 //!   `--merges`, `--first-parent`, `--topo-order`, `--date-order`, `--reverse`
 //! * `--ancestry-path` (without a pathspec) — git's `limit_to_ancestry` over the
 //!   walked list, keeping only the commits that descend from a bottom commit
@@ -147,12 +156,6 @@
 //!
 //! ### Honest limitations (bailed on with a precise message, never silently ignored)
 //!
-//! * `--signed-commits=(verbatim|warn-verbatim)` on a signed commit — emitting
-//!   `gpgsig` stanzas requires the experimental signed-commit stream extension.
-//! * `--reencode=yes` on a commit carrying an `encoding` header — needs iconv;
-//!   no re-encoding substrate is vendored.
-//! * `--tag-of-filtered-object=rewrite` on a filtered tag — needs rev-list
-//!   parent rewriting.
 //! * `--ancestry-path` together with a pathspec — the option also clears
 //!   `revs->simplify_history`, and the path limit here implements git's default
 //!   simplification rather than the full-history one that leaves a TREESAME merge
@@ -421,6 +424,7 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
     let mut negate = false;
     let mut use_reflog = false;
     let mut reflog_negated = false;
+    let mut read_from_stdin = false;
 
     // rev-list limiting.
     let mut order = Order::Topo;
@@ -437,7 +441,8 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
     let mut leftover = false;
     let mut anonymize_map: Vec<String> = Vec::new();
     // (path, if_exists): --import-marks dies on a missing file, --import-marks-if-exists is silent.
-    let mut import_marks: Option<(String, bool)> = None;
+    let mut import_filename: Option<String> = None;
+    let mut import_filename_if_exists: Option<String> = None;
     let mut refspecs: Vec<String> = Vec::new();
     let mut pathspecs: Vec<String> = Vec::new();
 
@@ -513,15 +518,23 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
                 opts.export_marks = Some(option_value(args, &mut ai, glued, "export-marks")?);
             }
             "--import-marks" => {
-                import_marks = Some((option_value(args, &mut ai, glued, "import-marks")?, false));
+                import_filename = Some(option_value(args, &mut ai, glued, "import-marks")?);
             }
             "--import-marks-if-exists" => {
-                let v = option_value(args, &mut ai, glued, "import-marks-if-exists")?;
-                import_marks = Some((v, true));
+                import_filename_if_exists =
+                    Some(option_value(args, &mut ai, glued, "import-marks-if-exists")?);
             }
             "--refspec" => refspecs.push(option_value(args, &mut ai, glued, "refspec")?),
             "--anonymize-map" => {
-                anonymize_map.push(option_value(args, &mut ai, glued, "anonymize-map")?);
+                let v = option_value(args, &mut ai, glued, "anonymize-map")?;
+                // `parse_opt_anonymize_map()` (fast-export.c:1292-1302) is the
+                // option's callback, so an empty side is refused while the options
+                // are parsed: its `error()` alone, exit 129.
+                let (key, value) = v.split_once(':').unwrap_or((v.as_str(), v.as_str()));
+                if key.is_empty() || value.is_empty() {
+                    return Ok(usage_error("--anonymize-map token cannot be empty"));
+                }
+                anonymize_map.push(v);
             }
             // git's `parse_opt_sign_mode` names the failing option through
             // `opt->long_name`, so the two sign-mode options share one message
@@ -632,6 +645,52 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
                 reflog_negated = negate;
             }
             "--not" => negate = !negate,
+            // `setup_revisions()` (revision.c:3088-3098) and
+            // `read_revisions_from_stdin()` (revision.c:2975-3021): one revision or
+            // pseudo-option per line up to an empty line or EOF, with a `--not` of
+            // its own that does not reach the command line, and after a `--` line
+            // every remaining line a pathspec.
+            "--stdin" => {
+                if read_from_stdin {
+                    return Ok(fatal("--stdin given twice?"));
+                }
+                read_from_stdin = true;
+                let mut input = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut input)?;
+                let mut lines = input.lines();
+                let mut stdin_negate = false;
+                let mut seen_end_of_options = false;
+                while let Some(line) = lines.next() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let line = line.to_str_lossy();
+                    if line == "--" {
+                        pathspecs.extend(lines.by_ref().map(|l| l.to_str_lossy().into_owned()));
+                        break;
+                    }
+                    if !seen_end_of_options && line.starts_with('-') {
+                        match &*line {
+                            "--end-of-options" => seen_end_of_options = true,
+                            "--all" => sel.args.push(CmdArg::Refs(RefKind::All, stdin_negate)),
+                            "--branches" => sel.args.push(CmdArg::Refs(RefKind::Branches, stdin_negate)),
+                            "--tags" => sel.args.push(CmdArg::Refs(RefKind::Tags, stdin_negate)),
+                            "--remotes" => sel.args.push(CmdArg::Refs(RefKind::Remotes, stdin_negate)),
+                            "--not" => stdin_negate = !stdin_negate,
+                            _ => return Ok(fatal(&format!("invalid option '{line}' in --stdin mode"))),
+                        }
+                        continue;
+                    }
+                    match add_rev_token(&repo, &line, stdin_negate, &mut sel) {
+                        Ok(()) => {}
+                        Err(Some(message)) => {
+                            eprint!("{message}");
+                            return Ok(ExitCode::from(128));
+                        }
+                        Err(None) => return Ok(fatal(&format!("bad revision '{line}'"))),
+                    }
+                }
+            }
 
             // ---- rev-list ordering and limiting ----
             "--topo-order" => order = Order::Topo,
@@ -663,6 +722,39 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
                 let v = &s["--skip=".len()..];
                 match parse_signed_int(v) {
                     Some(n) => skip = if n < 0 { 0 } else { n as usize },
+                    None => return Ok(fatal(&format!("'{v}': not an integer"))),
+                }
+            }
+            // The forms `handle_revision_opt()` takes besides the stuck long ones
+            // (revision.c:2373-2410): `parse_long_opt()`'s separate `--max-count <n>`
+            // and `--skip <n>`, which die when no word follows (diff.c:5374-5375),
+            // `-<digits>` like head(1), `-n <n>`, whose missing value is an `error()`
+            // that `setup_revisions()` turns into exit 128, and the stuck `-n<n>`.
+            "--max-count" | "--skip" | "-n" => {
+                let Some(v) = rest.get(i).copied() else {
+                    return Ok(if s == "-n" {
+                        eprintln!("error: -n requires an argument");
+                        ExitCode::from(128)
+                    } else {
+                        fatal(&format!("Option '{s}' requires a value"))
+                    });
+                };
+                i += 1;
+                let Some(n) = parse_signed_int(v) else {
+                    return Ok(fatal(&format!("'{v}': not an integer")));
+                };
+                if s == "--skip" {
+                    skip = if n < 0 { 0 } else { n as usize };
+                } else {
+                    max_count = if n < 0 { None } else { Some(n as usize) };
+                }
+            }
+            _ if (s.len() > 1 && s.as_bytes()[1].is_ascii_digit() && s.starts_with('-'))
+                || (s.starts_with("-n") && s.len() > 2) =>
+            {
+                let v = if s.starts_with("-n") { &s[2..] } else { &s[1..] };
+                match parse_signed_int(v) {
+                    Some(n) => max_count = if n < 0 { None } else { Some(n as usize) },
                     None => return Ok(fatal(&format!("'{v}': not an integer"))),
                 }
             }
@@ -722,6 +814,13 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
         }
     }
 
+    // `diff_setup_done()` (diff.c:5267-5268), which `setup_revisions()` runs once
+    // the sweep is over: `--find-copies-harder` turns copy detection on by itself,
+    // whatever `-M`/`--no-renames` said before or after it.
+    if opts.rename.find_copies_harder {
+        opts.rename.detect_rename = diffcore_rename::DETECT_COPY;
+    }
+
     // ---- Stage 3: leftover arguments. ----
     if leftover {
         return Ok(usage_exit());
@@ -741,6 +840,28 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
     // never re-emitted, and the id counter continues past the highest imported
     // mark. `--import-marks` dies on a missing file; `--import-marks-if-exists`
     // treats a missing file as empty.
+    // cmd_fast_export() (fast-export.c:1400-1408) has printed `feature done` by
+    // the time it refuses the two options together.
+    if import_filename.is_some() && import_filename_if_exists.is_some() {
+        let prefix: &[u8] = if opts.use_done { b"feature done\n" } else { b"" };
+        return Ok(die_midstream(
+            prefix,
+            &Fatal(
+                "options '--import-marks' and '--import-marks-if-exists' cannot be used together"
+                    .to_string(),
+            ),
+        ));
+    }
+    let import_marks: Option<(String, bool)> = match (import_filename, import_filename_if_exists) {
+        (Some(path), _) => Some((path, false)),
+        (None, Some(path)) => Some((path, true)),
+        (None, None) => None,
+    };
+    // `if (import_filename && revs.prune_data.nr) full_tree = 1;` (fast-export.c:1411-1412):
+    // only the plain `--import-marks`, not the `-if-exists` form.
+    if matches!(import_marks, Some((_, false))) && !pathspecs.is_empty() {
+        opts.full_tree = true;
+    }
     let mut imported_marks: Vec<(u32, ObjectId)> = Vec::new();
     let mut imported_max: u32 = 0;
     if let Some((path, if_exists)) = &import_marks {
@@ -850,25 +971,23 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
     // else       { keylen = strlen(arg); value = arg; }
     // if (!keylen || !*value)
     //         return error(_("--anonymize-map token cannot be empty"));
-    // anonymize_str(map, anonymize_seed, arg, keylen, (void *)value);
+    // add_anonymized_entry(map, memhash(arg, keylen), arg, keylen,
+    //                      xstrdup(value));
     // ```
     //
-    // (`builtin/fast-export.c:1142-1154`.) With no `:<to>` the token maps to
+    // (`builtin/fast-export.c:1292-1305`.) With no `:<to>` the token maps to
     // itself, which is how `--anonymize-map=README.md` keeps that one path
-    // readable in an otherwise anonymised stream. The seed goes through
-    // `anonymize_str` on the seed table itself, so a token named twice keeps its
-    // first mapping.
+    // readable in an otherwise anonymised stream. `add_anonymized_entry()`
+    // (fast-export.c:149-170) puts the entry with `hashmap_put_entry()`, which
+    // replaces an equal key, so a token named twice keeps its last mapping; the
+    // callback has already refused an empty side.
     let mut seeds: HashMap<BString, BString> = HashMap::new();
     for spec in &anonymize_map {
         let (key, value) = match spec.split_once(':') {
             Some((k, v)) => (k, v),
             None => (spec.as_str(), spec.as_str()),
         };
-        if key.is_empty() || value.is_empty() {
-            eprintln!("error: --anonymize-map token cannot be empty");
-            return Ok(usage_exit());
-        }
-        seeds.entry(BString::from(key)).or_insert_with(|| BString::from(value));
+        seeds.insert(BString::from(key), BString::from(value));
     }
 
     // ---- `--refspec`: rename exported refs through push-style refspecs. ----
@@ -1334,13 +1453,16 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
     // A cmdline ref that never appeared as a commit label still has to be
     // pointed somewhere, so git emits a `reset` for it: at the mark of the
     // commit it names, or at the null oid when that commit was not exported.
-    // The list is sorted by ref name and walked backwards.
+    // The list is sorted by ref name and walked backwards. `get_tags_and_duplicates()`
+    // files each name after `--refspec` has rewritten it (fast-export.c:1074-1081,
+    // 1111), so it is the rewritten name that `string_list_sort_u()` orders and
+    // deduplicates (fast-export.c:1119).
     let mut trailing: Vec<(BString, ObjectId)> = commit_refs
         .into_iter()
         .filter(|(name, _)| !st.labels.contains(name))
         .collect();
-    trailing.sort();
-    trailing.dedup();
+    trailing.sort_by_cached_key(|(name, commit_id)| (apply_refspec(&opts.refspecs, name.as_bstr()), *commit_id));
+    trailing.dedup_by_key(|(name, _)| apply_refspec(&opts.refspecs, name.as_bstr()));
     for (name, commit_id) in trailing.iter().rev() {
         let printed = st.anon_refname(&opts, name.as_bstr());
         // Under a pathspec the ref's own commit may have been pruned; git points
@@ -1392,7 +1514,7 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
     // twice, and `--tags --all` emits the two selectors' tags in their own
     // command-line order rather than by name.
     for (name, tag_id) in tag_refs.iter().rev() {
-        if let Some(f) = emit_tag(&repo, name.as_bstr(), *tag_id, &opts, &mut st)? {
+        if let Some(f) = emit_tag(&repo, name.as_bstr(), *tag_id, &opts, &mut st, &simpl)? {
             return Ok(die_midstream(&st.out, &f));
         }
     }
@@ -1417,6 +1539,24 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
         }
     }
 
+    // `if (export_filename && lastimportid != last_idnum) export_marks(...)`
+    // (fast-export.c:1433-1434): the file is written, empty if no commit was
+    // marked, whenever this run handed out any mark at all, and before the `done`
+    // trailer, so a file that cannot be opened dies without it.
+    if let Some(path) = &opts.export_marks {
+        if st.last_mark != imported_max {
+            if let Err(e) = std::fs::write(path, export_marks(&st.decorated)) {
+                return Ok(die_midstream(
+                    &st.out,
+                    &Fatal(format!(
+                        "unable to open marks file {path} for writing.: {}",
+                        crate::external::strerror(&e)
+                    )),
+                ));
+            }
+        }
+    }
+
     if opts.use_done {
         st.out.extend_from_slice(b"done\n");
     }
@@ -1424,13 +1564,6 @@ pub fn fast_export(args: &[String]) -> Result<ExitCode> {
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&st.out)?;
     stdout.flush()?;
-
-    if let Some(path) = &opts.export_marks {
-        let lines = export_marks(&st.decorated);
-        if !lines.is_empty() {
-            std::fs::write(path, lines)?;
-        }
-    }
 
     Ok(ExitCode::SUCCESS)
 }
@@ -2322,7 +2455,7 @@ fn diff_matches(
     new: ObjectId,
     specs: &super::log::PathspecMatcher,
 ) -> Result<bool> {
-    let changes = collect(repo, old, Some(new))?;
+    let changes = collect(repo, old, Some(new), false)?;
     Ok(changes.iter().any(|c| specs.matches(c.path.as_bstr())))
 }
 
@@ -2775,41 +2908,11 @@ fn emit_commit(
         None => info.parent_ids.iter().copied().collect(),
     };
 
-    // `--reencode` only has anything to decide when the commit declares its own
-    // encoding. `no` keeps the header as-is, which is what this port does; the
-    // other modes either die (`abort`) or need iconv (`yes`).
-    if let Some(encoding) = header_value(headers, b"encoding") {
-        match opts.reencode {
-            ReencodeMode::No => {}
-            ReencodeMode::Abort => {
-                let encoding = encoding.to_str_lossy();
-                return Ok(Some(Fatal(format!(
-                    "encountered commit-specific encoding {encoding} in commit {id}; \
-                     use --reencode=[yes|no] to handle it"
-                ))));
-            }
-            ReencodeMode::Yes => bail!("--reencode=yes is not supported (no iconv substrate)"),
-        }
-    }
-    // Likewise for `--signed-commits`: `strip`/`warn-strip` are what dropping the
-    // header achieves, `abort` dies, and the rest need the gpgsig stream extension.
-    if header_value(headers, b"gpgsig").is_some() {
-        match opts.signed_commits {
-            SignedMode::Strip => {}
-            SignedMode::WarnStrip => {
-                eprintln!("warning: stripping signature from commit {id}");
-            }
-            SignedMode::Abort => {
-                return Ok(Some(Fatal(format!(
-                    "encountered signed commit {id}; use --signed-commits=<mode> to handle it"
-                ))));
-            }
-            SignedMode::Verbatim | SignedMode::WarnVerbatim => bail!(
-                "--signed-commits=(verbatim|warn-verbatim) is not supported \
-                 (commit {id} carries a signature)"
-            ),
-        }
-    }
+    // `handle_commit` (fast-export.c:716-730) reads the `encoding` header from the
+    // lines after `committer`, then the `gpgsig`/`gpgsig-sha256` signatures from
+    // the lines after that, so both are looked up as it does. What to do with them
+    // is decided below, in the order git writes the stanza.
+    let (encoding, signatures) = commit_encoding_and_signatures(headers);
 
     // git's `handle_commit` picks the diff base from one condition:
     //
@@ -2837,7 +2940,7 @@ fn emit_commit(
             _ => None,
         }
     };
-    let mut changes = collect(repo, base, Some(tree))?;
+    let mut changes = collect(repo, base, Some(tree), opts.rename.find_copies_harder)?;
     // Under a pathspec, `show_filemodify` only emits — and only exports blobs for
     // — changes matching it, exactly as git's diff is pathspec-limited.
     if let Some(specs) = specs {
@@ -2863,6 +2966,32 @@ fn emit_commit(
 
     let mark = st.next_mark(id);
     st.mark_is_commit();
+
+    // `printf("data %u\n%s", strlen(message), message)`: the body is a C string,
+    // so it ends at its first NUL.
+    let message = message.split(|b| *b == 0).next().unwrap_or_default();
+    // fast-export.c:772-790: an anonymized stream replaces the message outright;
+    // otherwise a commit that declares its own encoding is re-encoded to UTF-8
+    // (`reencode_string()`, which hands back NULL when iconv cannot convert it and
+    // so leaves the message and its `encoding` header as they were), kept, or
+    // refused before anything of its stanza is printed.
+    let reencoded: Option<Vec<u8>> = if opts.anonymize {
+        Some(st.anon.message())
+    } else if let Some(encoding) = encoding {
+        match opts.reencode {
+            ReencodeMode::Yes => super::mailinfo::reencode(message, &encoding.to_str_lossy(), "UTF-8"),
+            ReencodeMode::No => None,
+            ReencodeMode::Abort => {
+                let encoding = encoding.to_str_lossy();
+                return Ok(Some(Fatal(format!(
+                    "encountered commit-specific encoding {encoding} in commit {id}; \
+                     use --reencode=[yes|no] to handle it"
+                ))));
+            }
+        }
+    } else {
+        None
+    };
 
     if parents.is_empty() {
         st.out.extend_from_slice(b"reset ");
@@ -2891,14 +3020,51 @@ fn emit_commit(
     st.out.push(b'\n');
     st.out.extend_from_slice(&committer);
     st.out.push(b'\n');
-    let message: Vec<u8> = if opts.anonymize {
-        st.anon.message()
-    } else {
-        message.to_vec()
-    };
+    // fast-export.c:802-832: the signatures come after the idents, so an `abort`
+    // dies with the stanza's head already written.
+    if !signatures.is_empty() {
+        match opts.signed_commits {
+            SignedMode::WarnVerbatim | SignedMode::Verbatim => {
+                if opts.signed_commits == SignedMode::WarnVerbatim {
+                    eprintln!(
+                        "warning: exporting {} signature(s) for commit {id}",
+                        signatures.len()
+                    );
+                }
+                // `print_signature()` (fast-export.c:651-661).
+                for (signature, hash) in &signatures {
+                    st.out.extend_from_slice(
+                        format!(
+                            "gpgsig {hash} {}\ndata {}\n",
+                            signature_format(signature),
+                            signature.len()
+                        )
+                        .as_bytes(),
+                    );
+                    st.out.extend_from_slice(signature);
+                    st.out.push(b'\n');
+                }
+            }
+            SignedMode::WarnStrip => {
+                eprintln!("warning: stripping signature(s) from commit {id}");
+            }
+            SignedMode::Strip => {}
+            SignedMode::Abort => {
+                return Ok(Some(Fatal(format!(
+                    "encountered signed commit {id}; use --signed-commits=<mode> to handle it"
+                ))));
+            }
+        }
+    }
+    if let (None, Some(encoding)) = (&reencoded, encoding) {
+        st.out.extend_from_slice(b"encoding ");
+        st.out.extend_from_slice(encoding);
+        st.out.push(b'\n');
+    }
+    let message: &[u8] = reencoded.as_deref().unwrap_or(message);
     st.out
         .extend_from_slice(format!("data {}\n", message.len()).as_bytes());
-    st.out.extend_from_slice(&message);
+    st.out.extend_from_slice(message);
 
     // Parents that were not exported are skipped entirely, unless
     // `--reference-excluded-parents` asks git to name them by raw object id; the
@@ -2981,6 +3147,7 @@ fn emit_tag(
     tag_id: ObjectId,
     opts: &Opts,
     st: &mut State,
+    simpl: &HashMap<ObjectId, Simpl>,
 ) -> Result<Option<Fatal>> {
     use gix::object::Kind;
 
@@ -3030,14 +3197,31 @@ fn emit_tag(
         return Ok(None);
     }
 
-    // git anonymizes the message straight off the object, before the signature
-    // block is looked at, so the anonymization table is keyed on the message as
-    // stored — not on whatever `--signed-tags=strip` leaves of it.
-    let original_message = message;
+    // `message_size = strlen(message)` (fast-export.c:914-918): the message is a
+    // C string, so it ends at its first NUL, and an object without a blank line
+    // has none at all.
+    let has_message = find_sub(&data, b"\n\n").is_some();
+    message = message.split(|b| *b == 0).next().unwrap_or_default();
 
-    // git looks for the signature block and applies --signed-tags to it
-    // (fast-export.c:945-974), before the filtered-object check below.
-    if let Some(pos) = find_sub(message, b"\n-----BEGIN PGP SIGNATURE-----\n") {
+    // fast-export.c:919-942: the tagger, the name and the message are anonymized
+    // before anything else is decided about the tag, so a tag dropped below has
+    // still taken its numbers from those tables.
+    let tagger: Option<Vec<u8>> = match header_line(headers, b"tagger") {
+        Some(line) => Some(st.anon_ident_line(opts, line)),
+        None if opts.fake_missing_tagger => Some(FAKE_TAGGER.as_bytes().to_vec()),
+        None => None,
+    };
+    let printed_name = st.anon_refname(opts, full_name);
+    let anonymized: Vec<u8>;
+    if opts.anonymize && has_message {
+        anonymized = st.anon.tag_message(message);
+        message = &anonymized;
+    }
+
+    // fast-export.c:944-974: `parse_signed_buffer()` finds the last line that
+    // opens a signature block of any format, in the message as it now stands.
+    let sig_offset = super::verify_tag::parse_signed_buffer(message);
+    if sig_offset < message.len() {
         match opts.signed_tags {
             SignedMode::Abort => {
                 return Ok(Some(Fatal(format!(
@@ -3048,9 +3232,9 @@ fn emit_tag(
             SignedMode::Verbatim => {}
             SignedMode::WarnStrip => {
                 eprintln!("warning: stripping signature from tag {tag_id}");
-                message = &message[..pos + 1];
+                message = &message[..sig_offset];
             }
-            SignedMode::Strip => message = &message[..pos + 1],
+            SignedMode::Strip => message = &message[..sig_offset],
         }
     }
 
@@ -3072,17 +3256,26 @@ fn emit_tag(
                     "cannot export nested tags unless --mark-tags is specified.".to_string(),
                 )));
             }
-            FilteredTagMode::Rewrite if tagged_kind == Kind::Commit => bail!(
-                "--tag-of-filtered-object=rewrite is not supported \
-                 (tag {tag_id} tags an unexported object)"
-            ),
+            // fast-export.c:992-1000: `rewrite_commit()` moves to the nearest
+            // ancestor the path limit kept; when the history was filtered away
+            // entirely the tag becomes a deletion of its ref.
+            FilteredTagMode::Rewrite if tagged_kind == Kind::Commit => match rewrite_one(tagged, simpl) {
+                Some(p) => st.marks.get(&p).copied(),
+                None => {
+                    st.out.extend_from_slice(b"reset ");
+                    st.out.extend_from_slice(&printed_name);
+                    st.out.extend_from_slice(
+                        format!("\nfrom {}\n\n", ObjectId::null(repo.object_hash())).as_bytes(),
+                    );
+                    return Ok(None);
+                }
+            },
             // `tagged->type is either OBJ_BLOB or OBJ_TAG`: the mark is looked up
             // again and is still absent, so the tag names the object by id.
             FilteredTagMode::Rewrite => None,
         },
     };
 
-    let printed_name = st.anon_refname(opts, full_name);
     // ```c
     // if (tagged->type == OBJ_TAG) {
     //         printf("reset %s\nfrom %s\n\n",
@@ -3117,26 +3310,13 @@ fn emit_tag(
         st.out
             .extend_from_slice(format!("original-oid {tag_id}\n").as_bytes());
     }
-    match header_line(headers, b"tagger") {
-        Some(line) => {
-            let line = st.anon_ident_line(opts, line);
-            st.out.extend_from_slice(&line);
-            st.out.push(b'\n');
-        }
-        None if opts.fake_missing_tagger => {
-            st.out.extend_from_slice(FAKE_TAGGER.as_bytes());
-            st.out.push(b'\n');
-        }
-        None => {}
+    if let Some(tagger) = tagger {
+        st.out.extend_from_slice(&tagger);
+        st.out.push(b'\n');
     }
-    let message: Vec<u8> = if opts.anonymize {
-        st.anon.tag_message(original_message)
-    } else {
-        message.to_vec()
-    };
     st.out
         .extend_from_slice(format!("data {}\n", message.len()).as_bytes());
-    st.out.extend_from_slice(&message);
+    st.out.extend_from_slice(message);
     st.out.push(b'\n');
     Ok(None)
 }
@@ -3173,6 +3353,71 @@ fn header_line<'a>(headers: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 /// Just the value part of a header line.
 fn header_value<'a>(headers: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     header_line(headers, name).map(|line| &line[name.len() + 1..])
+}
+
+/// The `encoding` header and the signatures `handle_commit` reads from a commit's
+/// header block (fast-export.c:716-730).
+///
+/// The cursor starts at the end of the `committer` line. `find_commit_header()`
+/// takes the first `encoding` among the header lines after it, and when there is
+/// one the cursor moves to the end of that line; `append_signatures_for_header()`
+/// (fast-export.c:663-681) then collects every `gpgsig` after the cursor, followed
+/// by every `gpgsig-sha256`, each with its continuation lines joined by `\n` and
+/// their leading space dropped (`find_commit_multiline_header()`,
+/// fast-export.c:627-650). The second element of each pair is the hash name
+/// `print_signature()` writes.
+fn commit_encoding_and_signatures(headers: &[u8]) -> (Option<&[u8]>, Vec<(BString, &'static str)>) {
+    let lines: Vec<&[u8]> = headers.split(|b| *b == b'\n').collect();
+    let is_header = |line: &[u8], key: &[u8]| {
+        line.len() > key.len() && line.starts_with(key) && line[key.len()] == b' '
+    };
+    // `find_header_mem()` stops at the blank line that ends the header block, and
+    // `headers` ends in a newline, so the split always yields that empty line last.
+    let block_end = |from: usize| lines[from..].iter().position(|l| l.is_empty()).map_or(lines.len(), |p| from + p);
+    let Some(author) = lines.iter().position(|l| is_header(l, b"author")) else {
+        return (None, Vec::new());
+    };
+    let Some(committer) = lines[author + 1..].iter().position(|l| is_header(l, b"committer")) else {
+        return (None, Vec::new());
+    };
+    let mut cursor = author + 1 + committer + 1;
+    let mut encoding = None;
+    if let Some(e) = lines[cursor..block_end(cursor)].iter().position(|l| is_header(l, b"encoding")) {
+        encoding = Some(&lines[cursor + e][b"encoding ".len()..]);
+        cursor += e + 1;
+    }
+    let mut signatures = Vec::new();
+    for (key, hash) in [(&b"gpgsig"[..], "sha1"), (&b"gpgsig-sha256"[..], "sha256")] {
+        let end = block_end(cursor);
+        let mut k = cursor;
+        while k < end {
+            let line = lines[k];
+            k += 1;
+            if !is_header(line, key) {
+                continue;
+            }
+            let mut value = BString::from(&line[key.len() + 1..]);
+            while k < end && lines[k].first() == Some(&b' ') {
+                value.push(b'\n');
+                value.extend_from_slice(&lines[k][1..]);
+                k += 1;
+            }
+            signatures.push((value, hash));
+        }
+    }
+    (encoding, signatures)
+}
+
+/// `get_signature_format()` (gpg-interface.c:147-151): the `gpg_format[]` name
+/// the armor header selects, or `unknown`.
+fn signature_format(signature: &[u8]) -> &'static str {
+    use crate::gitsig::SigFormat;
+    match crate::gitsig::format_by_sig(signature) {
+        Some(SigFormat::OpenPgp) => "openpgp",
+        Some(SigFormat::X509) => "x509",
+        Some(SigFormat::Ssh) => "ssh",
+        None => "unknown",
+    }
 }
 
 /// Index of the first occurrence of `needle` in `haystack`.
@@ -3248,9 +3493,10 @@ fn collect(
     repo: &gix::Repository,
     old: Option<ObjectId>,
     new: Option<ObjectId>,
+    find_copies_harder: bool,
 ) -> Result<Vec<Change>> {
     let mut out = Vec::new();
-    walk(repo, old, new, BStr::new(""), &mut out)?;
+    walk(repo, old, new, BStr::new(""), find_copies_harder, &mut out)?;
     Ok(out)
 }
 
@@ -3259,6 +3505,7 @@ fn walk(
     old: Option<ObjectId>,
     new: Option<ObjectId>,
     prefix: &BStr,
+    harder: bool,
     out: &mut Vec<Change>,
 ) -> Result<()> {
     let lhs = read_entries(repo, old)?;
@@ -3277,12 +3524,16 @@ fn walk(
                 let (a, b) = (&lhs[i], &rhs[j]);
                 i += 1;
                 j += 1;
-                if a.mode == b.mode && a.id == b.id {
+                // `ll_diff_tree_paths()` drops an entry both sides hold unchanged unless
+                // `flags.find_copies_harder` is set (tree-diff.c:517-533): then it is
+                // emitted as an unmodified pair, which is what lets `diffcore_rename()`
+                // take an untouched file as a copy source.
+                if a.mode == b.mode && a.id == b.id && !harder {
                     continue;
                 }
                 let path = join(prefix, a.name.as_bstr());
                 if a.mode.is_tree() {
-                    walk(repo, Some(a.id), Some(b.id), path.as_bstr(), out)?;
+                    walk(repo, Some(a.id), Some(b.id), path.as_bstr(), harder, out)?;
                 } else {
                     out.push(Change {
                         old: Some(side(a)),
@@ -3297,7 +3548,7 @@ fn walk(
                 i += 1;
                 let path = join(prefix, a.name.as_bstr());
                 if a.mode.is_tree() {
-                    walk(repo, Some(a.id), None, path.as_bstr(), out)?;
+                    walk(repo, Some(a.id), None, path.as_bstr(), harder, out)?;
                 } else {
                     out.push(Change {
                         old: Some(side(a)),
@@ -3312,7 +3563,7 @@ fn walk(
                 j += 1;
                 let path = join(prefix, b.name.as_bstr());
                 if b.mode.is_tree() {
-                    walk(repo, None, Some(b.id), path.as_bstr(), out)?;
+                    walk(repo, None, Some(b.id), path.as_bstr(), harder, out)?;
                 } else {
                     out.push(Change {
                         old: None,

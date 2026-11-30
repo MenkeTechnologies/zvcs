@@ -1363,7 +1363,10 @@ fn run(args: &[String]) -> Result<ExitCode> {
             // callback has printed its own lines and carries no message to report.
             let silent = e.is::<crate::fatal::Silent>();
             if !silent {
-                eprintln!("fatal: {e}");
+                // `die_message_routine` is `vreportf()`, which shows control
+                // characters as `?` (usage.c:12-38); the crash report gets the
+                // message as `vsnprintf()` formatted it.
+                crate::fatal::write_report("fatal: ", &e.to_string());
                 imp.write_crash_report(&e.to_string());
             }
             let _ = imp.end_packfile();
@@ -1569,6 +1572,9 @@ impl Input {
     fn raw_line(&mut self) -> Result<Option<Vec<u8>>> {
         let mut buf = Vec::new();
         if self.stdin.read_until(b'\n', &mut buf)? == 0 {
+            // `strbuf_getline_lf()` empties `command_buf` when it hits EOF, so a
+            // die that quotes it after the stream ran out quotes an empty line.
+            COMMAND_BUF.with(|b| b.borrow_mut().clear());
             return Ok(None);
         }
         if buf.last() == Some(&b'\n') {
@@ -1611,17 +1617,15 @@ impl Input {
     ///
     /// (`parse_data()`, builtin/fast-import.c:1950-1957.) The count git reports
     /// is what is *still* missing when the stream ends, not the whole request:
-    /// `data 5` over a four-byte tail is `EOF in data (1 bytes remaining)`.
+    /// `data 5` over a four-byte tail is `EOF in data (1 bytes remaining)`. The
+    /// buffer grows with what arrives, as `strbuf_fread()` and `stream_blob()`
+    /// read it, so a count no stream can satisfy (`strtoumax()` saturates at
+    /// `UINTMAX_MAX`) ends in that message rather than in one huge allocation.
     fn exact(&mut self, n: usize) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; n];
-        let mut got = 0usize;
-        while got < n {
-            match self.stdin.read(&mut buf[got..]) {
-                Ok(0) => crate::git_fatal!("EOF in data ({} bytes remaining)", n - got),
-                Ok(k) => got += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
+        let mut buf = Vec::new();
+        let got = (&mut self.stdin).take(n as u64).read_to_end(&mut buf)?;
+        if got < n {
+            crate::git_fatal!("EOF in data ({} bytes remaining)", n - got);
         }
         Ok(buf)
     }
@@ -2064,10 +2068,14 @@ impl Importer {
         out.push('\n');
 
         // `pack_report()`: the page size, then the two window settings as
-        // `prepare_repo_settings()` left them.
+        // `prepare_repo_settings()` left them (packfile.c:51-58). They are read
+        // from `repo->settings`, which stays zeroed until the first object lookup
+        // prepares it, so a run that never consulted the object database (a
+        // stream of resets, progress lines or nothing at all) reports 0 for both.
         // SAFETY: `sysconf` takes an int and returns a long; no pointers involved.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let (window_size, limit) = match crate::repo_settings::RepoSettings::load(&self.repo) {
+            _ if !self.pack.odb_prepared.get() => (0, 0),
             Ok(s) => (s.packed_git_window_size, s.packed_git_limit),
             Err(_) => (
                 crate::repo_settings::DEFAULT_PACKED_GIT_WINDOW_SIZE,
@@ -2214,8 +2222,8 @@ impl Importer {
 
     /// git's `die_nicely` path: a fatal error still writes the `--export-marks`
     /// file on the way out.
-    fn dump_marks_on_fatal(&self) {
-        let _ = self.export_marks();
+    fn dump_marks_on_fatal(&mut self) {
+        self.export_marks();
     }
 
     /// `end_packfile()`: close the pack the log has accumulated, and record its
@@ -2994,6 +3002,11 @@ impl Importer {
         if path.is_empty() {
             return tree_content_replace(&mut self.pools, root, oid, mode, None);
         }
+        // `if (!verify_path(path.buf, mode)) die(_("invalid path '%s'"), path.buf);`
+        // (fast-import.c:2490-2491): no empty, `.`, `..` or `.git` component.
+        if !super::apply::verify_path(&String::from_utf8_lossy(&path), mode) {
+            crate::git_fatal!("invalid path '{}'", String::from_utf8_lossy(&path));
+        }
         let mut g = Ctx { repo: &self.repo, pack: &mut self.pack, pools: &mut self.pools };
         tree_content_set(&mut g, root, &path, oid, mode, None)?;
         Ok(())
@@ -3035,6 +3048,10 @@ impl Importer {
         let subtree = leaf.tree.take();
         if dst.is_empty() {
             return tree_content_replace(g.pools, root, leaf.versions[1].oid, leaf.versions[1].mode, subtree);
+        }
+        // fast-import.c:2529-2530: the destination is checked as `M` checks its path.
+        if !super::apply::verify_path(&String::from_utf8_lossy(&dst), leaf.versions[1].mode) {
+            crate::git_fatal!("invalid path '{}'", String::from_utf8_lossy(&dst));
         }
         tree_content_set(&mut g, root, &dst, leaf.versions[1].oid, leaf.versions[1].mode, subtree)?;
         Ok(())
@@ -3283,9 +3300,16 @@ impl Importer {
     }
 
     /// Write a query response to `--cat-blob-fd`, or stdout when unset.
+    ///
+    /// `cat_blob_write()` (fast-import.c:3360-3364) and `cat_blob()`'s `writev`
+    /// (:3415-3416) both end a failed write with
+    /// `die_errno(_("write to frontend failed"))`.
     fn respond(&mut self, buf: &[u8]) -> Result<()> {
-        match self.opts.cat_blob_fd {
-            None => stdout_write(buf),
+        let written = match self.opts.cat_blob_fd {
+            None => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(buf).and_then(|()| out.flush())
+            }
             Some(fd) => {
                 // SAFETY: the caller promised `fd` is open for writing; the
                 // `ManuallyDrop` keeps the descriptor open for the next response
@@ -3293,12 +3317,10 @@ impl Importer {
                 use std::os::fd::FromRawFd;
                 let file = unsafe { std::fs::File::from_raw_fd(fd) };
                 let mut file = std::mem::ManuallyDrop::new(file);
-                file.write_all(buf)
-                    .with_context(|| format!("unable to write to --cat-blob-fd={fd}"))?;
-                file.flush()?;
-                Ok(())
+                file.write_all(buf).and_then(|()| file.flush())
             }
-        }
+        };
+        written.map_err(|e| crate::fatal::die(format!("write to frontend failed: {}", strerror(&e))))
     }
 
     // -- resolution ---------------------------------------------------------
@@ -3476,13 +3498,22 @@ impl Importer {
 
     /// `repo_get_oid()` for a commit-ish that is neither a branch of the
     /// stream nor a mark: a full hex id as it is, or any revision expression.
+    ///
+    /// `get_oid_basic()` asks `repo_settings_get_warn_ambiguous_refs()` about a
+    /// full hex id and about every name a ref resolved (object-name.c:688-692,
+    /// 752), and that prepares the repository settings (repo-settings.c:180-182),
+    /// so a name that resolves leaves them prepared even when no object is read.
     fn get_oid(&self, text: &str) -> Option<ObjectId> {
-        if text.len() == self.repo.object_hash().len_in_hex() {
-            if let Ok(id) = ObjectId::from_hex(text.as_bytes()) {
-                return Some(id);
-            }
+        let id = if text.len() == self.repo.object_hash().len_in_hex() {
+            ObjectId::from_hex(text.as_bytes()).ok()
+        } else {
+            None
+        };
+        let id = id.or_else(|| self.repo.rev_parse_single(text).ok().map(|id| id.detach()));
+        if id.is_some() {
+            self.pack.odb_prepared.set(true);
         }
-        self.repo.rev_parse_single(text).ok().map(|id| id.detach())
+        id
     }
 
     /// Resolve a `<commit-ish>`: a mark, a branch, or any revision expression.
@@ -3522,16 +3553,8 @@ impl Importer {
                 .head
                 .ok_or_else(|| anyhow!("Branch {text} has no commits"));
         }
-        if text.len() == self.repo.object_hash().len_in_hex() {
-            if let Ok(id) = ObjectId::from_hex(text.as_bytes()) {
-                return Ok(id);
-            }
-        }
-        Ok(self
-            .repo
-            .rev_parse_single(text.as_str())
-            .map_err(|_| anyhow!("invalid ref name or SHA1 expression: {text}"))?
-            .detach())
+        self.get_oid(&text)
+            .ok_or_else(|| anyhow!("invalid ref name or SHA1 expression: {text}"))
     }
 
     /// Resolve an `M`/`N`/`cat-blob`/`ls` dataref: a mark or a full hex id only.
@@ -3731,28 +3754,51 @@ impl Importer {
         };
     }
 
-    /// `dump_marks()`: write out the mark table, ascending by mark number.
+    /// `dump_marks()` (builtin/fast-import.c:1769-1804): write out the mark
+    /// table, ascending by mark number, through `<file>.lock`.
     ///
     /// It declines while an import file is named but no marks file has been
     /// read yet, so a run that died before loading it does not overwrite the
-    /// export with a half-populated table.
-    fn export_marks(&self) -> Result<()> {
+    /// export with a half-populated table. Every failure is an `error()` that
+    /// sets `failure` and leaves the run going, so it ends with exit 1.
+    fn export_marks(&mut self) {
         if self.opts.import_marks.is_some() && !self.opts.import_marks_done {
-            return Ok(());
+            return;
         }
-        let Some(full) = &self.opts.export_marks else {
-            return Ok(());
+        let Some(full) = self.opts.export_marks.clone() else {
+            return;
         };
-        if let Some(parent) = full.parent() {
-            std::fs::create_dir_all(parent).ok();
+        let shown = self.opts.export_marks_shown.clone();
+        if let Err(e) = crate::path::safe_create_leading_directories(&full.to_string_lossy()) {
+            eprintln!("error: unable to create leading directories of {shown}: {}", strerror(&e.errno()));
+            self.failed = true;
+            return;
         }
+        let mut lock_path = full.clone().into_os_string();
+        lock_path.push(".lock");
+        let lock_path = std::path::PathBuf::from(lock_path);
+        let mut lock = match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("error: unable to write marks file {shown}: {}", strerror(&e));
+                self.failed = true;
+                return;
+            }
+        };
         let mut marks: Vec<_> = self.marks.iter().collect();
         marks.sort_by_key(|(m, _)| **m);
         let mut out = String::new();
         for (mark, id) in marks {
             out.push_str(&format!(":{mark} {id}\n"));
         }
-        std::fs::write(full, out).with_context(|| format!("cannot write {}", full.display()))
+        // `commit_lock_file()`: the data goes in, then the lock is renamed over
+        // the file.
+        let committed = lock.write_all(out.as_bytes()).and_then(|()| std::fs::rename(&lock_path, &full));
+        if let Err(e) = committed {
+            let _ = std::fs::remove_file(&lock_path);
+            eprintln!("error: unable to write file {shown}: {}", strerror(&e));
+            self.failed = true;
+        }
     }
 
     /// Flush the packfile, every pending ref update and the marks file —
@@ -3783,7 +3829,8 @@ impl Importer {
             let old = self.current(&full)?;
             self.write_ref(&full, id, old)?;
         }
-        self.export_marks()
+        self.export_marks();
+        Ok(())
     }
 
     /// Update one branch ref, applying git's fast-forward guard unless `--force`.
@@ -4108,24 +4155,83 @@ fn read_mark_file(
     display: &str,
     if_exists: bool,
 ) -> Result<Vec<(u64, ObjectId)>> {
-    let text = match std::fs::read_to_string(path) {
+    let bytes = match std::fs::read(path) {
         Ok(t) => t,
         Err(e) if if_exists && e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => crate::git_fatal!("cannot read '{display}': {}", strerror(&e)),
     };
+    // `read_mark_file()` (builtin/fast-import.c:1828-1850) reads with
+    // `fgets(line, 512, f)`, so a line is at most 511 bytes, and a line still
+    // carrying its newline is quoted with it: an empty line or one that does not
+    // start with `:` dies with the newline in the message.
+    let corrupt = |line: &[u8]| anyhow!("corrupt mark line: {}", String::from_utf8_lossy(line));
     let mut out = Vec::new();
-    for line in text.lines() {
-        if line.is_empty() {
-            continue;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let max = (bytes.len() - pos).min(511);
+        let len = bytes[pos..pos + max].iter().position(|b| *b == b'\n').map_or(max, |p| p + 1);
+        let line = &bytes[pos..pos + len];
+        pos += len;
+        if line[0] != b':' || line.last() != Some(&b'\n') {
+            return Err(corrupt(line));
         }
-        let corrupt = || anyhow!("corrupt mark line: {line}");
-        let rest = line.strip_prefix(':').ok_or_else(&corrupt)?;
-        let (mark, hex) = rest.split_once(' ').ok_or_else(&corrupt)?;
-        let mark: u64 = mark.parse().map_err(|_| corrupt())?;
-        let id = ObjectId::from_hex(hex.as_bytes()).map_err(|_| corrupt())?;
+        let line = &line[..len - 1];
+        // `mark = strtoumax(line + 1, &end, 10)`, then
+        // `if (!mark || end == line + 1 || *end != ' ' || get_oid_hex_any(end + 1, &oid) == GIT_HASH_UNKNOWN)`.
+        let (mark, consumed) = strtoumax_prefix(&line[1..]);
+        let rest = &line[1 + consumed..];
+        let id = match rest.split_first() {
+            Some((b' ', hex)) if mark != 0 && consumed != 0 => oid_hex_any(hex),
+            _ => None,
+        };
+        let Some(id) = id else {
+            return Err(corrupt(line));
+        };
         out.push((mark, id));
     }
     Ok(out)
+}
+
+/// `strtoumax(s, &end, 10)`: leading whitespace, an optional sign, then the
+/// digits, saturating at `UINTMAX_MAX`, a `-` negating in unsigned arithmetic.
+/// The second value is how many bytes `end` moved past, 0 when no digit was read.
+fn strtoumax_prefix(s: &[u8]) -> (u64, usize) {
+    let mut i = 0;
+    while s.get(i).is_some_and(|b| b.is_ascii_whitespace() || *b == 0x0b) {
+        i += 1;
+    }
+    let negative = s.get(i) == Some(&b'-');
+    if matches!(s.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let start = i;
+    let mut v: u64 = 0;
+    let mut overflow = false;
+    while let Some(d) = s.get(i).filter(|b| b.is_ascii_digit()) {
+        match v.checked_mul(10).and_then(|v| v.checked_add(u64::from(d - b'0'))) {
+            Some(n) => v = n,
+            None => overflow = true,
+        }
+        i += 1;
+    }
+    if i == start {
+        return (0, 0);
+    }
+    let v = match (overflow, negative) {
+        (true, _) => u64::MAX,
+        (false, true) => v.wrapping_neg(),
+        (false, false) => v,
+    };
+    (v, i)
+}
+
+/// `get_oid_hex_any()` (hex.c): the longest hash the input starts with, tried
+/// from SHA-256 down to SHA-1, with whatever follows the digits ignored.
+fn oid_hex_any(hex: &[u8]) -> Option<ObjectId> {
+    [64usize, 40]
+        .into_iter()
+        .filter(|n| hex.len() >= *n)
+        .find_map(|n| ObjectId::from_hex(&hex[..n]).ok())
 }
 
 // ---------------------------------------------------------------------------

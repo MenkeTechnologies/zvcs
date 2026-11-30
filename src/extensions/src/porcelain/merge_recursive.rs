@@ -264,14 +264,16 @@ pub fn merge_recursive(args: &[String]) -> Result<ExitCode> {
             .merge_commits(head_id, remote_id, labels, commit_options)?
             .tree_merge
     } else {
-        let (base_tree, ancestor_label) = if bases.is_empty() {
+        // The root `.gitattributes` a renormalizing merge of several bases bootstrapped attr.c's
+        // stack with, which the merge of the heads keeps (attr.c:910-913, 982-1006).
+        let (base_tree, ancestor_label, attr_root) = if bases.is_empty() {
             // The shift path derives the base the way `merge_ort_recursive()`
             // does before it calls `merge_ort_internal()`.
             let computed = repo.merge_bases_many(head_id, &[remote_id])?;
             match computed.len() {
                 // "if there is no common ancestor, use an empty tree"
-                0 => (ObjectId::empty_tree(repo.object_hash()), None),
-                1 => (repo.find_commit(computed[0].detach())?.tree_id()?.detach(), None),
+                0 => (ObjectId::empty_tree(repo.object_hash()), None, None),
+                1 => (repo.find_commit(computed[0].detach())?.tree_id()?.detach(), None, None),
                 // The virtual merge base is built by recursively merging the
                 // bases, and `merge_ort_internal()` applies the shift at every
                 // level of that recursion — which is why it cannot be delegated
@@ -284,21 +286,20 @@ pub fn merge_recursive(args: &[String]) -> Result<ExitCode> {
                     let mut computed: Vec<ObjectId> =
                         computed.iter().map(|id| id.detach()).collect();
                     computed.reverse();
-                    (
-                        crate::merge_apply::shifted_virtual_base_tree(
-                            &merge_repo,
-                            &computed,
-                            subtree_shift.as_ref().expect("the shift path").as_ref(),
-                            &tree_options,
-                        )?,
-                        Some("merged common ancestors"),
-                    )
+                    let (tree, attr_root) = crate::merge_apply::shifted_virtual_base_tree(
+                        &merge_repo,
+                        &computed,
+                        subtree_shift.as_ref().expect("the shift path").as_ref(),
+                        &tree_options,
+                    )?;
+                    (tree, Some("merged common ancestors"), attr_root)
                 }
             }
         } else if bases.len() == 1 {
             (
                 repo.find_commit(bases[0])?.tree_id()?.detach(),
                 Some("constructed merge base"),
+                None,
             )
         } else if let Some(prefix) = &subtree_shift {
             // `merge_ort_generic()` builds `ca` with `commit_list_insert()`
@@ -307,27 +308,20 @@ pub fn merge_recursive(args: &[String]) -> Result<ExitCode> {
             // one `pop_commit()` takes first.
             let mut ca: Vec<ObjectId> = bases.clone();
             ca.reverse();
-            (
-                crate::merge_apply::shifted_virtual_base_tree(
-                    &merge_repo,
-                    &ca,
-                    prefix.as_ref(),
-                    &tree_options,
-                )?,
-                Some("merged common ancestors"),
-            )
+            let (tree, attr_root) =
+                crate::merge_apply::shifted_virtual_base_tree(&merge_repo, &ca, prefix.as_ref(), &tree_options)?;
+            (tree, Some("merged common ancestors"), attr_root)
         } else {
-            (
-                // git's virtual commits are `alloc_commit_node()`s
-                // (`make_virtual_commit()`, merge-ort.c:5006-5015) and are never
-                // written; only the merged base *tree* and the blobs it needed
-                // reach the object store. `Repository::virtual_merge_base` writes
-                // its virtual commits too, so the recursion runs against an
-                // in-memory store and only the objects git would have written are
-                // persisted — the same path `git merge`'s criss-cross takes.
-                super::merge::virtual_base_tree_with(&repo, &bases, Some(tree_options.clone()))?,
-                Some("merged common ancestors"),
-            )
+            // git's virtual commits are `alloc_commit_node()`s
+            // (`make_virtual_commit()`, merge-ort.c:5006-5015) and are never
+            // written; only the merged base *tree* and the blobs it needed
+            // reach the object store. `Repository::virtual_merge_base` writes
+            // its virtual commits too, so the recursion runs against an
+            // in-memory store and only the objects git would have written are
+            // persisted — the same path `git merge`'s criss-cross takes.
+            let (tree, _messages, _needed_rename_limit, attr_root) =
+                super::merge::virtual_base_tree_reporting(&repo, &bases, Some(tree_options.clone()), false)?;
+            (tree, Some("merged common ancestors"), attr_root)
         };
         let (base_tree, remote_tree) = match &subtree_shift {
             // Through `merge_repo`, not `repo`: a virtual merge base built above
@@ -354,7 +348,14 @@ pub fn merge_recursive(args: &[String]) -> Result<ExitCode> {
             current: Some(BStr::new(label1.as_bytes())),
             other: Some(BStr::new(label2.as_bytes())),
         };
-        crate::merge_apply::merge_trees(&merge_repo, base_tree, head_tree, remote_tree, labels, tree_options)?
+        crate::merge_apply::merge_trees(
+            &merge_repo,
+            base_tree,
+            head_tree,
+            remote_tree,
+            labels,
+            tree_options.with_renormalize_attr_root(attr_root),
+        )?
     };
 
     // Render every message first: an unrenderable conflict class must fail

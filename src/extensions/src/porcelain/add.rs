@@ -674,7 +674,10 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
             Some("Unstaged changes after refreshing the index:"),
             Some(&mut |p: &BStr| ps.is_included(p, Some(false))),
         )?;
-        refreshed_index = outcome.dirty;
+        // `write_locked_index(…, COMMIT_LOCK | SKIP_IF_UNCHANGED)` (builtin/add.c:690-691)
+        // writes what the refresh replaced; a racily clean entry it only verified changes
+        // nothing, so the write and its racy smudge are skipped.
+        refreshed_index = outcome.entries_changed;
     }
     // ```c
     // /* Set up the default git porcelain excludes */
@@ -1842,14 +1845,16 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                 .1
             }
         };
-        return Ok(finish_code(Finish {
+        let finish = Finish {
             had_errors,
             ignore_errors,
             gitignored,
             sparse_skipped: &sparse_skipped,
             chmod_errors: &chmod_errors,
             index_failed,
-        }));
+        };
+        finish_report(&finish);
+        return Ok(finish_code(finish));
     }
 
     // Nothing to write: leave the index file alone so its extensions survive a run
@@ -1874,14 +1879,16 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                 println!("{line}");
             }
         }
-        return Ok(finish_code(Finish {
+        let finish = Finish {
             had_errors,
             ignore_errors,
             gitignored,
             sparse_skipped: &sparse_skipped,
             chmod_errors: &[],
             index_failed,
-        }));
+        };
+        finish_report(&finish);
+        return Ok(finish_code(finish));
     }
 
     // --- write path: serialize the read-modify-write through the coordinator.
@@ -1971,22 +1978,25 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
         // it — and without this line `add` was the verb that dropped `IEOT`, and
         // with it `EOIE`, which gix only emits alongside another extension.
         super::write_tree::prepare_offset_table(&repo, &mut index);
-        crate::index_racy::write(&repo, &mut index)?;
-        record_stage_event(&repo, staged.len() + deletions.len());
-
+        // `add '<path>'` comes from `add_to_index()` and the reports from `add_files()` and
+        // `chmod_pathspec()`, all before `write_locked_index()` (builtin/add.c:680-691).
         if verbose {
             for line in &report {
                 println!("{line}");
             }
         }
-        return Ok(finish_code(Finish {
+        let finish = Finish {
             had_errors,
             ignore_errors,
             gitignored,
             sparse_skipped: &sparse_skipped,
             chmod_errors: &chmod_errors,
             index_failed,
-        }));
+        };
+        finish_report(&finish);
+        crate::index_racy::write(&repo, &mut index)?;
+        record_stage_event(&repo, staged.len() + deletions.len());
+        return Ok(finish_code(finish));
     }
 
     // Drop every prior version (any stage) of a staged path and every deletion,
@@ -2019,23 +2029,25 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
     // repository, not of the verb that wrote it (read-cache.c:2830-2831 for the
     // trailer, `:2877-2904` for the offset table).
     super::write_tree::prepare_offset_table(&repo, &mut index);
-    crate::index_racy::write(&repo, &mut index)?;
-    record_stage_event(&repo, staged.len() + deletions.len());
-
+    // `add '<path>'` comes from `add_to_index()` and the reports from `add_files()` and
+    // `chmod_pathspec()`, all before `write_locked_index()` (builtin/add.c:680-691).
     if verbose {
         for line in &report {
             println!("{line}");
         }
     }
-
-    Ok(finish_code(Finish {
+    let finish = Finish {
         had_errors,
         ignore_errors,
         gitignored,
         sparse_skipped: &sparse_skipped,
         chmod_errors: &chmod_errors,
         index_failed,
-    }))
+    };
+    finish_report(&finish);
+    crate::index_racy::write(&repo, &mut index)?;
+    record_stage_event(&repo, staged.len() + deletions.len());
+    Ok(finish_code(finish))
 }
 
 /// `edit_patch()` (builtin/add.c:305-349), the whole of `git add -e`:
@@ -3048,19 +3060,35 @@ pub(super) struct Finish<'a> {
 /// `error()` (-1, all bits set) survives every later `|= 1`, and `cmd_add()`
 /// returning -1 is what the shell reports as 255.
 ///
+/// The reports were printed by [`finish_report`] before the index was written.
+pub(super) fn finish_code(f: Finish<'_>) -> ExitCode {
+    let Finish { had_errors, ignore_errors, gitignored, sparse_skipped, chmod_errors, index_failed } =
+        f;
+    if !chmod_errors.is_empty() || index_failed {
+        return ExitCode::from(255);
+    }
+    if !sparse_skipped.is_empty() || gitignored || (ignore_errors && had_errors) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// The two reports `cmd_add()` prints before it reaches the `finish:` label and
+/// `write_locked_index()` (builtin/add.c:680-691), so a write that dies — on an
+/// unparsable `core.bigFileThreshold` while it smudges a racily clean entry —
+/// still leaves them on stderr ahead of the `fatal:`.
+///
 /// `advise_on_updating_sparse_paths()` names every skipped path — sorted, one per
 /// line, under a three-line explanation — and follows with the advice block that
 /// `advice.updateSparsePath` turns off. It runs inside `add_files()`, ahead of
 /// `chmod_pathspec()`, which is why the two blocks are printed in this order.
-pub(super) fn finish_code(f: Finish<'_>) -> ExitCode {
-    let Finish { had_errors, ignore_errors, gitignored, sparse_skipped, chmod_errors, index_failed } =
-        f;
-    let sparse_reported = !sparse_skipped.is_empty();
-    if sparse_reported {
+pub(super) fn finish_report(f: &Finish<'_>) {
+    if !f.sparse_skipped.is_empty() {
         eprintln!("The following paths and/or pathspecs matched paths that exist");
         eprintln!("outside of your sparse-checkout definition, so will not be");
         eprintln!("updated in the index:");
-        for path in sparse_skipped {
+        for path in f.sparse_skipped {
             eprintln!("{path}");
         }
         // `advise_if_enabled(ADVICE_UPDATE_SPARSE_PATH, …)` (advice.c:268-271).
@@ -3070,16 +3098,8 @@ pub(super) fn finish_code(f: Finish<'_>) -> ExitCode {
              * Disable or modify the sparsity rules.",
         );
     }
-    for line in chmod_errors {
+    for line in f.chmod_errors {
         eprintln!("{line}");
-    }
-    if !chmod_errors.is_empty() || index_failed {
-        return ExitCode::from(255);
-    }
-    if sparse_reported || gitignored || (ignore_errors && had_errors) {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
     }
 }
 

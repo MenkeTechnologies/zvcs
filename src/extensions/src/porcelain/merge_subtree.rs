@@ -217,6 +217,17 @@ pub fn merge_subtree(args: &[String]) -> Result<ExitCode> {
         SubtreeShift::By(prefix) => prefix.clone(),
     };
 
+    // `-Xrenormalize` reaches the blob pipeline through the repository's own
+    // `merge.renormalize`, so it is applied to a private clone first.
+    // `parse_merge_opt()` has set `opt->renormalize` before `merge_ort_generic()`
+    // runs (builtin/merge-recursive.c:51-60, :93, merge-ort.c:5585-5586), so the merges
+    // of the merge bases renormalize as the merge of the heads does.
+    let renormalized = crate::merge_apply::renormalized_repo(&repo, &xopts)?;
+    let repo = renormalized.unwrap_or(repo);
+
+    // The same `-X` knobs the porcelain applies, from the same place.
+    let tree_options = crate::merge_apply::tree_merge_options(&repo, &xopts, None, false)?;
+
     // git's virtual commits are `alloc_commit_node()`s that never reach the object
     // store (`make_virtual_commit()`, merge-ort.c:5006-5015), so the recursion runs
     // against an in-memory store and only the objects git would have written are
@@ -229,18 +240,20 @@ pub fn merge_subtree(args: &[String]) -> Result<ExitCode> {
 
     // The ancestor tree, exactly as `merge_recursive_generic`/`merge_recursive`
     // derive it: an explicit base is used verbatim, otherwise the merge base of
-    // the two commits is computed. The virtual-base recursion needed for two or
-    // more bases cannot carry the subtree shift, so that case is a floor.
-    let (base_tree, ancestor_label) = match bases.len() {
+    // the two commits is computed. Two or more bases are merged into a virtual
+    // one, shifted at every level, whose renormalizing merges bootstrap the root
+    // `.gitattributes` the merge of the heads keeps (attr.c:910-913, 982-1006).
+    let (base_tree, ancestor_label, attr_root) = match bases.len() {
         0 => {
             let head_commit = commit_id(&repo, head_id)?;
             let remote_commit = commit_id(&repo, remote_id)?;
             let computed = repo.merge_bases_many(head_commit, &[remote_commit])?;
             match computed.len() {
                 // "if there is no common ancestor, use an empty tree"
-                0 => (ObjectId::empty_tree(repo.object_hash()), None),
+                0 => (ObjectId::empty_tree(repo.object_hash()), None, None),
                 1 => (
                     repo.find_commit(computed[0].detach())?.tree_id()?.detach(),
+                    None,
                     None,
                 ),
                 // `repo_get_merge_bases()` then `commit_list_reverse()`
@@ -249,21 +262,20 @@ pub fn merge_subtree(args: &[String]) -> Result<ExitCode> {
                     let mut computed: Vec<ObjectId> =
                         computed.iter().map(|id| id.detach()).collect();
                     computed.reverse();
-                    (
-                        crate::merge_apply::shifted_virtual_base_tree(
-                            &merge_repo,
-                            &computed,
-                            shift_prefix.as_bstr(),
-                            &crate::merge_apply::tree_merge_options(&repo, &xopts, None, false)?,
-                        )?,
-                        Some("merged common ancestors".to_string()),
-                    )
+                    let (tree, attr_root) = crate::merge_apply::shifted_virtual_base_tree(
+                        &merge_repo,
+                        &computed,
+                        shift_prefix.as_bstr(),
+                        &tree_options,
+                    )?;
+                    (tree, Some("merged common ancestors".to_string()), attr_root)
                 }
             }
         }
         1 => (
             commit_tree(&repo, bases[0])?,
             Some("constructed merge base".to_string()),
+            None,
         ),
         // `merge_ort_generic()` builds `ca` with `commit_list_insert()`
         // (merge-ort-wrappers.c:107-113), which prepends — so the last `<base>` on
@@ -271,15 +283,13 @@ pub fn merge_subtree(args: &[String]) -> Result<ExitCode> {
         _ => {
             let mut ca: Vec<ObjectId> = bases.clone();
             ca.reverse();
-            (
-                crate::merge_apply::shifted_virtual_base_tree(
-                    &merge_repo,
-                    &ca,
-                    shift_prefix.as_bstr(),
-                    &crate::merge_apply::tree_merge_options(&repo, &xopts, None, false)?,
-                )?,
-                Some("merged common ancestors".to_string()),
-            )
+            let (tree, attr_root) = crate::merge_apply::shifted_virtual_base_tree(
+                &merge_repo,
+                &ca,
+                shift_prefix.as_bstr(),
+                &tree_options,
+            )?;
+            (tree, Some("merged common ancestors".to_string()), attr_root)
         }
     };
 
@@ -287,14 +297,6 @@ pub fn merge_subtree(args: &[String]) -> Result<ExitCode> {
     // in-memory store until the merge is finished.
     let remote_shifted = shift_tree_object(&merge_repo, head_tree, remote_tree, &subtree_shift)?;
     let base_shifted = shift_tree_object(&merge_repo, head_tree, base_tree, &subtree_shift)?;
-
-    // `-Xrenormalize` reaches the blob pipeline through the repository's own
-    // `merge.renormalize`, so it is applied to a private clone first.
-    let renormalized = crate::merge_apply::renormalized_repo(&repo, &xopts)?;
-    let repo = renormalized.unwrap_or(repo);
-
-    // The same `-X` knobs the porcelain applies, from the same place.
-    let tree_options = crate::merge_apply::tree_merge_options(&repo, &xopts, None, false)?;
 
     let labels = Labels {
         ancestor: ancestor_label.as_deref().map(|s| BStr::new(s.as_bytes())),
@@ -307,7 +309,7 @@ pub fn merge_subtree(args: &[String]) -> Result<ExitCode> {
         head_tree,
         remote_shifted,
         labels,
-        tree_options,
+        tree_options.with_renormalize_attr_root(attr_root),
     )?;
 
     // Render every message first: an unrenderable conflict class must fail

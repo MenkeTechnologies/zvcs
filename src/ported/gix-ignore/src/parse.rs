@@ -54,10 +54,32 @@ impl Iterator for Lines<'_> {
             };
 
             line = truncate_non_escaped_trailing_spaces(line);
-            let res = if can_negate {
-                gix_glob::Pattern::from_bytes(line)
-            } else {
-                gix_glob::Pattern::from_bytes_without_negation(line)
+            // `add_patterns_from_buffer()` hands every non-empty, non-comment line to
+            // `add_pattern()` once `trim_trailing_spaces()` ran (dir.c:1246-1252), and
+            // `parse_path_pattern()` refuses nothing (dir.c:702-738): a line of spaces is
+            // the empty pattern and `!` alone its negation, which `gix_glob` drops, and a
+            // lone `/` loses its trailing slash first, so it is the empty pattern under
+            // `PATTERN_FLAG_MUSTBEDIR` where `gix_glob` reads an absolute one. They are
+            // built here as `parse_path_pattern()` flags them: no `/` left, so
+            // `PATTERN_FLAG_NODIR`, and no wildcard. `match_basename()` then matches them
+            // against the empty basename of a `<dir>/` path (dir.c:1333-1340).
+            let (rest, negative) = match line.strip_prefix(b"!") {
+                Some(rest) if can_negate => (rest, gix_glob::pattern::Mode::NEGATIVE),
+                _ => (line, gix_glob::pattern::Mode::empty()),
+            };
+            let empty = match rest {
+                b"" => Some(negative),
+                b"/" => Some(negative | gix_glob::pattern::Mode::MUST_BE_DIR),
+                _ => None,
+            };
+            let res = match empty {
+                Some(mode) => Some(gix_glob::Pattern {
+                    text: Default::default(),
+                    mode: mode | gix_glob::pattern::Mode::NO_SUB_DIR,
+                    first_wildcard_pos: None,
+                }),
+                None if can_negate => gix_glob::Pattern::from_bytes(line),
+                None => gix_glob::Pattern::from_bytes_without_negation(line),
             };
             match res {
                 None => continue,

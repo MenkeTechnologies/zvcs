@@ -2041,13 +2041,19 @@ fn shift_tree_by(
 /// `bases` is in git's `commit_list` order — `merge_ort_generic()` builds `ca` with
 /// `commit_list_insert()`, which prepends, so the last `<base>` on the command line
 /// is the head of the list and the one `pop_commit()` takes first.
+///
+/// The second element is the root `.gitattributes` a renormalizing merge of the bases built
+/// attr.c's stack with, which the outer merge keeps (attr.c:910-913, 982-1006): see
+/// [`gix::merge::tree::Options::with_renormalize_attr_root`].
 pub(crate) fn shifted_virtual_base_tree(
     repo: &gix::Repository,
     bases: &[ObjectId],
     shift: &BStr,
     options: &gix::merge::tree::Options,
-) -> Result<ObjectId> {
-    Ok(consolidate_bases(repo, bases, shift, options, 1)?.0)
+) -> Result<(ObjectId, Option<Option<ObjectId>>)> {
+    let mut attr_root = None;
+    let tree = consolidate_bases(repo, bases, shift, options, 1, &mut attr_root)?.0;
+    Ok((tree, attr_root))
 }
 
 /// The loop `merge_ort_internal()` runs over its merge bases, returning the tree it
@@ -2056,12 +2062,16 @@ pub(crate) fn shifted_virtual_base_tree(
 /// `inner_depth` is `opt->priv->call_depth` *inside* the loop: the C brackets each
 /// iteration with `opt->priv->call_depth++` / `--` (merge-ort.c:5350-5368), so every
 /// base merges one level below the caller and not one below its predecessor.
+///
+/// `attr_root` is the root `.gitattributes` the first renormalizing merge of the recursion
+/// bootstrapped attr.c's one stack with; every later merge keeps it (attr.c:910-913, 982-1006).
 fn consolidate_bases(
     repo: &gix::Repository,
     bases: &[ObjectId],
     shift: &BStr,
     options: &gix::merge::tree::Options,
     inner_depth: u8,
+    attr_root: &mut Option<Option<ObjectId>>,
 ) -> Result<(ObjectId, Option<ObjectId>)> {
     let mut iter = bases.iter().copied();
     let mut merged_commit = iter.next();
@@ -2075,7 +2085,7 @@ fn consolidate_bases(
             Some(c) => c,
             None => write_virtual_commit(repo, None, merged_tree)?,
         };
-        merged_tree = merge_ort_internal(repo, None, prev, next, shift, options, inner_depth)?;
+        merged_tree = merge_ort_internal(repo, None, prev, next, shift, options, inner_depth, attr_root)?;
         // `commit_list_insert(prev, …); commit_list_insert(next, …)` — the virtual
         // commit's two parents, which is what lets the *next* iteration find a
         // merge base for it.
@@ -2088,6 +2098,7 @@ fn consolidate_bases(
 ///
 /// `merge_bases` is `None` for the C's `NULL`, which means "compute them here";
 /// `depth` is the `call_depth` the final, non-recursive merge runs at.
+#[allow(clippy::too_many_arguments)]
 fn merge_ort_internal(
     repo: &gix::Repository,
     merge_bases: Option<Vec<ObjectId>>,
@@ -2096,6 +2107,7 @@ fn merge_ort_internal(
     shift: &BStr,
     options: &gix::merge::tree::Options,
     depth: u8,
+    attr_root: &mut Option<Option<ObjectId>>,
 ) -> Result<ObjectId> {
     let bases = match merge_bases {
         Some(bases) => bases,
@@ -2111,7 +2123,7 @@ fn merge_ort_internal(
             found
         }
     };
-    let (base_tree, _) = consolidate_bases(repo, &bases, shift, options, depth + 1)?;
+    let (base_tree, _) = consolidate_bases(repo, &bases, shift, options, depth + 1, attr_root)?;
 
     // `merge_ort_nonrecursive_internal()`: the shift aligns the *remote* and the
     // *base* onto the head, at every level (merge-ort.c:5243-5248).
@@ -2132,8 +2144,9 @@ fn merge_ort_internal(
         side1,
         side2,
         labels,
-        virtual_ancestor_options(options, depth),
+        virtual_ancestor_options(options, depth).with_renormalize_attr_root(*attr_root),
     )?;
+    *attr_root = outcome.renormalize_attr_root;
     Ok(outcome.tree.write()?.detach())
 }
 

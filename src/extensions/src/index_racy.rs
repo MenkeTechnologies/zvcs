@@ -249,6 +249,7 @@ pub(crate) fn ie_match_stat_compares_data(
 pub fn smudge_racily_clean(repo: &gix::Repository, index: &mut gix::index::File) {
     let object_hash = index.object_hash();
     let mut filter = None;
+    let mut big_file_refusal: Option<Option<String>> = None;
     let smudge: Vec<usize> = racy_comparisons(repo, index)
         .into_iter()
         // `ce_modified_check_fs()`: the stat agrees, so the content has to answer.
@@ -264,6 +265,21 @@ pub fn smudge_racily_clean(repo: &gix::Repository, index: &mut gix::index::File)
                     crate::unpack_sparse::Istate::Current,
                     crate::unpack_sparse::Direction::Checkin,
                 );
+                // `ce_compare_data()` hands a file it could open to `index_fd()`
+                // (read-cache.c:236-239), which asks for `core.bigFileThreshold` unless a
+                // required filter driver streams the path (object-file.c:952-957), so an
+                // unparsable value dies here, with the index lock still held.
+                if std::fs::File::open(full).is_ok() {
+                    let refusal = big_file_refusal.get_or_insert_with(|| crate::config::big_file_threshold_refusal(repo));
+                    if let Some(message) = refusal.as_deref() {
+                        let streamed = worktree_filter(repo, &mut filter).is_some_and(|f| {
+                            f.would_convert_to_git_filter_fd(repo, &gix::path::from_bstr(entry.path(index)))
+                        });
+                        if !streamed {
+                            die_holding_lock(message);
+                        }
+                    }
+                }
                 compare_data(repo, &mut filter, entry.path(index), full, &entry.id)
             } else {
                 modified_check_fs(object_hash, full, meta, &entry.id)
@@ -295,18 +311,35 @@ pub(crate) fn compare_data(
     let Ok(bytes) = std::fs::read(full) else {
         return true;
     };
-    let filter = match filter {
-        Some(f) => f,
-        none => match crate::porcelain::convert_to_git::WorktreeFilter::new(repo, false, false) {
-            Ok(f) => none.insert(f),
-            Err(_) => return true,
-        },
+    let Some(filter) = worktree_filter(repo, filter) else {
+        return true;
     };
     match filter.convert(repo, &gix::path::from_bstr(rela_path), &bytes) {
         Ok(stored) => gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &stored)
             .is_ok_and(|hash| hash != *id),
         Err(_) => true,
     }
+}
+
+/// The check-in filter [`compare_data`] converts with, built the first time an entry needs it.
+fn worktree_filter<'a>(
+    repo: &gix::Repository,
+    slot: &'a mut Option<crate::porcelain::convert_to_git::WorktreeFilter>,
+) -> Option<&'a mut crate::porcelain::convert_to_git::WorktreeFilter> {
+    if slot.is_none() {
+        *slot = crate::porcelain::convert_to_git::WorktreeFilter::new(repo, false, false).ok();
+    }
+    slot.as_mut()
+}
+
+/// `die()` from inside `do_write_index()`: what was printed is flushed, the atexit handler rolls
+/// the held `index.lock` back (tempfile.c), and the command exits 128 without writing.
+fn die_holding_lock(message: &str) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    gix::tempfile::registry::cleanup_tempfiles();
+    eprintln!("fatal: {message}");
+    std::process::exit(128);
 }
 
 /// Does the smudge loop of `do_write_index()` hash a regular file through `index_fd()`?

@@ -2307,13 +2307,17 @@ impl StatCtx {
         index: &gix::index::File,
         mut include: impl FnMut(&gix::bstr::BStr) -> bool,
     ) -> Result<Option<RefreshDeath>> {
-        // `index_fd()` asks for `core.bigFileThreshold` before it converts anything, so an
-        // unreadable threshold is the refusal that comes first.
-        let Some(message) = crate::config::big_file_threshold_refusal(repo)
-            .or_else(|| super::pack_objects::bad_default_attr_source(repo).map(str::to_owned))
-        else {
+        // `index_fd()` looks the path's attributes up first, in
+        // `would_convert_to_git_filter_fd()`, which dies on a bad attribute source; a path a
+        // required filter driver streams is hashed without ever asking for
+        // `core.bigFileThreshold`, and every other regular file asks before it converts
+        // anything (object-file.c:952-957).
+        let attr_source = super::pack_objects::bad_default_attr_source(repo).map(str::to_owned);
+        let threshold = crate::config::big_file_threshold_refusal(repo);
+        if attr_source.is_none() && threshold.is_none() {
             return Ok(None);
-        };
+        }
+        let mut filter: Option<super::convert_to_git::WorktreeFilter> = None;
         let ctx = Self::new(repo, index)?;
         let state: &gix::index::State = index;
         let mut unmerged: Vec<BString> = Vec::new();
@@ -2330,8 +2334,25 @@ impl StatCtx {
                 }
                 continue;
             }
-            if ctx.refresh_compares_data(e, path) {
+            if !ctx.refresh_compares_data(e, path) {
+                continue;
+            }
+            if let Some(message) = attr_source {
                 return Ok(Some(RefreshDeath { unmerged, message }));
+            }
+            if let Some(message) = &threshold {
+                if filter.is_none() {
+                    filter = super::convert_to_git::WorktreeFilter::new(repo, false, false).ok();
+                }
+                let streamed = filter
+                    .as_mut()
+                    .is_some_and(|f| f.would_convert_to_git_filter_fd(repo, &gix::path::from_bstr(path)));
+                if !streamed {
+                    return Ok(Some(RefreshDeath {
+                        unmerged,
+                        message: message.clone(),
+                    }));
+                }
             }
         }
         Ok(None)

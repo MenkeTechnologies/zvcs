@@ -271,6 +271,10 @@ struct Ctx {
     /// for an `--index-version <n>` that actually changes the version (:1192).
     /// `--no-split-index` reaches it through `remove_split_index()` (split-index.c:491).
     something_changed: bool,
+    /// `dirty` was set only by `update-index`'s own `has_racy_timestamp()` rewrite
+    /// (builtin/update-index.c:740-750), not by an entry `refresh_index()` replaced, so
+    /// `cache_changed` holds nothing a `SKIP_IF_UNCHANGED` writer would save.
+    racy_rewrite: bool,
     /// `--refresh` reported at least one path; the command exits 1.
     has_errors: bool,
     /// `--force-write-index`: persist the index even when nothing changed.
@@ -364,6 +368,7 @@ impl Ctx {
             prefix: String::new(),
             dirty: false,
             something_changed: false,
+            racy_rewrite: false,
             has_errors: false,
             force_write: false,
             split_index: None,
@@ -549,6 +554,7 @@ pub fn update_index(args: &[String]) -> Result<ExitCode> {
         prefix,
         dirty: fsmonitor_dropped,
         something_changed: false,
+        racy_rewrite: false,
         has_errors: false,
         force_write: false,
         split_index: None,
@@ -1896,7 +1902,7 @@ fn add_one_path(
             if !racy {
                 return Ok(Ok(())); // already up to date
             }
-            die_on_bad_attr_source(ctx, meta)?;
+            die_on_bad_attr_source(ctx, path.as_bstr(), meta)?;
             let abs = match ctx.repo.workdir_path(path.as_bstr()) {
                 Some(a) => a,
                 None => return Err(crate::fatal::need_work_tree()),
@@ -1918,7 +1924,7 @@ fn add_one_path(
     // `index_fd()`: its first step, `would_convert_to_git_filter_fd()`
     // (object-file.c:952), is an attribute lookup, so a bad `--attr-source` /
     // `GIT_ATTR_SOURCE` dies here before anything is written.
-    die_on_bad_attr_source(ctx, meta)?;
+    die_on_bad_attr_source(ctx, path.as_bstr(), meta)?;
     let content = read_worktree_content(&abs, meta)?;
     // A symlink's target is stored verbatim: `index_path()` (read-cache.c:2372)
     // takes the `S_IFLNK` arm, which never reaches `index_fd()` and so never
@@ -2318,6 +2324,10 @@ pub(super) struct RefreshOutcome {
     pub(super) has_errors: bool,
     /// At least one entry's stat data was rewritten, so the index must be saved.
     pub(super) dirty: bool,
+    /// `cache_changed` without the racy-timestamp rewrite only `update-index` asks for: what a
+    /// `write_locked_index(…, SKIP_IF_UNCHANGED)` caller such as `add --refresh` writes on
+    /// (builtin/add.c:690-691).
+    pub(super) entries_changed: bool,
 }
 
 /// `refresh_index()` for the builtins that are not `update-index`.
@@ -2356,7 +2366,11 @@ pub(super) fn refresh_index(
     // `refresh()` has no `die()` of its own; the one fatal it can raise (a bad
     // `--attr-source`) comes back as an error, not as a `Die`.
     let _ = step?;
-    Ok(RefreshOutcome { has_errors: ctx.has_errors, dirty: ctx.dirty })
+    Ok(RefreshOutcome {
+        has_errors: ctx.has_errors,
+        dirty: ctx.dirty,
+        entries_changed: ctx.dirty && !ctx.racy_rewrite,
+    })
 }
 
 /// The `REFRESH_*` flags `refresh_index()` reads out of its `flags` word
@@ -2598,7 +2612,7 @@ fn refresh(
         // and a difference is DATA_CHANGED, which `ie_modified()` then trusts because
         // the recorded size is not zero (read-cache.c:476-489).
         if changed == 0 && is_racy_entry(&ctx.index, &stat) {
-            die_on_bad_attr_source(ctx, &meta)?;
+            die_on_bad_attr_source(ctx, path.as_bstr(), &meta)?;
             if worktree_blob_id(ctx, path.as_bstr(), &abs, mode, &meta)? != Some(id) {
                 changed = DATA_CHANGED;
             }
@@ -2621,7 +2635,7 @@ fn refresh(
         let up_to_date = if must_report {
             false
         } else {
-            die_on_bad_attr_source(ctx, &meta)?;
+            die_on_bad_attr_source(ctx, path.as_bstr(), &meta)?;
             match worktree_blob_id(ctx, path.as_bstr(), &abs, mode, &meta)? {
                 Some(disk) => disk == id,
                 None => false,
@@ -2668,6 +2682,7 @@ fn refresh(
     // the whole of why `update-index --refresh` un-splits and `update-index
     // --assume-unchanged` does not.
     if has_racy_timestamp(&ctx.index) {
+        ctx.racy_rewrite = !ctx.dirty;
         ctx.something_changed = true;
         ctx.dirty = true;
     }
@@ -2985,18 +3000,28 @@ fn is_racy_entry(index: &gix::index::File, stat: &Stat) -> bool {
     seconds != 0 && seconds <= i64::from(stat.mtime.secs)
 }
 
-/// `ce_compare_data()` hashes a regular file through `index_fd()`, which consults
-/// attributes first (object-file.c:1368), and the first lookup dies on an
-/// `--attr-source` / `GIT_ATTR_SOURCE` naming no tree-ish (attr.c:1221-1226). Before that,
-/// `index_fd()` asks for `core.bigFileThreshold`, whose unparsable value dies first.
+/// `ce_compare_data()` hashes a regular file through `index_fd()`, whose first step,
+/// `would_convert_to_git_filter_fd()`, is an attribute lookup that dies on an
+/// `--attr-source` / `GIT_ATTR_SOURCE` naming no tree-ish (attr.c:1221-1226). A path a
+/// required filter driver then streams never asks for `core.bigFileThreshold`; every
+/// other regular file does, and an unparsable value dies (object-file.c:952-957).
 /// `ce_compare_link()` reads a symlink without asking.
-fn die_on_bad_attr_source(ctx: &Ctx, meta: &gix::index::fs::Metadata) -> Result<()> {
+fn die_on_bad_attr_source(ctx: &mut Ctx, rela: &BStr, meta: &gix::index::fs::Metadata) -> Result<()> {
     if meta.is_file() {
-        if let Some(message) = crate::config::big_file_threshold_refusal(&ctx.repo) {
-            crate::git_fatal!("{message}");
-        }
         if let Some(message) = super::pack_objects::bad_default_attr_source(&ctx.repo) {
             crate::git_fatal!("{message}");
+        }
+        if let Some(message) = crate::config::big_file_threshold_refusal(&ctx.repo) {
+            let Ctx { repo, filters_quiet, .. } = ctx;
+            if filters_quiet.is_none() {
+                *filters_quiet = super::convert_to_git::WorktreeFilter::new(repo, false, false).ok();
+            }
+            let streamed = filters_quiet
+                .as_mut()
+                .is_some_and(|f| f.would_convert_to_git_filter_fd(repo, &gix::path::from_bstr(rela)));
+            if !streamed {
+                crate::git_fatal!("{message}");
+            }
         }
     }
     Ok(())

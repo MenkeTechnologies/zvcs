@@ -131,41 +131,33 @@ impl Ignore {
         case: Case,
     ) -> Option<gix_ignore::search::Match<'_>> {
         let groups = self.match_groups();
-        let mut dir_match = None;
+        // `prep_exclude()` checks the leading directories shallowest first and stops at the
+        // first one a positive pattern excludes, which then stands for the path; a negative
+        // match only clears `dir->internal.pattern` and the descent goes on (dir.c:1726-1747,
+        // :1824-1825). So with `sub/` and `!deep/` the path `sub/deep/g` is excluded by
+        // `sub/`, and with `!sub/` alone `sub/f` has no pattern at all.
         if let Some((source, mapping)) = self
             .matched_directory_patterns_stack
             .iter()
-            .rev()
             .filter_map(|v| *v)
             .map(|(gidx, plidx, pidx)| {
                 let list = &groups[gidx].patterns[plidx];
                 (list.source.as_deref(), &list.patterns[pidx])
             })
-            .next()
+            .find(|(_, mapping)| !mapping.pattern.is_negative())
         {
-            let match_ = gix_ignore::search::Match {
+            return gix_ignore::search::Match {
                 pattern: &mapping.pattern,
                 sequence_number: mapping.sequence_number,
                 kind: mapping.value,
                 source,
-            };
-            if mapping.pattern.is_negative() {
-                dir_match = Some(match_);
-            } else {
-                // Note that returning here is wrong if this pattern _was_ preceded by a negative pattern that
-                // didn't match the directory, but would match now.
-                // Git does it similarly so we do too even though it's incorrect.
-                // To fix this, one would probably keep track of whether there was a preceding negative pattern, and
-                // if so we check the path in full and only use the dir match if there was no match, similar to the negative
-                // case above whose fix fortunately won't change the overall result.
-                return match_.into();
             }
+            .into();
         }
         groups
             .iter()
             .rev()
             .find_map(|group| group.pattern_matching_relative_path(relative_path, is_dir, case))
-            .or(dir_match)
     }
 
     /// Like `matching_exclude_pattern()` but without checking if the current directory is excluded.

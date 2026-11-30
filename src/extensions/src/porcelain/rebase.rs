@@ -3284,6 +3284,21 @@ pub(super) fn dirty_state(repo: &gix::Repository) -> Result<(bool, bool, Vec<Str
     Ok((unstaged, staged, conflicts))
 }
 
+/// The verdict of a gentle `require_clean_work_tree(r, "rebase", NULL, 1, 1)` over
+/// [`dirty_state`]'s two predicates: the `error()` lines it prints (wt-status.c:2800-2813),
+/// and whether it returned 1. No hint is passed, so nothing follows them.
+fn report_unclean_work_tree(unstaged: bool, staged: bool) -> bool {
+    if unstaged {
+        eprintln!("error: cannot rebase: You have unstaged changes.");
+        if staged {
+            eprintln!("error: additionally, your index contains uncommitted changes.");
+        }
+    } else if staged {
+        eprintln!("error: cannot rebase: Your index contains uncommitted changes.");
+    }
+    unstaged || staged
+}
+
 /// The `opts->verbose` tail of `pick_commits()` (sequencer.c): once the
 /// branch has been re-pointed and `HEAD` re-attached, `-v` prints a diffstat of
 /// what the whole replay changed — `diff_tree_oid(orig-head, HEAD)` — before the
@@ -4758,6 +4773,15 @@ fn sequencer_rebase(start: SequencerStart<'_>) -> Result<ExitCode> {
     // checkout left back: that index is an `unpack_trees()` result, whose `cache_changed`
     // nothing clears, so it is written whatever the refresh finds.
     super::status::refresh_and_update_index_if_able(repo, true)?;
+    // Its verdict: `if (require_clean_work_tree(…)) goto cleanup;` — the tree the checkout
+    // left can be dirty where the one `cmd_rebase()` checked was not, when the new
+    // `.gitattributes` converts a racily clean file differently. `complete_action()` then
+    // returns -1 with the rebase state and the detached `HEAD` left in place, before
+    // `todo_list_write_total_nr()` and `pick_commits()` (sequencer.c:6774-6781).
+    let (unstaged, staged, _) = dirty_state(repo)?;
+    if report_unclean_work_tree(unstaged, staged) {
+        return Ok(ExitCode::from(1));
+    }
 
     // "Expand the commit IDs": `complete_action()` renders the edited sheet with
     // `todo_list_to_strbuf()` and parses that before `pick_commits()` runs it
@@ -5829,15 +5853,7 @@ impl<'r> Sequencer<'r> {
         // stat data or an entry is racily clean (wt-status.c:2794-2798).
         super::status::refresh_and_update_index_if_able(self.repo, false)?;
         let (unstaged, staged, _) = dirty_state(self.repo)?;
-        let dirty = unstaged || staged;
-        if unstaged {
-            eprintln!("error: cannot rebase: You have unstaged changes.");
-            if staged {
-                eprintln!("error: additionally, your index contains uncommitted changes.");
-            }
-        } else if staged {
-            eprintln!("error: cannot rebase: Your index contains uncommitted changes.");
-        }
+        let dirty = report_unclean_work_tree(unstaged, staged);
         let mut failed = !status.success();
         if failed {
             eprintln!(
@@ -6060,6 +6076,12 @@ impl<'r> Sequencer<'r> {
         if !fast_forward {
             write_author_script(repo, &commit)?;
         }
+        // `discard_index(r->index)` (sequencer.c:2331) and `do_recursive_merge()`'s
+        // `repo_read_index(r)` (:763): the merge starts from the index on disk, so the
+        // `CE_UPTODATE` marks `read_and_refresh_cache()` left in core are gone, and the
+        // index write after the merge compares a racily clean entry's content again
+        // (read-cache.c:2916-2917), reading `.gitattributes` as the merge left it.
+        self.index = repo.index_or_load_from_head()?.into_owned();
         let applied = match child_strategy {
             Some(strategy) => {
                 let xopts: Vec<&str> =

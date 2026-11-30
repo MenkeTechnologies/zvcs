@@ -58,6 +58,10 @@ pub mod tree_with_rewrites;
 #[cfg(feature = "blob")]
 pub use tree_with_rewrites::function::diff as tree_with_rewrites;
 
+/// git's diffcore rename, copy and break passes (diffcore-rename.c, diffcore-delta.c,
+/// diffcore-break.c), as `git diff` and merge-ort run them.
+pub mod diffcore_rename;
+
 ///
 #[cfg(feature = "index")]
 pub mod index;

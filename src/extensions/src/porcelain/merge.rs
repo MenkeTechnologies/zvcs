@@ -2968,6 +2968,7 @@ fn ort_attempt(
     // `path_msg()` drops the recursion's own messages below `merge.verbosity >= 5`
     // (merge-ort.c:815), so the base merge is only asked to report at all from there up.
     let mut inner_messages = Vec::new();
+    let mut inner_needed_rename_limit = 0;
     let (base_tree, ancestor) = if ctx.bases.is_empty() {
         (gix::ObjectId::empty_tree(repo.object_hash()), "empty tree".to_string())
     } else if ctx.bases.len() == 1 {
@@ -2988,9 +2989,10 @@ fn ort_attempt(
         // against the *virtual* tree that comes out. Picking a single base instead resolves
         // a criss-cross merge cleanly where git reports a conflict — the wrong answer, not
         // just a different message.
-        let (tree, messages) =
+        let (tree, messages, needed_rename_limit) =
             virtual_base_tree_reporting(repo, ctx.bases, None, merge_verbosity(repo) >= 5)?;
         inner_messages = messages;
+        inner_needed_rename_limit = needed_rename_limit;
         (tree, "merged common ancestors".to_string())
     };
     let labels = gix::merge::blob::builtin_driver::text::Labels {
@@ -3010,6 +3012,7 @@ fn ort_attempt(
         xopts,
         ctx.head_tree,
         &inner_messages,
+        inner_needed_rename_limit,
     )?;
     let applied = match merged {
         crate::merge_apply::Merged::Applied(applied) => applied,
@@ -3069,7 +3072,7 @@ pub(super) fn virtual_base_tree_with(
     bases: &[ObjectId],
     options: Option<gix::merge::tree::Options>,
 ) -> Result<ObjectId> {
-    virtual_base_tree_reporting(repo, bases, options, false).map(|(tree, _msgs)| tree)
+    virtual_base_tree_reporting(repo, bases, options, false).map(|(tree, _msgs, _needed)| tree)
 }
 
 /// [`virtual_base_tree_with`], also rendering what the recursion had to say — git's
@@ -3103,7 +3106,7 @@ pub(super) fn virtual_base_tree_reporting(
     bases: &[ObjectId],
     options: Option<gix::merge::tree::Options>,
     report: bool,
-) -> Result<(ObjectId, Vec<crate::merge_msg::Message>)> {
+) -> Result<(ObjectId, Vec<crate::merge_msg::Message>, usize)> {
     // The inner merge builds merge options too, and `merge.conflictStyle` is read
     // when they are built — so an unusable value kills the recursion before the
     // virtual base exists, not after. Validating only in the outer merge left the
@@ -3124,7 +3127,7 @@ pub(super) fn virtual_base_tree_reporting(
     let first = bases.pop().expect("a virtual base needs at least one merge base");
     let Some(second) = bases.pop() else {
         // One base is already the base; nothing is merged and nothing is written.
-        return Ok((mem.find_commit(first)?.tree_id()?.detach(), Vec::new()));
+        return Ok((mem.find_commit(first)?.tree_id()?.detach(), Vec::new(), 0));
     };
     let commit_graph = mem.commit_graph_if_enabled()?;
     let mut graph = mem.revision_graph(commit_graph.as_ref());
@@ -3159,7 +3162,7 @@ pub(super) fn virtual_base_tree_reporting(
         gix::objs::Write::write_buf(repo, *kind, data)
             .map_err(|e| anyhow::anyhow!("failed to write merge-base object: {e}"))?;
     }
-    Ok((tree, messages))
+    Ok((tree, messages, out.needed_rename_limit))
 }
 
 /// Render one level of merge-base recursion the way `path_msg()` records it at

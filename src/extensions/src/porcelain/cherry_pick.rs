@@ -1579,6 +1579,16 @@ fn pick_one(
             )? {
                 print!("{}", msg.text);
             }
+            // `merge_display_update_messages()` ends in `diff_warn_rename_limit()`, which
+            // flushes stdout before it warns (merge-ort.c:4890-4891, diff.c:7018-7029); a
+            // cherry-pick always displays (`show_output`, sequencer.c:784).
+            std::io::Write::flush(&mut std::io::stdout())?;
+            gix::diff::diffcore_rename::Warnings {
+                needed_rename_limit: merge.needed_rename_limit,
+                degraded_cc_to_c: false,
+            }
+            .emit("merge.renamelimit");
+
             // `res |= write_message(ctx->message…, git_path_merge_msg(r), 0);`
             // — sequencer.c:2450, immediately after `do_recursive_merge()` and
             // before anything decides whether a commit follows. A pick that

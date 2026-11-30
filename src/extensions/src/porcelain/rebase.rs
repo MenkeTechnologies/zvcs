@@ -6060,6 +6060,7 @@ impl<'r> Sequencer<'r> {
                     conflicts: Vec::new(),
                     index,
                     messages: Vec::new(),
+                    needed_rename_limit: 0,
                 }
             }
             None => crate::merge_apply::three_way_merge_with_options(
@@ -6078,6 +6079,14 @@ impl<'r> Sequencer<'r> {
             for line in &applied.messages {
                 println!("{line}");
             }
+            // `diff_warn_rename_limit()` closes the messages `show_output` let through
+            // (merge-ort.c:4890-4891, sequencer.c:784).
+            std::io::Write::flush(&mut std::io::stdout())?;
+            gix::diff::diffcore_rename::Warnings {
+                needed_rename_limit: applied.needed_rename_limit,
+                degraded_cc_to_c: false,
+            }
+            .emit("merge.renamelimit");
         }
         self.index = applied.index;
         crate::index_racy::write(repo, &mut self.index)?;
@@ -6713,21 +6722,22 @@ impl<'r> Sequencer<'r> {
         // abbreviated id. The name is what a `diff3`/`zdiff3` conflict prints on
         // its `|||||||` line.
         let base_ids: Vec<ObjectId> = bases.iter().map(|b| b.detach()).collect();
-        let (base_tree, ancestor, inner_messages) = match base_ids.as_slice() {
-            [] => (ObjectId::empty_tree(repo.object_hash()), "empty tree".to_string(), Vec::new()),
+        let (base_tree, ancestor, inner_messages, inner_needed_rename_limit) = match base_ids.as_slice() {
+            [] => (ObjectId::empty_tree(repo.object_hash()), "empty tree".to_string(), Vec::new(), 0),
             [base] => (
                 repo.find_object(*base)?.peel_to_tree()?.id,
                 bases[0].shorten_or_id().to_string(),
                 Vec::new(),
+                0,
             ),
             _ => {
-                let (tree, messages) = super::merge::virtual_base_tree_reporting(
+                let (tree, messages, needed_rename_limit) = super::merge::virtual_base_tree_reporting(
                     repo,
                     &base_ids,
                     None,
                     super::merge::merge_verbosity(repo) >= 5,
                 )?;
-                (tree, "merged common ancestors".to_string(), messages)
+                (tree, "merged common ancestors".to_string(), messages, needed_rename_limit)
             }
         };
         let head_tree = repo.find_commit(head)?.tree_id()?.detach();
@@ -6748,6 +6758,7 @@ impl<'r> Sequencer<'r> {
             false,
             &self.xopts,
             &inner_messages,
+            inner_needed_rename_limit,
         )?;
         // `merge_switch_to_result()` records the merged tree as `AUTO_MERGE`,
         // clean or not (merge-ort.c:4959-4962).
@@ -6765,6 +6776,13 @@ impl<'r> Sequencer<'r> {
         for line in &applied.messages {
             println!("{line}");
         }
+        // The display ends in `diff_warn_rename_limit()` (merge-ort.c:4890-4891).
+        std::io::Write::flush(&mut std::io::stdout())?;
+        gix::diff::diffcore_rename::Warnings {
+            needed_rename_limit: applied.needed_rename_limit,
+            degraded_cc_to_c: false,
+        }
+        .emit("merge.renamelimit");
         self.index = applied.index;
         crate::index_racy::write(repo, &mut self.index)?;
 

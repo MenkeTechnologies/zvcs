@@ -1,8 +1,15 @@
-//! merge-ort's directory rename detection (merge-ort.c, git v2.55.0).
+//! merge-ort's regular and directory rename detection (merge-ort.c, git v2.56.0).
+//!
+//! Each side's renames come from `detect_regular_renames()` (merge-ort.c:3429-3483):
+//! the deletions and additions the walk below queued go through
+//! `diffcore_rename_extended()` ([`gix_diff::diffcore_rename`]) with that side's
+//! `relevant_sources`, `dirs_removed` and the rename limit, and each pair it finds
+//! becomes one [`Change::Rewrite`]. A side without a relevant source runs no
+//! detection at all (`possible_side_renames()`, merge-ort.c:3243-3248).
 //!
 //! git decides where a directory went from the *file* renames each side made,
 //! not from whether a whole tree object moved: `update_dir_rename_counts()`
-//! (diffcore-rename.c:455-570) tallies `old_dir -> new_dir` for every rename
+//! (diffcore-rename.c:455-572) tallies `old_dir -> new_dir` for every rename
 //! out of a directory that side removed, `get_provisional_directory_renames()`
 //! (merge-ort.c:2457-2511) keeps the destination with a strict majority, and
 //! `collect_renames()` (merge-ort.c:3481-3541) moves every path the *other*
@@ -20,19 +27,14 @@
 //! (`cached_pairs`, `cached_target_names`) that merge-ort carries from one
 //! picked commit to the next is not ported, so every merge here behaves like
 //! the first commit of a sequence, where that cache is empty.
-//!
-//! `gix-diff` has already paired deletions with additions by the time this
-//! runs. A [`Change::Rewrite`] only counts as git's `'R'` pair when merge-ort
-//! would have queued both halves and let diffcore see the source: exact renames
-//! are found among every queued source, inexact ones only among
-//! `relevant_sources` (diffcore-rename.c:1463-1494), and no side without a
-//! relevant source runs rename detection at all (`possible_side_renames()`,
-//! merge-ort.c:3233-3238). Anything else is git's `'A'` at the destination.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_diff::tree_with_rewrites::Change;
+use gix_diff::{
+    diffcore_rename::{DirRenameCount, FileRelevance},
+    tree_with_rewrites::Change,
+};
 use gix_hash::ObjectId;
 use gix_object::{FindExt, tree::EntryMode};
 
@@ -46,13 +48,7 @@ const MERGE_SIDE1: usize = 1;
 const MERGE_SIDE2: usize = 2;
 
 /// `enum dir_rename_relevance` (diffcore.h:184-188).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Relevance {
-    #[default]
-    NotRelevant,
-    ForAncestor,
-    ForSelf,
-}
+use gix_diff::diffcore_rename::DirRelevance as Relevance;
 
 /// One side's version of a path, `struct name_entry` reduced to what is compared.
 #[derive(Clone, Copy, Debug)]
@@ -81,12 +77,24 @@ struct Deferred {
     possible_trivial_merges: Vec<(BString, u8)>,
 }
 
-/// What `collect_merge_info()` leaves behind for directory rename detection.
-struct MergeInfo<'a, Find> {
+/// One `add_pair()` (merge-ort.c:1097-1155): a path one side deleted or added, queued
+/// for `detect_regular_renames()` in the order `collect_merge_info()` reached it.
+pub(super) struct SidePair {
+    pub(super) path: BString,
+    pub(super) is_add: bool,
+    pub(super) mode: EntryMode,
+    pub(super) id: ObjectId,
+}
+
+/// What `collect_merge_info()` leaves behind for rename detection.
+pub(super) struct MergeInfo<'a, Find> {
     objects: &'a Find,
     paths: HashMap<BString, PathInfo>,
-    dirs_removed: [HashMap<BString, Relevance>; 3],
-    relevant_sources: [BTreeSet<BString>; 3],
+    pub(super) dirs_removed: [HashMap<BString, Relevance>; 3],
+    /// `relevant_sources[side]`, with why each deleted path is wanted.
+    pub(super) relevant_sources: [HashMap<BString, FileRelevance>; 3],
+    /// `renames->pairs[side]`.
+    pub(super) pairs: [Vec<SidePair>; 3],
     added: [HashSet<BString>; 3],
     deleted: [HashSet<BString>; 3],
     dir_rename_mask: u8,
@@ -104,10 +112,6 @@ fn join(dirname: &BStr, name: &BStr) -> BString {
     }
     out.push_str(name);
     out
-}
-
-fn dirname_of(path: &BStr) -> &BStr {
-    path.rfind_byte(b'/').map_or_else(|| b"".as_bstr(), |pos| path[..pos].as_bstr())
 }
 
 impl<Find: gix_object::FindObjectOrHeader> MergeInfo<'_, Find> {
@@ -194,7 +198,7 @@ impl<Find: gix_object::FindObjectOrHeader> MergeInfo<'_, Find> {
             return Ok(());
         }
 
-        self.collect_rename_info(dirname, fullpath.as_bstr(), filemask, dirmask, match_mask);
+        self.collect_rename_info(&names, dirname, fullpath.as_bstr(), filemask, dirmask, match_mask);
 
         let mut info = PathInfo {
             clean: false,
@@ -242,6 +246,7 @@ impl<Find: gix_object::FindObjectOrHeader> MergeInfo<'_, Find> {
     /// (merge-ort.c:1085-1149) reduced to the pairs and their relevance.
     fn collect_rename_info(
         &mut self,
+        names: &[Option<NameEntry>; 3],
         dirname: &BStr,
         fullname: &BStr,
         filemask: u8,
@@ -281,12 +286,20 @@ impl<Find: gix_object::FindObjectOrHeader> MergeInfo<'_, Find> {
                 let content_relevant = match_mask & filemask == 0;
                 let location_relevant = self.dir_rename_mask == 0x07;
                 if content_relevant || location_relevant {
-                    self.relevant_sources[side].insert(fullname.to_owned());
+                    // content_relevant trumps location_relevant.
+                    let relevance = if content_relevant {
+                        FileRelevance::Content
+                    } else {
+                        FileRelevance::Location
+                    };
+                    self.relevant_sources[side].insert(fullname.to_owned(), relevance);
                 }
                 self.deleted[side].insert(fullname.to_owned());
+                self.add_pair(names, fullname, side, false);
             }
             if filemask & 1 == 0 && filemask & side_mask != 0 {
                 self.added[side].insert(fullname.to_owned());
+                self.add_pair(names, fullname, side, true);
             }
         }
     }
@@ -315,6 +328,19 @@ impl<Find: gix_object::FindObjectOrHeader> MergeInfo<'_, Find> {
             }
         }
         Ok(())
+    }
+
+    /// The queueing half of `add_pair()` (merge-ort.c:1150-1154): a deletion carries the
+    /// base's entry, an addition the side's. Nothing is cached between merges here, so the
+    /// `cached_pairs`/`cached_target_names` early returns never fire.
+    fn add_pair(&mut self, names: &[Option<NameEntry>; 3], fullname: &BStr, side: usize, is_add: bool) {
+        let entry = names[if is_add { side } else { MERGE_BASE }].expect("the side the pair is about has the file");
+        self.pairs[side].push(SidePair {
+            path: fullname.to_owned(),
+            is_add,
+            mode: entry.mode,
+            id: entry.id,
+        });
     }
 
     /// `resolve_trivial_directory_merge()` (merge-ort.c:1508-1551).
@@ -372,25 +398,18 @@ struct CollisionInfo {
     reported_already: bool,
 }
 
-/// Run merge-ort's directory rename detection over both sides' changes,
-/// moving each change a directory rename carries along to its new location
-/// and returning the conflicts and notices it produces, in the order
-/// merge-ort's `path_msg()` calls would record them.
-///
-/// `changes[0]` is ignored; `changes[1]` and `changes[2]` are the changes of
-/// `side1_tree` and `side2_tree` against `base_tree`.
-pub(super) fn detect_and_apply<Find: gix_object::FindObjectOrHeader>(
-    objects: &Find,
+/// `collect_merge_info()` (merge-ort.c:1738-1769) reduced to what rename detection
+/// reads: walk the three trees, then `handle_deferred_entries()`.
+pub(super) fn collect_merge_info<'a, Find: gix_object::FindObjectOrHeader>(
+    objects: &'a Find,
     trees: [&gix_hash::oid; 3],
-    changes: [&mut ChangeList; 2],
-    directory_renames: DirectoryRenames,
-    call_depth: u8,
-) -> Result<Vec<Conflict>, Error> {
+) -> Result<MergeInfo<'a, Find>, Error> {
     let mut info = MergeInfo {
         objects,
         paths: HashMap::new(),
         dirs_removed: Default::default(),
         relevant_sources: Default::default(),
+        pairs: Default::default(),
         added: Default::default(),
         deleted: Default::default(),
         dir_rename_mask: 0,
@@ -408,12 +427,30 @@ pub(super) fn detect_and_apply<Find: gix_object::FindObjectOrHeader>(
     };
     info.traverse(b"".as_bstr(), trees.map(|t| Some(t.to_owned())))?;
     info.handle_deferred_entries()?;
+    Ok(info)
+}
 
+/// Run merge-ort's directory rename detection over both sides' changes,
+/// moving each change a directory rename carries along to its new location
+/// and returning the conflicts and notices it produces, in the order
+/// merge-ort's `path_msg()` calls would record them.
+///
+/// `info` is what [`collect_merge_info()`] found, and `dir_rename_count[side]` the
+/// counts `detect_regular_renames()` left for each side. `changes[0]` is ignored;
+/// `changes[1]` and `changes[2]` are the changes of `side1_tree` and `side2_tree`
+/// against `base_tree`, with the renames it found.
+pub(super) fn detect_and_apply<Find: gix_object::FindObjectOrHeader>(
+    mut info: MergeInfo<'_, Find>,
+    dir_rename_count: [DirRenameCount; 3],
+    trees: [&gix_hash::oid; 3],
+    changes: [&mut ChangeList; 2],
+    directory_renames: DirectoryRenames,
+    call_depth: u8,
+) -> Result<Vec<Conflict>, Error> {
     let [side1_changes, side2_changes] = changes;
     let changes: [&mut ChangeList; 3] = [&mut Vec::new(), side1_changes, side2_changes];
 
     let mut pairs: [Vec<Pair>; 3] = Default::default();
-    let mut dir_rename_count: [BTreeMap<BString, BTreeMap<BString, usize>>; 3] = Default::default();
     for side in MERGE_SIDE1..=MERGE_SIDE2 {
         // `possible_side_renames()` (merge-ort.c:3233-3238): a side with no
         // relevant source skips diffcore entirely, leaving every pair an add
@@ -445,7 +482,7 @@ pub(super) fn detect_and_apply<Find: gix_object::FindObjectOrHeader>(
                     let exact = source_id == id;
                     let renamed = detection_runs
                         && info.deleted[side].contains(source_location)
-                        && (exact || info.relevant_sources[side].contains(source_location));
+                        && (exact || info.relevant_sources[side].contains_key(source_location));
                     pairs[side].push(Pair {
                         change_idx,
                         renamed,
@@ -464,24 +501,6 @@ pub(super) fn detect_and_apply<Find: gix_object::FindObjectOrHeader>(
             }
         }
         pairs[side].sort_by(|a, b| a.two.cmp(&b.two));
-        if detection_runs {
-            for pair in pairs[side].iter().filter(|p| p.renamed) {
-                update_dir_rename_counts(
-                    &mut dir_rename_count[side],
-                    &info.dirs_removed[side],
-                    pair.one.as_bstr(),
-                    pair.two.as_bstr(),
-                );
-            }
-            // `cleanup_dir_rename_info()` keeping the counts
-            // (diffcore-rename.c:716-740): only directories whose removal was
-            // found relevant survive.
-            dir_rename_count[side].retain(|dir, _| {
-                info.dirs_removed[side]
-                    .get(dir)
-                    .is_some_and(|relevance| *relevance != Relevance::NotRelevant)
-            });
-        }
     }
 
     let mut out = Vec::new();
@@ -582,51 +601,223 @@ pub(super) fn detect_and_apply<Find: gix_object::FindObjectOrHeader>(
     Ok(out)
 }
 
-/// `update_dir_rename_counts()` (diffcore-rename.c:455-570).
-fn update_dir_rename_counts(
-    dir_rename_count: &mut BTreeMap<BString, BTreeMap<BString, usize>>,
-    dirs_removed: &HashMap<BString, Relevance>,
-    oldname: &BStr,
-    newname: &BStr,
-) {
-    let mut old_dir: &BStr = oldname;
-    let mut new_dir: &BStr = newname;
-    let mut first_time_in_loop = true;
-    loop {
-        let old_sub_dir = &old_dir[old_dir.rfind_byte(b'/').map_or(0, |p| p + 1)..];
-        let new_sub_dir = &new_dir[new_dir.rfind_byte(b'/').map_or(0, |p| p + 1)..];
-        old_dir = dirname_of(old_dir);
-        let Some(drd_flag) = dirs_removed.get(old_dir).copied() else {
-            break;
-        };
-        new_dir = if new_dir.contains(&b'/') {
-            dirname_of(new_dir)
+/// `detect_regular_renames()` (merge-ort.c:3429-3483) for `side`: run
+/// `diffcore_rename_extended()` over the pairs `collect_merge_info()` queued, and turn
+/// each deletion and addition it paired into one [`Change::Rewrite`] in `changes`.
+///
+/// `rename_score` and `rename_limit` are merge-ort's `opt->rename_score` and
+/// `opt->rename_limit`. Returns the side's `needed_rename_limit`, zero unless the
+/// limit stopped inexact detection, and the `dir_rename_count` diffcore left.
+pub(super) fn detect_regular_renames<Find: gix_object::FindObjectOrHeader>(
+    info: &mut MergeInfo<'_, Find>,
+    side: usize,
+    changes: &mut Vec<Change>,
+    rename_score: u32,
+    rename_limit: i64,
+    hash_kind: gix_hash::Kind,
+) -> (usize, DirRenameCount) {
+    use gix_diff::diffcore_rename::{
+        DETECT_RENAME, Extended, FileSpec, ObjectContent, Options, Queue, diffcore_rename_extended,
+    };
+
+    let mut dir_rename_count = DirRenameCount::new();
+    // `possible_side_renames()` (merge-ort.c:3243-3248).
+    if info.pairs[side].is_empty() || info.relevant_sources[side].is_empty() {
+        apply_renames(changes, &[]);
+        return (0, dir_rename_count);
+    }
+
+    let mut q = Queue::default();
+    for pair in &info.pairs[side] {
+        let spec = FileSpec::new(pair.path.clone(), u32::from(pair.mode.value()), pair.id, true);
+        let (one, two) = if pair.is_add {
+            (FileSpec::absent(pair.path.clone()), spec)
         } else {
-            b"".as_bstr()
+            (spec, FileSpec::absent(pair.path.clone()))
         };
+        let (one, two) = (q.add_spec(one), q.add_spec(two));
+        q.add_pair(one, two);
+    }
+    let opts = Options {
+        detect_rename: DETECT_RENAME,
+        rename_score,
+        rename_limit: if rename_limit <= 0 { 7000 } else { rename_limit },
+        rename_empty: false,
+        hash_kind,
+        ..Options::default()
+    };
+    let mut ext = Extended {
+        relevant_sources: &mut info.relevant_sources[side],
+        dirs_removed: &mut info.dirs_removed[side],
+        dir_rename_count: &mut dir_rename_count,
+    };
+    let warnings = diffcore_rename_extended(
+        &mut q,
+        &opts,
+        &mut ObjectContent { objects: info.objects },
+        Some(&mut ext),
+    );
 
-        // Only the trailing directory components that match keep the chain
-        // of implied renames going; the first step only strips the basename.
-        if !first_time_in_loop && old_sub_dir != new_sub_dir {
-            break;
-        }
+    // `resolve_diffpair_statuses()` (merge-ort.c:3258-3277) calls a pair whose source
+    // path differs from its destination path an `'R'`.
+    let renames: Vec<(BString, BString)> = q
+        .pairs
+        .iter()
+        .filter(|p| p.renamed_pair && q.specs[p.one].path != q.specs[p.two].path)
+        .map(|p| (q.specs[p.one].path.clone(), q.specs[p.two].path.clone()))
+        .collect();
+    apply_renames(changes, &renames);
+    (warnings.needed_rename_limit, dir_rename_count)
+}
 
-        if drd_flag == Relevance::ForSelf || first_time_in_loop {
-            *dir_rename_count
-                .entry(old_dir.to_owned())
-                .or_default()
-                .entry(new_dir.to_owned())
-                .or_default() += 1;
+/// Replace the deletion of each rename's source and the addition of its destination
+/// with one [`Change::Rewrite`], keeping the order `gix-diff`'s rename tracker emits:
+/// modifications as the tree diff produced them, then the rewrites by destination, then
+/// the remaining additions and deletions by location.
+///
+/// merge-ort has no tree-level changes, but the merge here reads a directory that moved
+/// whole as one tree [`Change::Rewrite`] and keeps it out of its lookup trees, the shape
+/// `gix-diff`'s tracker gave it: see [`moved_trees()`].
+fn apply_renames(changes: &mut Vec<Change>, renames: &[(BString, BString)]) {
+    // The file deletions and additions, by path; the tree diff reports a path once per kind.
+    let mut deletions = HashMap::new();
+    let mut additions = HashMap::new();
+    for (idx, change) in changes.iter().enumerate() {
+        if change.entry_mode().is_tree() {
+            continue;
         }
+        match change {
+            Change::Deletion { location, .. } => deletions.insert(location.clone(), idx),
+            Change::Addition { location, .. } => additions.insert(location.clone(), idx),
+            Change::Modification { .. } | Change::Rewrite { .. } => None,
+        };
+    }
+    let mut pairs: Vec<(usize, usize)> = renames
+        .iter()
+        .filter_map(|(source, destination)| Some((*deletions.get(source)?, *additions.get(destination)?)))
+        .collect();
+    pairs.extend(moved_trees(changes));
 
-        first_time_in_loop = false;
-        if drd_flag == Relevance::NotRelevant {
-            break;
+    let mut consumed = vec![false; changes.len()];
+    let mut rewrites = Vec::with_capacity(pairs.len());
+    for (src_idx, dst_idx) in pairs {
+        let (
+            Change::Deletion {
+                entry_mode: source_entry_mode,
+                relation: source_relation,
+                id: source_id,
+                location: source_location,
+            },
+            Change::Addition {
+                entry_mode,
+                relation,
+                id,
+                location,
+            },
+        ) = (&changes[src_idx], &changes[dst_idx])
+        else {
+            unreachable!("only deletions are paired with additions")
+        };
+        rewrites.push(Change::Rewrite {
+            source_location: source_location.clone(),
+            source_entry_mode: *source_entry_mode,
+            source_relation: *source_relation,
+            source_id: *source_id,
+            diff: None,
+            entry_mode: *entry_mode,
+            id: *id,
+            location: location.clone(),
+            relation: *relation,
+            copy: false,
+        });
+        consumed[src_idx] = true;
+        consumed[dst_idx] = true;
+    }
+
+    let (mut modifications, mut rest): (Vec<_>, Vec<_>) = std::mem::take(changes)
+        .into_iter()
+        .zip(consumed)
+        .filter_map(|(change, consumed)| (!consumed).then_some(change))
+        .partition(|c| matches!(c, Change::Modification { .. }));
+    rewrites.sort_by(|a, b| a.location().cmp(b.location()));
+    rest.sort_by(|a, b| a.location().cmp(b.location()));
+    modifications.extend(rewrites);
+    modifications.extend(rest);
+    *changes = modifications;
+}
+
+/// The deleted and added trees `gix-diff`'s tracker paired: every added tree that starts
+/// an addition (`Relation::Parent`) with the first deleted tree of the same id by
+/// location, and, when that one starts a deletion too, every tree beneath the two at the
+/// same place (`match_pairs_of_kind()` with `is_parent`, then
+/// `emit_child_renames_matching_identity()`, rewrites/tracker.rs). Returns
+/// `(deletion, addition)` indices into `changes`.
+fn moved_trees(changes: &[Change]) -> Vec<(usize, usize)> {
+    use gix_diff::tree::visit::Relation;
+
+    let trees = |deletion: bool| {
+        let mut out: Vec<usize> = (0..changes.len())
+            .filter(|&idx| {
+                changes[idx].entry_mode().is_tree()
+                    && matches!(
+                        (&changes[idx], deletion),
+                        (Change::Deletion { .. }, true) | (Change::Addition { .. }, false)
+                    )
+            })
+            .collect();
+        out.sort_by(|&a, &b| {
+            (changes[a].entry_mode_and_id().1, changes[a].location()).cmp(&(changes[b].entry_mode_and_id().1, changes[b].location()))
+        });
+        out
+    };
+    let (deleted, added) = (trees(true), trees(false));
+    let relation = |idx: usize| changes[idx].relation();
+    let below = |idx: usize, parent: &BStr| {
+        changes[idx]
+            .location()
+            .strip_prefix(parent.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b"/"))
+            .map(<[u8]>::as_bstr)
+    };
+
+    let mut used = vec![false; changes.len()];
+    let mut pairs = Vec::new();
+    for &dst in added.iter().filter(|&&idx| matches!(relation(idx), Some(Relation::Parent(_)))) {
+        if used[dst] {
+            continue;
         }
-        if old_dir.is_empty() || new_dir.is_empty() {
-            break;
+        let Some(&src) = deleted
+            .iter()
+            .find(|&&src| !used[src] && changes[src].entry_mode_and_id().1 == changes[dst].entry_mode_and_id().1)
+        else {
+            continue;
+        };
+        used[src] = true;
+        used[dst] = true;
+        pairs.push((src, dst));
+
+        let (Some(Relation::Parent(src_id)), Some(Relation::Parent(dst_id))) = (relation(src), relation(dst)) else {
+            continue;
+        };
+        let (src_dir, dst_dir) = (changes[src].location(), changes[dst].location());
+        for &child_dst in &added {
+            if used[child_dst] || relation(child_dst) != Some(Relation::ChildOfParent(dst_id)) {
+                continue;
+            }
+            let Some(rel) = below(child_dst, dst_dir) else { continue };
+            let child_src = deleted.iter().copied().find(|&child_src| {
+                !used[child_src]
+                    && relation(child_src) == Some(Relation::ChildOfParent(src_id))
+                    && below(child_src, src_dir) == Some(rel)
+            });
+            if let Some(child_src) = child_src {
+                used[child_src] = true;
+                used[child_dst] = true;
+                pairs.push((child_src, child_dst));
+            }
         }
     }
+    pairs
 }
 
 /// `get_provisional_directory_renames()` (merge-ort.c:2457-2511).

@@ -55,6 +55,7 @@ pub fn commit<'objects>(
 ) -> Result<super::Outcome<'objects>, Error> {
     let merge_bases = gix_revision::merge_base(our_commit, &[their_commit], graph)?;
     let mut virtual_merge_bases = Vec::new();
+    let mut inner_needed_rename_limit = 0;
     let mut state = gix_diff::tree::State::default();
     let mut commit_to_tree =
         |commit_id: gix_hash::ObjectId| objects.find_commit(&commit_id, &mut state.buf1).map(|c| c.tree());
@@ -83,6 +84,7 @@ pub fn commit<'objects>(
                     options.tree_merge.clone(),
                 )?;
                 virtual_merge_bases = Vec::from(out.virtual_merge_bases);
+                inner_needed_rename_limit = out.needed_rename_limit;
                 out.tree_id
             };
             (virtual_base_tree, "merged common ancestors".into())
@@ -107,7 +109,7 @@ pub fn commit<'objects>(
     let our_tree_id = objects.find_commit(&our_commit, &mut state.buf1)?.tree();
     let their_tree_id = objects.find_commit(&their_commit, &mut state.buf1)?.tree();
 
-    let outcome = crate::tree(
+    let mut outcome = crate::tree(
         &merge_base_tree_id,
         &our_tree_id,
         &their_tree_id,
@@ -119,6 +121,7 @@ pub fn commit<'objects>(
         blob_merge,
         options.tree_merge,
     )?;
+    outcome.needed_rename_limit = outcome.needed_rename_limit.max(inner_needed_rename_limit);
 
     Ok(super::Outcome {
         tree_merge: outcome,

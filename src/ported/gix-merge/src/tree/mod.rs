@@ -43,6 +43,11 @@ pub struct Outcome<'a> {
     /// This also makes this outcome a very partial merge that cannot be completed.
     /// Only set if [`fail_on_conflict`](Options::fail_on_conflict) is `true`.
     pub failed_on_first_unresolved_conflict: bool,
+    /// merge-ort's `renames.needed_limit` (merge-ort.c:309-315): the rename limit inexact rename
+    /// detection would have needed on the side that needed more, or `0` if the
+    /// [limit](Options::rename_limit) did not stop it. It is what
+    /// `diff_warn_rename_limit("merge.renamelimit", …)` reports (merge-ort.c:4890-4891).
+    pub needed_rename_limit: usize,
 }
 
 /// Determine what should be considered an unresolved conflict.
@@ -480,6 +485,11 @@ pub struct Options {
     ///
     /// Note that [empty blobs](Rewrites::track_empty) should not be tracked for best results.
     pub rewrites: Option<Rewrites>,
+    /// merge-ort's `opt->rename_limit`: `merge.renameLimit`, else `diff.renameLimit`
+    /// (merge-ort.c:5458-5459). Inexact rename detection is skipped on a side whose
+    /// remaining sources times destinations exceed its square, and any value `<= 0`
+    /// means 7000 (merge-ort.c:3451-3453).
+    pub rename_limit: i64,
     /// Decide how blob-merges should be done. This relates to if conflicts can be resolved or not.
     pub blob_merge: crate::blob::platform::merge::Options,
     /// The context to use when invoking merge-drivers.

@@ -79,6 +79,10 @@ pub struct Applied {
     /// every hunk and noisy when it does not. Such a caller passes
     /// `show_msgs = false` and prints these itself.
     pub messages: Vec<String>,
+    /// The rename limit `diff_warn_rename_limit()` reports after the messages
+    /// (merge-ort.c:4890-4891), or `0`: merge-ort's `renames.needed_limit`, for a caller
+    /// that prints [`messages`](Self::messages) itself.
+    pub needed_rename_limit: usize,
 }
 
 /// `merge_switch_to_result()`'s last act: record the merged tree as `AUTO_MERGE`
@@ -330,6 +334,7 @@ pub fn three_way_merge_with_options(
         show_msgs,
         xopts,
         &[],
+        0,
     )
 }
 
@@ -348,6 +353,7 @@ pub fn three_way_merge_with_options_recursive(
     show_msgs: bool,
     xopts: &StrategyOptions,
     inner: &[crate::merge_msg::Message],
+    inner_needed_rename_limit: usize,
 ) -> Result<Applied> {
     let merged = merge_and_apply(
         repo,
@@ -362,6 +368,7 @@ pub fn three_way_merge_with_options_recursive(
         None,
         None,
         inner,
+        inner_needed_rename_limit,
     )?;
     let Merged::Applied(applied) = merged else {
         unreachable!("no worktree tree was handed over, so no checkout guard ran")
@@ -403,6 +410,7 @@ pub fn three_way_merge_guarded(
         Some(worktree_tree),
         None,
         &[],
+        0,
     )
 }
 
@@ -430,6 +438,7 @@ pub fn three_way_merge_guarded_recursive(
     xopts: &StrategyOptions,
     worktree_tree: ObjectId,
     inner: &[crate::merge_msg::Message],
+    inner_needed_rename_limit: usize,
 ) -> Result<Merged> {
     merge_and_apply(
         repo,
@@ -444,6 +453,7 @@ pub fn three_way_merge_guarded_recursive(
         Some(worktree_tree),
         None,
         inner,
+        inner_needed_rename_limit,
     )
 }
 
@@ -486,6 +496,7 @@ pub fn three_way_merge_styled(
         None,
         style,
         &[],
+        0,
     )?;
     let Merged::Applied(applied) = merged else {
         unreachable!("no worktree tree was handed over, so no checkout guard ran")
@@ -608,6 +619,8 @@ fn merge_and_apply(
     // Messages a recursive merge base already made, to be printed alongside this merge's own;
     // empty for every merge that had a single base or was not asked to report the recursion.
     inner: &[crate::merge_msg::Message],
+    // The `renames.needed_limit` those recursive merges left, `0` without them.
+    inner_needed_rename_limit: usize,
 ) -> Result<Merged> {
     // `merge_ort_nonrecursive_internal()` (merge-ort.c) shifts *their* tree and
     // the merge base to match the shape of *our* tree, before any merge info is
@@ -725,6 +738,13 @@ fn merge_and_apply(
         // committing as requested` (builtin/merge.c:1869) — overtakes it.
         // [`crate::cstdio`] models that buffer, so it has to model the flush.
         crate::cstdio::flush();
+        // `renames.needed_limit` only ever grows while merge-ort recurses into virtual
+        // merge bases (merge-ort.c:3472-3473), so the warning names the larger.
+        gix::diff::diffcore_rename::Warnings {
+            needed_rename_limit: merge.needed_rename_limit.max(inner_needed_rename_limit),
+            degraded_cc_to_c: false,
+        }
+        .emit("merge.renamelimit");
     }
 
     let mut index = update_worktree_to_tree(repo, old_index, tree_id, &conflicts, should_interrupt)?;
@@ -777,6 +797,7 @@ fn merge_and_apply(
         conflicts,
         index,
         messages,
+        needed_rename_limit: merge.needed_rename_limit.max(inner_needed_rename_limit),
     }))
 }
 

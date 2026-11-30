@@ -1198,6 +1198,15 @@ fn revert_one(
     )? {
         print!("{}", msg.text);
     }
+    // `merge_display_update_messages()` ends in `diff_warn_rename_limit()`, which flushes
+    // stdout before it warns (merge-ort.c:4890-4891, diff.c:7018-7029); a revert always
+    // displays (`show_output`, sequencer.c:784).
+    std::io::Write::flush(&mut std::io::stdout())?;
+    gix::diff::diffcore_rename::Warnings {
+        needed_rename_limit: merge.needed_rename_limit,
+        degraded_cc_to_c: false,
+    }
+    .emit("merge.renamelimit");
 
     // --- message ----------------------------------------------------------
     let committer = repo

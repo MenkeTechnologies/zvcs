@@ -45,7 +45,9 @@ use crate::tree::{
 /// This may use more memory in the worst case scenario, but in average *shouldn't* perform much worse due to the
 /// natural sparsity of the editor.
 ///
-/// Our rename-tracking also produces copy information, but we discard it and simply treat it like an addition.
+/// Renames are found the way merge-ort finds them, by `diffcore_rename_extended()` over the paths
+/// each side deleted and added, culled to the sources the merge needs and bounded by
+/// [`rename_limit`](Options::rename_limit); copies are never looked for.
 ///
 /// Finally, our algorithm will consider reasonable solutions to merge-conflicts as conflicts that are resolved, leaving
 /// only content with conflict markers as unresolved ones.
@@ -82,42 +84,29 @@ where
     // `clear_or_reinit_internal_opts()` discards the attribute index at the start of every merge,
     // virtual merge bases included (merge-ort.c:708), so each one reads its own `.gitattributes`.
     crate::tree::renormalize::install_attr_index(blob_merge, objects, side_tree_ids)?;
-    let mut our_changes = Vec::new();
-    if ours_needs_diff {
-        let our_tree = objects.find_tree_iter(our_tree, &mut side_buf)?;
+    // merge-ort compares each side with the base without renames
+    // (`collect_merge_info()`, merge-ort.c:1738-1769) and pairs the deletions with the
+    // additions afterwards, in `detect_regular_renames()` (merge-ort.c:3429-3483).
+    let mut side_changes: [Vec<Change>; 2] = Default::default();
+    let [our_raw, their_raw] = &mut side_changes;
+    for (needs_diff, side_tree, changes) in [(ours_needs_diff, our_tree, our_raw), (theirs_needs_diff, their_tree, their_raw)] {
+        if !needs_diff {
+            continue;
+        }
+        let side_tree = objects.find_tree_iter(side_tree, &mut side_buf)?;
         gix_diff::tree_with_rewrites(
             ancestor_tree,
-            our_tree,
+            side_tree,
             diff_resource_cache,
             diff_state,
             objects,
             |change| -> Result<_, Infallible> {
-                track(change, &mut our_changes);
+                changes.push(change.into_owned());
                 Ok(std::ops::ControlFlow::Continue(()))
             },
             gix_diff::tree_with_rewrites::Options {
                 location: Some(Location::Path),
-                rewrites: options.rewrites,
-            },
-        )?;
-    }
-
-    let mut their_changes = Vec::new();
-    if theirs_needs_diff {
-        let their_tree = objects.find_tree_iter(their_tree, &mut side_buf)?;
-        gix_diff::tree_with_rewrites(
-            ancestor_tree,
-            their_tree,
-            diff_resource_cache,
-            diff_state,
-            objects,
-            |change| -> Result<_, Infallible> {
-                track(change, &mut their_changes);
-                Ok(std::ops::ControlFlow::Continue(()))
-            },
-            gix_diff::tree_with_rewrites::Options {
-                location: Some(Location::Path),
-                rewrites: options.rewrites,
+                rewrites: None,
             },
         )?;
     }
@@ -127,22 +116,48 @@ where
     // directory rename carries along are moved before either side's lookup tree
     // is built. `call_depth` is what `marker_size_multiplier` counts: both grow
     // by one per virtual merge base.
-    let directory_rename_conflicts = if options.rewrites.is_some() {
+    let mut needed_rename_limit = 0;
+    let mut our_changes = Vec::new();
+    let mut their_changes = Vec::new();
+    let directory_rename_conflicts = if let Some(rewrites) = options.rewrites {
+        let mut info = crate::tree::dir_renames::collect_merge_info(objects, side_tree_ids)?;
+        let mut dir_rename_count: [_; 3] = Default::default();
+        let [our_raw, their_raw] = &mut side_changes;
+        for (side, changes) in [(1, our_raw), (2, their_raw)] {
+            let (needed, counts) = crate::tree::dir_renames::detect_regular_renames(
+                &mut info,
+                side,
+                changes,
+                rename_score(&rewrites),
+                options.rename_limit,
+                base_tree.kind(),
+            );
+            // `renames->needed_limit` keeps the larger of the two sides (merge-ort.c:3472-3473).
+            needed_rename_limit = needed_rename_limit.max(needed);
+            dir_rename_count[side] = counts;
+        }
+        let [ours, theirs] = side_changes;
+        ours.into_iter().for_each(|change| track(change, &mut our_changes));
+        theirs.into_iter().for_each(|change| track(change, &mut their_changes));
         crate::tree::dir_renames::detect_and_apply(
-            objects,
+            info,
+            dir_rename_count,
             side_tree_ids,
             [&mut our_changes, &mut their_changes],
             options.directory_renames,
             options.marker_size_multiplier,
         )?
     } else {
+        let [ours, theirs] = side_changes;
+        ours.into_iter().for_each(|change| track(change, &mut our_changes));
+        theirs.into_iter().for_each(|change| track(change, &mut their_changes));
         Vec::new()
     };
 
-    // A directory `gix-diff` saw moving wholesale is not a change merge-ort knows
-    // about: it sees the file renames inside it, which are tracked as leaves. Keeping
-    // the tree-mode rewrite in the lookup tree would mark its directories as changed
-    // nodes even after relocated paths were placed beneath them.
+    // A directory that moved whole is not a change merge-ort knows about: it sees the
+    // file renames inside it, which are tracked as leaves. Keeping the tree-mode rewrite
+    // in the lookup tree would mark its directories as changed nodes even after
+    // relocated paths were placed beneath them.
     let is_directory_rewrite =
         |change: &Change| matches!(change, Change::Rewrite { .. }) && change.entry_mode().is_tree();
     let mut our_tree = TreeNodes::new();
@@ -1660,6 +1675,7 @@ where
         tree: editor,
         conflicts,
         failed_on_first_unresolved_conflict: failed_on_first_conflict,
+        needed_rename_limit,
     })
 }
 
@@ -1785,4 +1801,15 @@ fn index_entry_at_path(
         id: *id,
         path_hint: Some(hint),
     })
+}
+
+/// merge-ort's `opt->rename_score` in `MAX_SCORE` units, from the similarity `rewrites`
+/// asks for: `-Xfind-renames=<n>` arrives as `<n> / MAX_SCORE` in an `f32`, whose
+/// rounding error is far below one unit, so rounding gives `<n>` back. A percentage of
+/// `None` only accepts identical content, which is a score of `MAX_SCORE`.
+fn rename_score(rewrites: &gix_diff::Rewrites) -> u32 {
+    use gix_diff::diffcore_rename::MAX_SCORE;
+    rewrites
+        .percentage
+        .map_or(MAX_SCORE as u32, |p| (f64::from(p) * MAX_SCORE).round() as u32)
 }

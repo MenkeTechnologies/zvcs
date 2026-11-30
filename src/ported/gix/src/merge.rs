@@ -127,6 +127,9 @@ pub mod tree {
         /// `true` if `conflicts` contains only a single *unresolved* conflict in the last slot, but possibly more resolved ones.
         /// This also makes this outcome a very partial merge that cannot be completed.
         pub failed_on_first_unresolved_conflict: bool,
+        /// The rename limit inexact rename detection would have needed, or `0` if the
+        /// configured one sufficed: merge-ort's `renames.needed_limit`.
+        pub needed_rename_limit: usize,
     }
 
     impl Outcome<'_> {

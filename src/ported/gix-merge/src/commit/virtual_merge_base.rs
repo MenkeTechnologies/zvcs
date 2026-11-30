@@ -9,6 +9,10 @@ pub struct Outcome {
     pub commit_id: gix_hash::ObjectId,
     /// The hash of the merged tree.
     pub tree_id: gix_hash::ObjectId,
+    /// The largest [`needed_rename_limit`](crate::tree::Outcome::needed_rename_limit) of the merges
+    /// performed here: merge-ort recurses with the same `opt->priv`, whose
+    /// `renames.needed_limit` only ever grows (merge-ort.c:3472-3473).
+    pub needed_rename_limit: usize,
 }
 
 /// One of the base-merges performed while folding several merge-bases into one, kept so a caller
@@ -157,6 +161,7 @@ pub(super) mod function {
         options.marker_size_multiplier = options.marker_size_multiplier.saturating_add(1);
         let mut virtual_merge_bases = Vec::new();
         let mut inner_merges = Vec::new();
+        let mut needed_rename_limit = 0;
         let mut tree_id = None;
         while let Some(next_commit_id) = others.pop() {
             // Recorded before the merge: this is `opt->branch1`'s tree for the iteration, which is
@@ -185,6 +190,7 @@ pub(super) mod function {
             if out.tree_merge.conflicts.iter().any(|c| c.resolution.is_err()) {
                 return Err(Error::VirtualMergeBaseConflict.into());
             }
+            needed_rename_limit = needed_rename_limit.max(out.tree_merge.needed_rename_limit);
             inner_merges.push(super::InnerMerge {
                 our_tree_id,
                 conflicts: out.tree_merge.conflicts.clone(),
@@ -206,6 +212,7 @@ pub(super) mod function {
             super::Outcome {
                 virtual_merge_bases: nonempty::NonEmpty::from_vec(virtual_merge_bases)
                     .expect("the virtual merge-base process always creates at least one commit"),
+                needed_rename_limit,
                 commit_id: merged_commit_id,
                 tree_id: tree_id.map_or_else(
                     || {

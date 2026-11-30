@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use bstr::{BStr, BString, ByteSlice, ByteVec};
-use gix_diff::tree_with_rewrites::{Change, ChangeRef};
+use gix_diff::tree_with_rewrites::Change;
 use gix_hash::ObjectId;
 use gix_object::{
     tree,
@@ -237,13 +237,13 @@ pub type ChangeListRef = [TrackedChange];
 /// handle *their* changes that fall within them.
 /// Note that it also rewrites `change` if it is a copy, turning it into an addition so copies don't have an effect
 /// on the merge algorithm.
-pub fn track(change: ChangeRef<'_>, changes: &mut ChangeList) {
-    if change.entry_mode().is_tree() && matches!(change, ChangeRef::Modification { .. }) {
+pub fn track(change: Change, changes: &mut ChangeList) {
+    if change.entry_mode().is_tree() && matches!(change, Change::Modification { .. }) {
         return;
     }
     let is_tree = change.entry_mode().is_tree();
     changes.push(TrackedChange {
-        inner: match change.into_owned() {
+        inner: match change {
             Change::Rewrite {
                 id,
                 entry_mode,

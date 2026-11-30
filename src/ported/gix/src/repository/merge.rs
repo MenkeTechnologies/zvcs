@@ -135,8 +135,15 @@ impl Repository {
                 Err(_) => gix_merge::tree::DirectoryRenames::default(),
             },
         };
+        // `merge_recursive_config()` reads `diff.renamelimit`, then lets `merge.renamelimit`
+        // override it (merge-ort.c:5458-5459); `opt->rename_limit` starts at -1 (:5504).
+        let rename_limit = ["merge.renameLimit", "diff.renameLimit"]
+            .into_iter()
+            .find_map(|key| self.config.resolved.integer(key).ok().flatten())
+            .unwrap_or(-1);
         Ok(gix_merge::tree::Options {
             rewrites,
+            rename_limit,
             blob_merge: self.blob_merge_options()?,
             blob_merge_command_ctx: self.command_context()?,
             fail_on_conflict: None,
@@ -178,6 +185,7 @@ impl Repository {
             tree,
             conflicts,
             failed_on_first_unresolved_conflict,
+            needed_rename_limit,
         } = gix_merge::tree(
             ancestor_tree.as_ref(),
             our_tree.as_ref(),
@@ -200,6 +208,7 @@ impl Repository {
             },
             conflicts,
             failed_on_first_unresolved_conflict,
+            needed_rename_limit,
         })
     }
 
@@ -236,6 +245,7 @@ impl Repository {
                     tree,
                     conflicts,
                     failed_on_first_unresolved_conflict,
+                    needed_rename_limit,
                 },
             merge_base_tree_id,
             merge_bases,
@@ -261,6 +271,7 @@ impl Repository {
             },
             conflicts,
             failed_on_first_unresolved_conflict,
+            needed_rename_limit,
         };
         Ok(crate::merge::commit::Outcome {
             tree_merge,
@@ -318,6 +329,7 @@ impl Repository {
             virtual_merge_bases,
             commit_id,
             tree_id,
+            needed_rename_limit: _,
         } = gix_merge::commit::virtual_merge_base(
             first,
             second,

@@ -446,18 +446,17 @@ pub fn merge_tree(args: &[String]) -> Result<ExitCode> {
             let mut rec: Vec<u8> = vec![if conflicted { b'0' } else { b'1' }, sep];
             // `--stdin` forces NUL framing (git's `line_termination = '\0'`), so
             // the body is always rendered in the `-z` shape regardless of `-z`.
-            rec.extend_from_slice(&render_outcome(
-                &repo,
-                &mut outcome,
-                name_only,
-                show_messages,
-                true,
-                conflicted,
-                s1,
-                s2,
-            )?);
-            rec.push(sep);
+            let (body, needed_rename_limit) =
+                render_outcome(&repo, &mut outcome, name_only, show_messages, true, conflicted, s1, s2)?;
+            rec.extend_from_slice(&body);
             out.write_all(&rec)?;
+            // The warning closes `merge_display_update_messages()`, before the record's
+            // closing `putchar(line_termination)`.
+            if needed_rename_limit != 0 {
+                out.flush()?;
+                warn_rename_limit(needed_rename_limit);
+            }
+            out.write_all(&[sep])?;
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -579,7 +578,7 @@ pub fn merge_tree(args: &[String]) -> Result<ExitCode> {
 
     let conflicted = outcome.has_unresolved_conflicts(TreatAsUnresolved::git());
 
-    let buf = render_outcome(
+    let (buf, needed_rename_limit) = render_outcome(
         &repo,
         &mut outcome,
         name_only,
@@ -589,7 +588,12 @@ pub fn merge_tree(args: &[String]) -> Result<ExitCode> {
         spec1,
         spec2,
     )?;
-    std::io::stdout().lock().write_all(&buf)?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&buf)?;
+    if needed_rename_limit != 0 {
+        stdout.flush()?;
+        warn_rename_limit(needed_rename_limit);
+    }
     Ok(exit_code(conflicted))
 }
 
@@ -899,6 +903,10 @@ fn sort_dirs_next_to_their_children(one: &[u8], two: &[u8]) -> std::cmp::Orderin
 /// lines (or bare paths under `--name-only`), then the message block. This is
 /// exactly what `real_merge` prints for a non-`--stdin` merge; the batch path
 /// wraps it with the clean flag and trailing separator.
+///
+/// The second value is the rename limit `diff_warn_rename_limit()` warns about once
+/// the bytes are out, which only a merge that shows its messages reaches
+/// (merge-ort.c:4890-4891), and `0` when there is nothing to warn about.
 #[allow(clippy::too_many_arguments)]
 fn render_outcome(
     repo: &gix::Repository,
@@ -909,7 +917,7 @@ fn render_outcome(
     conflicted: bool,
     label1: &str,
     label2: &str,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, usize)> {
     let how = TreatAsUnresolved::git();
     // Render everything up front so an unrenderable conflict class fails before
     // a single byte reaches stdout.
@@ -985,9 +993,21 @@ fn render_outcome(
                 buf.extend_from_slice(m.text.as_bytes());
             }
         }
+        return Ok((buf, outcome.needed_rename_limit));
     }
 
-    Ok(buf)
+    Ok((buf, 0))
+}
+
+/// `diff_warn_rename_limit("merge.renamelimit", needed, 0)` (diff.c:7018-7029), the
+/// last thing `merge_display_update_messages()` does. Its `fflush(stdout)` is the
+/// caller's.
+fn warn_rename_limit(needed_rename_limit: usize) {
+    gix::diff::diffcore_rename::Warnings {
+        needed_rename_limit,
+        degraded_cc_to_c: false,
+    }
+    .emit("merge.renamelimit");
 }
 
 /// Select `wanted` as the command mode, reporting git's parse-options clash

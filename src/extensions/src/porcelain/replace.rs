@@ -912,6 +912,12 @@ fn lookup_commit_reference(repo: &gix::Repository, oid: ObjectId) -> Option<gix:
         ));
         return None;
     }
+    // Parsing the commit is what runs `prepare_commit_graft()`: `parse_commit_buffer()`
+    // looks the commit up in the graft table (commit.c:554), and the first lookup
+    // reads `info/grafts`, printing its deprecation advice and `bad graft data`
+    // errors (commit.c:287-314). `--graft <commit>` therefore advertises the
+    // deprecation as soon as it parses `<commit>`.
+    let _ = repo.commit_grafts();
     GRAFTS_PREPARED.store(true, std::sync::atomic::Ordering::Relaxed);
     Some(object.into_commit())
 }

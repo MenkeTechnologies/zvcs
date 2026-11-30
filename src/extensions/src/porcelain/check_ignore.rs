@@ -445,6 +445,21 @@ pub fn check_ignore(args: &[String]) -> Result<ExitCode> {
             // happily descends into `../…`. [`escaping_hit`] is that walk.
             if rel.split(|&b| b == b'/').any(|c| c == b"..") {
                 escaping_hit(&repo, &root_abs, rel.as_bstr(), is_dir)?
+            } else if *match_has_slash {
+                // `last_matching_pattern()` takes `item->match` as it is, trailing
+                // `/` and all (dir.c:1813-1828): `prep_exclude()` descends into
+                // every component — the last one too — checking each as a
+                // directory and loading its `.gitignore`, and only then is
+                // `<path>/` itself matched, with an empty basename
+                // (dir.c:1428-1470). So `log/` is ignored by `log/.gitignore`'s
+                // `*`, and `q/` by `q/**`, though neither matches the directory
+                // `log` or `q`. The stack decides normalised paths only, so
+                // [`escaping_hit`] makes that walk; `resolve_dtype()` lstat()s
+                // `<path>/` for a directory-only pattern (dir.c:2373-2391).
+                let mut with_slash = rel.clone();
+                with_slash.push(b'/');
+                let disk_dir = std::fs::metadata(&on_disk).map(|m| m.is_dir()).unwrap_or(false);
+                escaping_hit(&repo, &root_abs, with_slash.as_bstr(), disk_dir)?
             } else {
                 match leading_dir_hit(&mut stack, rel.as_bstr())? {
                     Some(hit) => Some(hit),

@@ -228,11 +228,24 @@ pub fn checkout(args: &[String]) -> Result<ExitCode> {
     result
 }
 
+/// An index still held when a switch writes it is the result of `merge_working_tree()`'s
+/// `unpack_trees()` between two identical trees (builtin/checkout.c:916, :927), which moved
+/// nothing but still marks it `updated_workdir` (unpack-trees.c:2096) for the
+/// `post-index-change` hook of that write.
+fn mark_held_switch_result() {
+    if crate::held_index::is_held() {
+        crate::index_racy::mark_updated_workdir();
+    }
+}
+
 /// Write the index a successful switch refreshed but never handed to a two-way merge, and drop
 /// it when the switch failed — git's `merge_working_tree()` commits its lock only on success.
 pub(crate) fn settle_refreshed_index(result: &Result<ExitCode>) -> Result<()> {
     match result {
-        Ok(code) if *code == ExitCode::SUCCESS => crate::held_index::flush(),
+        Ok(code) if *code == ExitCode::SUCCESS => {
+            mark_held_switch_result();
+            crate::held_index::flush()
+        }
         _ => {
             crate::held_index::discard();
             Ok(())
@@ -4278,6 +4291,9 @@ pub(super) fn update_worktree_to_tree(
     // (unpack-trees.c:2088-2092), so the index git leaves here carries a cache-tree.
     super::write_tree::invalidate_untracked_changes(untracked_before.as_ref(), &mut index);
     super::write_tree::rebuild_cache_tree(repo, &mut index);
+    // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
+    // `post-index-change` hook.
+    crate::index_racy::mark_updated_workdir();
     crate::index_racy::write(repo, &mut index)?;
     // `*o->dst_index = o->internal.result` (unpack-trees.c:2097-2098): the index just written
     // stays `the_repository->index` for `show_local_changes()`.
@@ -4559,6 +4575,9 @@ pub(super) fn reset_worktree_to_tree(repo: &gix::Repository, new_tree: ObjectId)
     // (unpack-trees.c:2088-2092), so the index git leaves here carries a cache-tree.
     super::write_tree::carry_untracked_cache(&old, &mut new_index);
     super::write_tree::rebuild_cache_tree(repo, &mut new_index);
+    // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
+    // `post-index-change` hook.
+    crate::index_racy::mark_updated_workdir();
     crate::index_racy::write(repo, &mut new_index)?;
     // The in-progress merge, cherry-pick or revert this abandons is dropped by
     // `update_refs_for_switch()`, after the transition message — not here, where
@@ -4578,6 +4597,7 @@ pub(super) fn show_local_changes(rev: &str, quiet: bool) -> Result<()> {
     // It runs at the tail of `merge_working_tree()`, after the index is written; a switch
     // that moved nothing still writes the index its refresh changed. `run_diff_index()`
     // then diffs that in-memory index, not one read back from disk (builtin/checkout.c:930-931).
+    mark_held_switch_result();
     let in_memory = crate::held_index::flush_and_take_in_memory()?;
     if quiet {
         return Ok(());

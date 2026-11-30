@@ -625,6 +625,10 @@ pub fn update_index(args: &[String]) -> Result<ExitCode> {
                 } else {
                     gix::index::file::split::Request::Keep
                 };
+                // `the_repository->index->updated_skipworktree = 1`, set as soon as the index is
+                // read (builtin/update-index.c:1114), so every write this command makes hands the
+                // `post-index-change` hook `0 1`.
+                crate::index_racy::mark_updated_skipworktree();
                 if let Err(err) = crate::index_racy::write_locked(&ctx.repo, &mut ctx.index, write_options, request) {
                     // `do_write_index()` dies on its own over a split index that is also sparse
                     // (read-cache.c:2999-3000), after the new shared half is in place.

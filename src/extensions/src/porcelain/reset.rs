@@ -1020,6 +1020,9 @@ pub fn reset(args: &[String]) -> Result<ExitCode> {
             // index it writes carries a cache-tree built from the target tree itself.
             index.prime_cache_tree(&repo.objects, &target_tree)?;
         }
+        // `reset_index()` is an `unpack_trees()` into the index (builtin/reset.c:117), which marks
+        // it `updated_workdir` (unpack-trees.c:2096) for the `post-index-change` hook.
+        crate::index_racy::mark_updated_workdir();
         crate::index_racy::write(&repo, &mut index)?;
         // `if (!pathspec.nr && !unborn)`: an unborn branch has no ref to move and
         // no previous HEAD to save, so `reset_refs()` is skipped outright.
@@ -1382,6 +1385,9 @@ fn finish_mixed(
     // `read_from_tree()` (builtin/reset.c:494), which stages the differences entry by
     // entry and so invalidates only the paths that actually moved.
     super::write_tree::carry_cache_tree_invalidating_changes(repo, old_index, index);
+    // `the_repository->index->updated_skipworktree = 1` once `read_from_tree()` succeeded
+    // (builtin/reset.c:499), for the `post-index-change` hook.
+    crate::index_racy::mark_updated_skipworktree();
     crate::index_racy::write(repo, index)?;
     Ok(())
 }
@@ -1972,6 +1978,9 @@ fn reset_worktree_hard(
     // (unpack-trees.c:2088-2092), so the index git leaves here carries a cache-tree.
     super::write_tree::carry_untracked_cache(old, &mut new_index);
     super::write_tree::rebuild_cache_tree(repo, &mut new_index);
+    // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
+    // `post-index-change` hook.
+    crate::index_racy::mark_updated_workdir();
     crate::index_racy::write(repo, &mut new_index)?;
     Ok(())
 }

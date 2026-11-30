@@ -767,6 +767,9 @@ fn merge_and_apply(
         attr_root,
         should_interrupt,
     )?;
+    // `checkout()`'s `unpack_trees()` succeeded (merge-ort.c:4643), which marks the index
+    // `updated_workdir` (unpack-trees.c:2096) for the `post-index-change` hook its writer runs.
+    crate::index_racy::mark_updated_workdir();
     // Every merge-shaped verb — `merge` and its strategies, `pull`, `am`, `rebase`,
     // `cherry-pick`, `revert`, `stash apply`, `checkout`'s autostash — reaches its
     // finished index through this one function and then writes it, so this is where

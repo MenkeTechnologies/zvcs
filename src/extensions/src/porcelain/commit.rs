@@ -4487,6 +4487,12 @@ impl PartialIndex {
         // A valid cache-tree in the false index is what makes the tree build below
         // cheap and what a hook's own `git add` extends rather than rebuilds.
         super::write_tree::update_cache_tree_quietly(repo, &mut index);
+        // `create_base_index()` builds it with an `unpack_trees()` of HEAD, which marks it
+        // `updated_workdir` (unpack-trees.c:2096) for the `post-index-change` hook; with no
+        // HEAD it only discards the index (builtin/commit.c:316-319, :336).
+        if repo.head_id().is_ok() {
+            crate::index_racy::mark_updated_workdir();
+        }
         crate::index_racy::write(repo, &mut index)?;
         Ok(Self { path, index, real })
     }

@@ -510,6 +510,9 @@ fn write_split_holding(
         write_locked_inner(repo, index, held, options, request)
     };
     crate::sparse_index::after_write(repo, index, prepared);
+    if result.is_ok() {
+        run_post_index_change(repo);
+    }
     result
 }
 
@@ -534,7 +537,39 @@ pub fn write_locked(
     smudge_racily_clean(repo, index);
     let result = write_locked_inner(repo, index, None, options, request);
     crate::sparse_index::after_write(repo, index, prepared);
+    if result.is_ok() {
+        run_post_index_change(repo);
+    }
     result
+}
+
+thread_local! {
+    /// `istate->updated_workdir` and `istate->updated_skipworktree` (read-cache-ll.h:177-178)
+    /// of the index the command will write next.
+    static UPDATED: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096): the index the next write
+/// commits is the result of an `unpack_trees()` that succeeded, whether or not it touched the
+/// work tree.
+pub(crate) fn mark_updated_workdir() {
+    UPDATED.with(|u| u.set((true, u.get().1)));
+}
+
+/// `istate->updated_skipworktree = 1`: set by `update-index` once it has read the index
+/// (builtin/update-index.c:1114) and by `reset --mixed` once it has read the tree into it
+/// (builtin/reset.c:499).
+pub(crate) fn mark_updated_skipworktree() {
+    UPDATED.with(|u| u.set((u.get().0, true)));
+}
+
+/// The tail of `do_write_locked_index()` (read-cache.c:3166-3170): once the index is on disk,
+/// the `post-index-change` hooks run with the two flags as arguments, and both flags are
+/// cleared for the next write. A hook's exit status is ignored.
+fn run_post_index_change(repo: &gix::Repository) {
+    let (workdir, skipworktree) = UPDATED.with(|u| u.replace((false, false)));
+    let flag = |set: bool| if set { "1" } else { "0" };
+    let _ = crate::hooks::run(repo, "post-index-change", &[flag(workdir), flag(skipworktree)], None);
 }
 
 /// The serialisation half of [`write_locked`], so the two entry points above can each run

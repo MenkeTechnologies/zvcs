@@ -1025,7 +1025,7 @@ pub fn cherry_pick(args: &[String]) -> Result<ExitCode> {
 /// the index written back under `COMMIT_LOCK | SKIP_IF_UNCHANGED`. An entry the refresh hashes
 /// reads its attributes, and with them the index's sparse patterns (attr.c:821). The refresh
 /// `pick_commits()` repeats (sequencer.c:5134) finds the index it just wrote and moves nothing.
-fn read_and_refresh_cache(repo: &gix::Repository, index: &mut gix::index::File) -> Result<()> {
+pub(super) fn read_and_refresh_cache(repo: &gix::Repository, index: &mut gix::index::File) -> Result<()> {
     if repo.workdir().is_none() {
         return Ok(());
     }
@@ -2896,7 +2896,14 @@ fn update_clean_worktree(
     new_index.unshare_entries_built_from_trees(old);
     super::write_tree::carry_untracked_cache(old, &mut new_index);
     super::write_tree::rebuild_cache_tree(repo, &mut new_index);
-    crate::index_racy::write(repo, &mut new_index)?;
+    // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
+    // `post-index-change` hook. A conflicted pick is written once, by the caller, after
+    // `record_conflicted_index_entries()`: `do_recursive_merge()` has the one
+    // `write_locked_index()` (sequencer.c:800).
+    crate::index_racy::mark_updated_workdir();
+    if conflicts.is_empty() {
+        crate::index_racy::write(repo, &mut new_index)?;
+    }
     Ok(new_index)
 }
 

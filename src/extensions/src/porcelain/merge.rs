@@ -5995,6 +5995,9 @@ pub(super) fn update_worktree(
     // (unpack-trees.c:2088-2092), so the index git leaves here carries a cache-tree.
     super::write_tree::carry_untracked_cache(old, &mut new_index);
     super::write_tree::rebuild_cache_tree(repo, &mut new_index);
+    // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
+    // `post-index-change` hook.
+    crate::index_racy::mark_updated_workdir();
     crate::index_racy::write(repo, &mut new_index)?;
 
     Ok(())

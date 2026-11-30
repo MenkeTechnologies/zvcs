@@ -575,6 +575,11 @@ pub fn revert(args: &[String]) -> Result<ExitCode> {
             unreachable!("reported by setup_revisions_fatal above")
         }
     };
+    // `sequencer_pick_revisions()` opens with `read_and_refresh_cache()` (sequencer.c:5677),
+    // the refresh `cherry-pick` shares, written back when it renewed any stat data, before
+    // `walk_revs_populate_todo()` looks at the selection.
+    let mut index = repo.index_or_load_from_head()?.into_owned();
+    super::cherry_pick::read_and_refresh_cache(&repo, &mut index)?;
     // `walk_revs_populate_todo`'s tail: a selection that names no commit at all
     // is refused before any sequencer state is written.
     if commits.is_empty() {
@@ -1328,7 +1333,10 @@ fn revert_one(
         return Ok(Step::Failed(ExitCode::from(1)));
     }
 
-    apply(repo, &changed_set, merged_tree, &merged, attr_root)?;
+    let mut index = apply(repo, &changed_set, merged_tree, &merged, attr_root)?;
+    if !changed_set.is_empty() {
+        crate::index_racy::write(repo, &mut index)?;
+    }
 
     if o.no_commit {
         let git_dir = repo.git_dir();
@@ -1778,7 +1786,10 @@ fn apply(
     // carries one. The caller may still add conflict stages on top; it invalidates those paths
     // itself, because a node validated here would otherwise outlive the entries it describes.
     super::write_tree::carry_and_repair_cache_tree(repo, &before, &mut index);
-    crate::index_racy::write(repo, &mut index)?;
+    // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096). The caller writes the
+    // index once, after any conflict stages: `do_recursive_merge()` has the one
+    // `write_locked_index()` (sequencer.c:800), so `post-index-change` runs once per pick.
+    crate::index_racy::mark_updated_workdir();
     Ok(index)
 }
 

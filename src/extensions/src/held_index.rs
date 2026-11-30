@@ -80,3 +80,8 @@ pub fn flush_and_take_in_memory() -> anyhow::Result<Option<gix::index::File>> {
 pub fn discard() {
     HELD.with(|held| held.borrow_mut().take());
 }
+
+/// Whether an index is held, waiting for [`flush`] or [`take`].
+pub fn is_held() -> bool {
+    HELD.with(|held| held.borrow().is_some())
+}

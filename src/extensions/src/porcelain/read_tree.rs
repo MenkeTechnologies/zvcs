@@ -243,6 +243,10 @@ fn write_index(repo: &gix::Repository, index: &mut gix::index::File, o: &Opts) -
             Err(_) => crate::git_fatal!("unable to write new index file"),
         }
     }
+    // Every shape, `--empty` included, is an `unpack_trees()` into the index
+    // (builtin/read-tree.c:275), which marks it `updated_workdir` (unpack-trees.c:2096)
+    // for the `post-index-change` hook.
+    crate::index_racy::mark_updated_workdir();
     crate::index_racy::write_with(repo, index, write_options(repo, o))?;
     Ok(())
 }

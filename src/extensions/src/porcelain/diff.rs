@@ -1251,7 +1251,7 @@ impl<'repo> AttrChecks<'repo> {
         })
     }
 
-    fn ws_rules(&mut self) -> &mut WsRules<'repo> {
+    pub(crate) fn ws_rules(&mut self) -> &mut WsRules<'repo> {
         let repo = self.repo;
         self.ws.get_or_insert_with(|| WsRules::new(repo))
     }
@@ -1273,12 +1273,21 @@ fn text_arm_ws_rule(
     if delta.unmerged || (r.irreversible_delete && matches!(delta.new, NewSide::Absent)) || (an.binary && !r.text) {
         return Ok(None);
     }
-    let mut rule = rules.rule(delta.path.as_bstr())?;
-    // "symlink being an incomplete line is not a news" (diff.c:4011-4013).
-    if delta.new_kind() == Some(EntryKind::Link) {
+    pair_ws_rule(rules, delta.path.as_bstr(), delta.new_kind() == Some(EntryKind::Link)).map(Some)
+}
+
+/// `ws_rule = whitespace_rule(o->repo->index, name_b)` and the symlink adjustment that
+/// follows it, as `builtin_diff()` (diff.c:4009-4013), `emit_rewrite_diff()`
+/// (diff.c:1910-1914) and `builtin_checkdiff()` (diff.c:4276-4281) each write it: every
+/// renderer that reaches one of those asks through here, over the one [`WsRules`] its
+/// command keeps for the process. The `Err` is `whitespace_rule()`'s `die()`.
+pub(crate) fn pair_ws_rule(rules: &mut WsRules<'_>, name_b: &gix::bstr::BStr, new_is_link: bool) -> Result<u32, String> {
+    let mut rule = rules.rule(name_b)?;
+    // "symlink being an incomplete line is not a news".
+    if new_is_link {
         rule &= !diff_color::WS_INCOMPLETE_LINE;
     }
-    Ok(Some(rule))
+    Ok(rule)
 }
 
 /// `must_show_header`: set by `fill_metainfo()` for a copy, a rename and a `-B`
@@ -1298,7 +1307,14 @@ fn must_show_header(delta: &Delta) -> bool {
 /// of the lookup (diff.c:3999-4004), and nothing of the `---`/`+++` lines or the hunks.
 /// A lookup that dies leaves exactly that much of the pair behind.
 fn header_before_ws_rule(delta: &Delta, rendered: &[u8]) -> usize {
-    if !must_show_header(delta) {
+    patch_header_kept(must_show_header(delta), rendered)
+}
+
+/// [`header_before_ws_rule`] for a renderer with pair types of its own: of a text pair's
+/// rendered patch, the header `builtin_diff()` emits ahead of `whitespace_rule()` when
+/// `must_show_header` is set (diff.c:3999-4004), or nothing.
+pub(crate) fn patch_header_kept(must_show_header: bool, rendered: &[u8]) -> usize {
+    if !must_show_header {
         return 0;
     }
     rendered.windows(5).position(|w| w == b"\n--- ").map_or(rendered.len(), |at| at + 1)
@@ -8025,16 +8041,39 @@ fn commit_patch_with(
 /// `git log -L` / `git show -L`'s per-commit patch: `line_log_queue_pairs()`'
 /// filepairs rendered by the same pipeline as `-p`, with each file's hunks clipped
 /// to the ranges tracked at this commit (`builtin_diff`'s `line_ranges`).
+///
+/// The patch is painted as `-p`'s is, each pair by the rule `whitespace_rule()` answers for
+/// it through `checks` — the command's one `whitespace` check, held across the walk. A
+/// lookup that dies is a [`DiedInFlush`] carrying the pairs ahead of it and, for a pair
+/// whose header must show, that header.
 pub(crate) fn line_range_patch(
     repo: &gix::Repository,
+    checks: &mut AttrChecks<'_>,
     pairs: &[(super::line_log::Pair, Vec<super::line_log::Range>)],
     ctx: u32,
-    ws: Whitespace,
+    patch: &PatchOpts,
 ) -> Result<Vec<u8>> {
-    let r = patch_render(repo, &PatchOpts { ctx, ws, ..Default::default() });
+    let opts = PatchOpts {
+        ctx,
+        ws: patch.ws,
+        colors: patch.colors.clone(),
+        ws_error_highlight: patch.ws_error_highlight,
+        ..Default::default()
+    };
+    let r = patch_render(repo, &opts);
     let mut cache = repo.diff_resource_cache_for_tree_diff()?;
     let hash_kind = repo.object_hash();
+    let ws_rule = diff_color::whitespace_rule_cfg(repo);
+    let paint_opts = diff_color::PaintOptions {
+        ws_error_highlight: opts.ws_error_highlight,
+        indicators: opts.indicators,
+        ..Default::default()
+    };
+    let paint = |plain: &[u8], files: &[diff_color::FilePaint]| {
+        diff_color::colorize_patch_ex(plain, &opts.colors, &paint_opts, files, diff_color::FilePaint::new(ws_rule), &opts.extra)
+    };
     let mut out: Vec<u8> = Vec::new();
+    let mut files: Vec<diff_color::FilePaint> = Vec::new();
     for (pair, ranges) in pairs {
         let new = match pair.new {
             Some((id, kind)) => NewSide::Blob(id, kind),
@@ -8061,7 +8100,7 @@ pub(crate) fn line_range_patch(
             // no hunk left to print, which is what stock does with `git log -L
             // <range>:<file> -w` (verified against git 2.55.0: the commit's
             // header still prints, its patch does not).
-            ws,
+            opts.ws,
             true,
             hash_kind,
             None,
@@ -8073,9 +8112,27 @@ pub(crate) fn line_range_patch(
             false,
             &IgnoreOpts::default(),
         )?;
+        let rule = text_arm_ws_rule(checks.ws_rules(), &delta, &an, &r);
+        let before = out.len();
         render_patch(&mut out, repo, &delta, &an, &r)?;
+        let file_ws_rule = match rule {
+            Ok(rule) => rule.unwrap_or(ws_rule),
+            Err(msg) => {
+                // The `die()` leaves the pairs before this one out, and of this one only
+                // its header (diff.c:3999-4004).
+                let kept = header_before_ws_rule(&delta, &out[before..]);
+                out.truncate(before + kept);
+                if kept != 0 {
+                    files.push(diff_color::FilePaint::new(ws_rule));
+                }
+                return Err(died_in_flush(crate::fatal::die(msg), paint(&out, &files)));
+            }
+        };
+        if out.len() != before {
+            files.push(diff_color::FilePaint { ws_rule: file_ws_rule, blank_at_eof: an.blank_at_eof, word_regex: None });
+        }
     }
-    Ok(out)
+    Ok(paint(&out, &files))
 }
 
 fn toggle_exec(k: EntryKind) -> EntryKind {

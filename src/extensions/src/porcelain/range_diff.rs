@@ -1003,10 +1003,6 @@ struct Opts {
     /// `regcomp_or_die()` a word diff raises once it first compiles its regex, in
     /// `init_diff_words_data()` from the first rendered patch (diff.c:2346-2355).
     extra: std::result::Result<diff_color::ExtraPaint, String>,
-    /// `whitespace_rule()` for the diff-of-diffs' two synthetic blobs, which comes
-    /// entirely from `core.whitespace`: the filespecs are named `a` and `b`
-    /// (range-diff.c:495), and this port reads no `whitespace` gitattribute.
-    ws_rule: u32,
     /// `o->ws_error_highlight`: `--ws-error-highlight=<kind>`, else
     /// `diff.wsErrorHighlight`, else `WSEH_NEW`.
     ws_error_highlight: u32,
@@ -1077,7 +1073,6 @@ pub fn range_diff(args: &[String]) -> Result<ExitCode> {
         colors: diff_color::DiffColors::disabled(),
         dual: true,
         extra: Ok(diff_color::ExtraPaint::default()),
-        ws_rule: diff_color::WS_DEFAULT_RULE,
         ws_error_highlight: diff_color::WSEH_NEW,
         pickaxe: None,
         pickaxe_fatal: None,
@@ -2074,9 +2069,8 @@ pub fn range_diff(args: &[String]) -> Result<ExitCode> {
     opts.extra = move_word
         .resolve(&repo)
         .map_err(|msg| msg.trim_start_matches("fatal: ").to_string());
-    // `whitespace_rule()` and `o->ws_error_highlight`, both read only by
-    // `emit_line_ws_markup()` and so both invisible until color is on.
-    opts.ws_rule = diff_color::whitespace_rule_cfg(&repo);
+    // `o->ws_error_highlight`, read only by `emit_line_ws_markup()` and so invisible
+    // until color is on. The rule it masks is asked per pair, see [`OuterWs`].
     opts.ws_error_highlight = match ws_error_highlight {
         Some(v) => v,
         None => diff_color::ws_error_highlight_default(&repo).unwrap_or(diff_color::WSEH_NEW),
@@ -2276,7 +2270,7 @@ pub fn range_diff(args: &[String]) -> Result<ExitCode> {
     let mut rendered: Vec<u8> = Vec::new();
     // A `die()` inside `patch_diff()` leaves every pair header before it
     // written, so what was rendered goes out ahead of the error.
-    let result = output(&mut rendered, &mut a, &b, &opts, ext.as_ref());
+    let result = output(&mut rendered, &mut a, &b, &opts, ext.as_ref(), &mut OuterWs::new(&repo));
 
     // Everything upstream writes — the pair headers included — goes to
     // `diffopt.file`, which `--output=<file>` has replaced.
@@ -2361,7 +2355,6 @@ pub(super) fn show_range_diff(
         // the same either way.
         dual: true,
         extra: Ok(diff_color::ExtraPaint::default()),
-        ws_rule: diff_color::WS_DEFAULT_RULE,
         ws_error_highlight: diff_color::WSEH_NEW,
         pickaxe: None,
         pickaxe_fatal: None,
@@ -2405,7 +2398,7 @@ pub(super) fn show_range_diff(
     if let Err(msg) = get_correspondences(&mut a, &mut b, opts.creation_factor, opts.max_memory) {
         crate::git_fatal!("{msg}");
     }
-    output(out, &mut a, &b, &opts, None)?;
+    output(out, &mut a, &b, &opts, None, &mut OuterWs::new(repo))?;
     Ok(Ok(()))
 }
 
@@ -3398,8 +3391,11 @@ fn read_patches(
     // upstream prints — `util->i` — count only surviving commits. Assign the
     // index as patches are kept, not from the pre-filter walk position.
     let mut index = 0usize;
+    // The `git log` child's own `whitespace` check (ws.c:84-90): one per range, since
+    // each range is read by a process of its own, built by its first lookup.
+    let mut ws_rules: Option<super::diff::WsRules<'_>> = None;
     for id in ids {
-        match build_patch(repo, id, index, mailmap, matcher, abbrev, notes, &mut order) {
+        match build_patch(repo, id, index, mailmap, matcher, abbrev, notes, &mut order, &mut ws_rules) {
             Ok(Some(patch)) => {
                 out.push(patch);
                 index += 1;
@@ -4157,8 +4153,9 @@ fn ordered_commits(
 /// in force and the commit touches no matching path — the case `git log -- …`
 /// omits from the range entirely.
 #[allow(clippy::too_many_arguments)]
-fn build_patch(
-    repo: &gix::Repository,
+#[allow(clippy::too_many_arguments)]
+fn build_patch<'r>(
+    repo: &'r gix::Repository,
     id: ObjectId,
     index: usize,
     mailmap: &crate::mailmap::Mailmap,
@@ -4166,6 +4163,7 @@ fn build_patch(
     abbrev: &Abbrev,
     notes: &[super::notes::Tree],
     order: &mut OrderFile<'_>,
+    ws_rules: &mut Option<super::diff::WsRules<'r>>,
 ) -> Result<Option<Patch>> {
     let commit = repo.find_object(id)?.try_into_commit()?;
     // The patches are `git log --pretty=medium` output (range-diff.c:54-70), and
@@ -4280,7 +4278,7 @@ fn build_patch(
         if diff_offset == 0 {
             diff_offset = text.len();
         }
-        emit_section(repo, &mut text, section, &mut diffsize)?;
+        emit_section(repo, &mut text, section, &mut diffsize, ws_rules)?;
     }
 
     Ok(Some(Patch {
@@ -4462,12 +4460,29 @@ fn new_side(change: &ChangeDetached) -> Option<(u32, ObjectId)> {
 
 /// Emit one ` ## <path> ##` section plus its rewritten hunks, tallying the
 /// `diffsize` upstream accumulates one line at a time.
-fn emit_section(
-    repo: &gix::Repository,
+fn emit_section<'r>(
+    repo: &'r gix::Repository,
     out: &mut Vec<u8>,
     section: &Section<'_>,
     diffsize: &mut i64,
+    ws_rules: &mut Option<super::diff::WsRules<'r>>,
 ) -> Result<()> {
+    // The child's `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a
+    // pair it takes into its text arm (diff.c:4009-4013) — every pair but a binary one,
+    // since the child runs with neither `-D` nor an external program. Its rule never
+    // reaches the `--no-color` text, but its `tabwidth` warning and its `die()`
+    // (ws.c:107-109) do, the latter as the child's failure.
+    {
+        let (name_b, new_mode, old, new) = section_sides(section);
+        let side = |side: Option<(ObjectId, u32)>| -> Result<Vec<u8>> {
+            side.map_or(Ok(Vec::new()), |(id, mode)| content_of(repo, id, is_gitlink(mode)))
+        };
+        if !is_binary(&side(old)?) && !is_binary(&side(new)?) {
+            let rules = ws_rules.get_or_insert_with(|| super::diff::WsRules::new(repo));
+            super::diff::pair_ws_rule(rules, BStr::new(name_b), new_mode & 0o170000 == 0o120000)
+                .map_err(crate::fatal::die)?;
+        }
+    }
     let mut body: Vec<u8> = Vec::new();
 
     out.extend_from_slice(b" ## ");
@@ -4676,6 +4691,35 @@ impl ConsumeHunk for InnerHunks<'_> {
 
 /// The bytes to diff: a blob from the object database, or a submodule rendered
 /// the way `--submodule=short` renders it.
+/// A section's `p->two->path`, `p->two->mode` and the two sides' blobs, `None` for the
+/// side that does not exist.
+fn section_sides<'s>(section: &'s Section<'_>) -> (&'s [u8], u32, Option<(ObjectId, u32)>, Option<(ObjectId, u32)>) {
+    let mode = |m: &gix::objs::tree::EntryMode| u32::from(m.value());
+    match section {
+        Section::Plain(ChangeDetached::Addition { location, entry_mode, id, .. }) => {
+            (location.as_slice(), mode(entry_mode), None, Some((*id, mode(entry_mode))))
+        }
+        Section::Plain(ChangeDetached::Deletion { location, entry_mode, id, .. }) => {
+            (location.as_slice(), mode(entry_mode), Some((*id, mode(entry_mode))), None)
+        }
+        Section::Plain(ChangeDetached::Modification { location, previous_entry_mode, previous_id, entry_mode, id }) => (
+            location.as_slice(),
+            mode(entry_mode),
+            Some((*previous_id, mode(previous_entry_mode))),
+            Some((*id, mode(entry_mode))),
+        ),
+        Section::Plain(ChangeDetached::Rewrite { location, source_entry_mode, source_id, entry_mode, id, .. }) => (
+            location.as_slice(),
+            mode(entry_mode),
+            Some((*source_id, mode(source_entry_mode))),
+            Some((*id, mode(entry_mode))),
+        ),
+        Section::Paired { old_mode, old_id, new_path, new_mode, new_id, .. } => {
+            (new_path.as_slice(), *new_mode, Some((*old_id, *old_mode)), Some((*new_id, *new_mode)))
+        }
+    }
+}
+
 fn content_of(repo: &gix::Repository, id: ObjectId, is_submodule: bool) -> Result<Vec<u8>> {
     if is_submodule {
         Ok(format!("Subproject commit {}\n", id.to_hex()).into_bytes())
@@ -5220,6 +5264,7 @@ fn output(
     b: &[Patch],
     opts: &Opts,
     ext: Option<&ExtDiff<'_, '_, '_>>,
+    ws: &mut OuterWs<'_>,
 ) -> Result<()> {
     let patch_no_width = decimal_width(1 + a.len().max(b.len()) as u64);
     let mut dashes: Option<String> = None;
@@ -5275,7 +5320,7 @@ fn output(
                 // `dashes` is `find_unique_abbrev()`'s width, which is also the
                 // width `--raw`'s null-id columns print to.
                 let abbrev_len = dashes.as_deref().map_or(0, str::len);
-                flush_pair(out, &a[ai].text, &b[j].text, abbrev_len, opts, ext)?;
+                flush_pair(out, &a[ai].text, &b[j].text, abbrev_len, opts, ext, ws)?;
             }
             a[ai].shown = true;
             j += 1;
@@ -5426,6 +5471,7 @@ fn flush_pair(
     abbrev_len: usize,
     opts: &Opts,
     ext: Option<&ExtDiff<'_, '_, '_>>,
+    ws: &mut OuterWs<'_>,
 ) -> Result<()> {
     // `diffcore_std()` runs the pickaxe before `diff_flush()` (diff.c:7517-7518),
     // and `diff_flush()` returns at once on the empty queue it can leave
@@ -5449,7 +5495,11 @@ fn flush_pair(
         // share `diff_flush_raw()`, then name.
         if fmt & FMT_CHECKDIFF != 0 {
             if !unmodified {
-                check_pair(out, a, b, opts);
+                // `builtin_checkdiff()` asks both for `attr_path`, which is `b` (diff.c:4276-4277).
+                let rules = ws.rules();
+                let rule = super::diff::pair_ws_rule(rules, BStr::new("b"), false).map_err(crate::fatal::die)?;
+                let marker_size = rules.marker_size(BStr::new("b"));
+                check_pair(out, a, b, opts, rule, marker_size);
             }
         } else if fmt & (FMT_RAW | FMT_NAME_STATUS) != 0 {
             out.extend_from_slice(INDENT);
@@ -5570,10 +5620,30 @@ fn flush_pair(
                 return Err(crate::fatal::die(msg));
             }
         } else if !unmodified {
-            patch_diff(out, a, b, opts)?;
+            let rule = super::diff::pair_ws_rule(ws.rules(), BStr::new("b"), false).map_err(crate::fatal::die)?;
+            patch_diff(out, a, b, opts, rule)?;
         }
     }
     Ok(())
+}
+
+/// `whitespace_rule()`'s and `ll_merge_marker_size()`'s checks in range-diff's own
+/// process, which the outer diff asks for the filespec `get_filespec()` names `b`
+/// (range-diff.c:477-495), each built by its first lookup.
+struct OuterWs<'r> {
+    repo: &'r gix::Repository,
+    rules: Option<super::diff::WsRules<'r>>,
+}
+
+impl<'r> OuterWs<'r> {
+    fn new(repo: &'r gix::Repository) -> Self {
+        Self { repo, rules: None }
+    }
+
+    fn rules(&mut self) -> &mut super::diff::WsRules<'r> {
+        let repo = self.repo;
+        self.rules.get_or_insert_with(|| super::diff::WsRules::new(repo))
+    }
 }
 
 /// `pickaxe_match()` (diffcore-pickaxe.c:130-177) for range-diff's one filepair,
@@ -5672,13 +5742,10 @@ fn section_headers() -> &'static crate::userdiff::FuncName {
 /// heuristic nor any `-w`-family flag reaches it. `data.filename` is
 /// `name_b ? name_b : name_a`, and `name_b` is set whenever the two paths differ
 /// — always, here — so every report names `b`.
-fn check_pair(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts) {
+fn check_pair(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts, ws_rule: u32, marker_size: usize) {
     let set = opts.colors.get(diff_color::DiffSlot::New);
     let ws_color = opts.colors.get(diff_color::DiffSlot::Whitespace);
     let reset = opts.colors.reset();
-    // `ll_merge_marker_size()` with no `conflict-marker-size` attribute:
-    // `DEFAULT_CONFLICT_MARKER_SIZE`.
-    const MARKER_SIZE: usize = 7;
 
     let after: Vec<&[u8]> = b.split_inclusive(|c| *c == b'\n').collect();
     let input = InternedInput::new(a, b);
@@ -5699,10 +5766,10 @@ fn check_pair(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts) {
             if body.last() != Some(&b'\n') {
                 body.push(b'\n');
             }
-            if diff_files::is_conflict_marker_sized(&body, MARKER_SIZE) {
+            if diff_files::is_conflict_marker_sized(&body, marker_size) {
                 indented(out, format!("b:{lineno}: leftover conflict marker\n").as_bytes());
             }
-            let bad = diff_color::ws_check(&body, opts.ws_rule);
+            let bad = diff_color::ws_check(&body, ws_rule);
             if bad == 0 {
                 continue;
             }
@@ -5717,13 +5784,13 @@ fn check_pair(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts) {
             out.extend_from_slice(set.as_bytes());
             out.push(b'+');
             out.extend_from_slice(reset.as_bytes());
-            diff_color::ws_check_emit(out, &body, opts.ws_rule, set, reset, ws_color);
+            diff_color::ws_check_emit(out, &body, ws_rule, set, reset, ws_color);
         }
     }
 
     // The `WS_BLANK_AT_EOF` tail (diff.c:3853-3869), whose `fprintf` is the one
     // report in this function that does *not* carry the line prefix.
-    if opts.ws_rule & diff_color::WS_BLANK_AT_EOF != 0 {
+    if ws_rule & diff_color::WS_BLANK_AT_EOF != 0 {
         let (_, post) = diff_color::check_blank_at_eof(a, b);
         if post != 0 {
             out.extend_from_slice(
@@ -5741,14 +5808,14 @@ fn check_pair(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts) {
 /// the outer change script through [`diff_pairs::emit_hunks`] — the `xdl_emit_diff`
 /// port `git diff` uses — into [`OuterHunks`], which paints each record the way
 /// `fn_out_consume()` does.
-fn patch_diff(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts) -> Result<()> {
+fn patch_diff(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts, ws_rule: u32) -> Result<()> {
     let (before, after) = (diff::byte_lines(a), diff::byte_lines(b));
     let changes = outer_changes(&before, &after, opts);
 
     // `builtin_diff()`'s pre-pass (diff.c:1920-1927): the two patch texts are this
     // filepair's pre- and post-images, and the check is skipped outright — leaving
     // both counters at zero, which disables it — unless the rule is on.
-    let blank_at_eof = match opts.ws_rule & diff_color::WS_BLANK_AT_EOF != 0 {
+    let blank_at_eof = match ws_rule & diff_color::WS_BLANK_AT_EOF != 0 {
         true => diff_color::check_blank_at_eof(a, b),
         false => (0, 0),
     };
@@ -5784,7 +5851,7 @@ fn patch_diff(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts) -> Result<()> 
             line_prefix: INDENT.to_vec(),
             ..Default::default()
         };
-        let file = diff_color::FilePaint { blank_at_eof, ..diff_color::FilePaint::new(opts.ws_rule) };
+        let file = diff_color::FilePaint { blank_at_eof, ..diff_color::FilePaint::new(ws_rule) };
         let painted = diff_color::colorize_patch_ex(&plain.buf, &opts.colors, &paint, &[], file, extra);
         out.extend_from_slice(&painted);
         return Ok(());
@@ -5795,7 +5862,7 @@ fn patch_diff(out: &mut Vec<u8>, a: &[u8], b: &[u8], opts: &Opts) -> Result<()> 
         indicators: opts.indicators,
         colors: &opts.colors,
         dual: opts.dual,
-        ws_rule: opts.ws_rule,
+        ws_rule,
         ws_error_highlight: opts.ws_error_highlight,
         blank_at_eof,
         lno_pre: 0,

@@ -2482,7 +2482,8 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                     continue;
                 };
                 let pairs = line_log::queue_pairs(&range);
-                show_one(&repo, &mut out, &node.id.to_string(), node.id, &pretty, selection, &diff_pathspecs, &disp, &pickaxe, &mut shown, None, &mut shown_one, Some(&pairs))?;
+                let shown_this = show_one(&repo, &mut out, &node.id.to_string(), node.id, &pretty, selection, &diff_pathspecs, &disp, &pickaxe, &mut shown, None, &mut shown_one, Some(&pairs));
+                line_patch_died(shown_this, &out, &line_prefix, &no_prefix.borrow())?;
             }
         } else {
             // `no_walk` never parses the pending commit's parents, so their tree ids
@@ -2500,7 +2501,8 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 }
             }
             let spec = walk_tip_sources.first().map(String::as_str).unwrap_or("HEAD");
-            show_one(&repo, &mut out, spec, start, &pretty, selection, &diff_pathspecs, &disp, &pickaxe, &mut shown, source_mode.then_some(spec), &mut shown_one, Some(&pairs))?;
+            let shown_this = show_one(&repo, &mut out, spec, start, &pretty, selection, &diff_pathspecs, &disp, &pickaxe, &mut shown, source_mode.then_some(spec), &mut shown_one, Some(&pairs));
+            line_patch_died(shown_this, &out, &line_prefix, &no_prefix.borrow())?;
         }
     } else if needs_walk {
         // `--reverse` is applied to what the walk produced, which is where
@@ -3192,6 +3194,26 @@ impl Pickaxe {
 /// Render the object `id` (named `spec` on the command line), peeling annotated
 /// tags to their target after printing the tag header.
 #[allow(clippy::too_many_arguments)]
+/// An `-L` record's result: a `die()` inside its patch's `diff_flush()` — a
+/// `whitespace_rule()` lookup's (ws.c:107-109) — comes after git wrote the records
+/// before it, this one's header and the pairs ahead of the one it died on, which `out`
+/// holds and which go out before the error.
+fn line_patch_died(
+    shown: Result<()>,
+    out: &[u8],
+    line_prefix: &[u8],
+    no_prefix: &[(usize, usize)],
+) -> Result<()> {
+    if let Err(e) = &shown {
+        if e.downcast_ref::<super::diff::DiedInFlush>().is_some() {
+            let done = apply_line_prefix_except(out.to_vec(), line_prefix, no_prefix);
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(&done).and_then(|()| stdout.flush());
+        }
+    }
+    shown
+}
+
 fn show_one(
     repo: &gix::Repository,
     out: &mut Vec<u8>,
@@ -4310,7 +4332,15 @@ fn show_commit_record(
                     if wrote_block {
                         out.push(b'\n');
                     }
-                    out.extend_from_slice(&super::diff::line_range_patch(repo, pairs, 3, disp.patch.ws)?);
+                    let patch = super::diff::line_range_patch(repo, &mut disp.attr_checks.borrow_mut(), pairs, 3, &disp.patch)
+                        .map_err(|e| {
+                            // The pairs ahead of the one `diff_flush()` died on are out.
+                            if let Some(died) = e.downcast_ref::<super::diff::DiedInFlush>() {
+                                out.extend_from_slice(&died.written);
+                            }
+                            e
+                        })?;
+                    out.extend_from_slice(&patch);
                 }
             }
         }

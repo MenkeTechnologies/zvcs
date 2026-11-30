@@ -1836,6 +1836,10 @@ pub(crate) fn render_raw_stream(
         diff_color::resolve_color_plumbing(opts.color_when),
     );
     let ws_rule = diff_color::whitespace_rule_cfg(&repo);
+    // `whitespace_rule()`'s one `static struct attr_check` (ws.c:84-90) for the whole
+    // stream: `--check` and the patch share it across every batch, and it is built by
+    // its first lookup.
+    let mut ws_rules: Option<super::diff::WsRules<'_>> = None;
     let mut extra = match move_word.resolve(&repo) {
         Ok(e) => e,
         Err(msg) => {
@@ -1953,7 +1957,7 @@ pub(crate) fn render_raw_stream(
     while let Some(header) = getwholeline(&input, &mut cursor) {
         let header = header.as_slice();
         if header.is_empty() {
-            match flush(&mut out, &repo, &mut cache, &batch, &opts, base_abbrev, &colors, &extra, ws_rule, &mut warnings, &mut check_failed, textconv, ext.as_ref(), &mut found_changes, &mut has_changes, &mut ffs)? {
+            match flush(&mut out, &repo, &mut cache, &batch, &opts, base_abbrev, &colors, &extra, ws_rule, &mut ws_rules, &mut warnings, &mut check_failed, textconv, ext.as_ref(), &mut found_changes, &mut has_changes, &mut ffs)? {
                 Ok(()) => {}
                 Err(code) => return Ok(code),
             }
@@ -2009,7 +2013,7 @@ pub(crate) fn render_raw_stream(
         batch.push(pair);
     }
 
-    match flush(&mut out, &repo, &mut cache, &batch, &opts, base_abbrev, &colors, &extra, ws_rule, &mut warnings, &mut check_failed, textconv, ext.as_ref(), &mut found_changes, &mut has_changes, &mut ffs)? {
+    match flush(&mut out, &repo, &mut cache, &batch, &opts, base_abbrev, &colors, &extra, ws_rule, &mut ws_rules, &mut warnings, &mut check_failed, textconv, ext.as_ref(), &mut found_changes, &mut has_changes, &mut ffs)? {
         Ok(()) => {}
         Err(code) => return Ok(code),
     }
@@ -2529,9 +2533,9 @@ impl Opts {
     }
 }
 
-fn flush(
+fn flush<'r>(
     out: &mut impl Write,
-    repo: &gix::Repository,
+    repo: &'r gix::Repository,
     cache: &mut gix::diff::blob::Platform,
     batch: &[Pair],
     opts: &Opts,
@@ -2539,6 +2543,7 @@ fn flush(
     colors: &diff_color::DiffColors,
     extra: &diff_color::ExtraPaint,
     ws_rule: u32,
+    ws_rules: &mut Option<super::diff::WsRules<'r>>,
     warnings: &mut diffcore_rename::Warnings,
     // `o->flags.check_failed`, accumulated across every batch — `diff_result_code()`
     // reads it once, after the whole stream has been written.
@@ -2765,7 +2770,7 @@ fn flush(
     // `DIFF_FORMAT_CHECKDIFF` shares the name/raw loop's slot in `diff_flush()`, and
     // `diff_setup_done()` guarantees it is the only format left standing.
     if opts.formats.check {
-        match render_check(&mut buf, repo, cache, shown, opts, colors, ws_rule, tc) {
+        match render_check(&mut buf, repo, cache, shown, opts, colors, ws_rules, tc) {
             Ok(failed) => *check_failed |= failed,
             Err(code) => {
                 out.write_all(&buf)?;
@@ -2924,6 +2929,7 @@ fn flush(
                 opts,
                 base_abbrev,
                 ws_rule,
+                ws_rules,
                 tc,
                 ext,
                 pairs.len(),
@@ -4252,111 +4258,26 @@ fn dirstat_damage(
 // --check (diff.c `builtin_checkdiff` / `checkdiff_consume`, ws.c `ws_check`)
 // ---------------------------------------------------------------------------
 
-/// `whitespace_rule()` (ws.c:82) and `ll_merge_marker_size()`: the per-path
-/// `whitespace` and `conflict-marker-size` gitattributes, over `core.whitespace`.
-struct WsRules<'repo> {
-    /// `whitespace_rule_cfg`, from `core.whitespace`.
-    cfg: u32,
-    /// `None` when no attribute stack could be built (a bare repository), in which
-    /// case every path falls back to `cfg` — which is what an empty attribute set
-    /// yields anyway.
-    stack: Option<gix::AttributeStack<'repo>>,
-    outcome: gix::attrs::search::Outcome,
-}
-
-impl<'repo> WsRules<'repo> {
-    fn new(repo: &'repo gix::Repository, cfg: u32) -> Self {
-        let stack = repo.index_or_empty().ok().and_then(|index| {
-            repo.attributes_only(
-                &index,
-                gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-            )
-            .ok()
-        });
-        WsRules {
-            cfg,
-            stack,
-            outcome: gix::attrs::search::Outcome::default(),
-        }
-    }
-
-    /// The `(whitespace_rule, conflict_marker_size)` pair for `path`.
-    fn at(&mut self, path: &BString) -> (u32, usize) {
-        let Some(stack) = self.stack.as_mut() else {
-            return (self.cfg, diff_files::DEFAULT_CONFLICT_MARKER_SIZE);
-        };
-        let mode = Some(gix::index::entry::Mode::FILE);
-        // The stack only knows an attribute's name once a file declaring it has been
-        // parsed, so descend first, then size the outcome, then match.
-        if stack.at_entry(path.as_bstr(), mode).is_err() {
-            return (self.cfg, diff_files::DEFAULT_CONFLICT_MARKER_SIZE);
-        }
-        self.outcome.initialize_with_selection(
-            stack.attributes_collection(),
-            ["whitespace", "conflict-marker-size"],
-        );
-        let Ok(platform) = stack.at_entry(path.as_bstr(), mode) else {
-            return (self.cfg, diff_files::DEFAULT_CONFLICT_MARKER_SIZE);
-        };
-        platform.matching_attributes(&mut self.outcome);
-
-        let mut rule = self.cfg;
-        let mut marker = diff_files::DEFAULT_CONFLICT_MARKER_SIZE;
-        for m in self.outcome.iter_selected() {
-            match m.assignment.name.as_str() {
-                "whitespace" => {
-                    rule = match m.assignment.state {
-                        // `true` (`whitespace`): every rule that neither loosens an
-                        // error (`cr-at-eol`) nor is excluded by default
-                        // (`tab-in-indent`), keeping the configured tab width.
-                        gix::attrs::StateRef::Set => {
-                            diff_color::ws_tab_width(self.cfg) as u32
-                                | diff_color::WS_TRAILING_SPACE
-                                | diff_color::WS_SPACE_BEFORE_TAB
-                                | diff_color::WS_INDENT_WITH_NON_TAB
-                                | diff_color::WS_BLANK_AT_EOL
-                                | diff_color::WS_BLANK_AT_EOF
-                                | diff_color::WS_INCOMPLETE_LINE
-                        }
-                        // `false` (`-whitespace`): nothing but the tab width.
-                        gix::attrs::StateRef::Unset => diff_color::ws_tab_width(self.cfg) as u32,
-                        gix::attrs::StateRef::Value(v) => {
-                            diff_color::parse_whitespace_rule(&v.as_bstr().to_str_lossy())
-                        }
-                        // Unspecified and `!whitespace` both reset to the config.
-                        gix::attrs::StateRef::Unspecified => self.cfg,
-                    };
-                }
-                // `ll_merge_marker_size()` (merge-ll.c:453-470), whose warning for a
-                // value `strtol_i()` refuses reaches `diff-tree --check` too.
-                "conflict-marker-size" => {
-                    marker = super::rerere::marker_size_from_attr(Some(m.assignment.state));
-                }
-                _ => {}
-            }
-        }
-        (rule, marker)
-    }
-}
-
 /// `builtin_checkdiff()` (diff.c:4281) driving `checkdiff_consume()` (diff.c:3555).
 ///
 /// Only the *new* side is examined — `--check` reports what the change introduces —
 /// and the diff it walks is its own: `xecfg.ctxlen = 1` with `xpp.flags = 0`, so no
 /// `-w`/`-b`/`-I`/`--ignore-blank-lines`, no indent heuristic and no
 /// `--diff-algorithm` reach it. Returns `o->flags.check_failed`.
-fn render_check(
+fn render_check<'r>(
     out: &mut Vec<u8>,
-    repo: &gix::Repository,
+    repo: &'r gix::Repository,
     cache: &mut gix::diff::blob::Platform,
     pairs: &[Pair],
     opts: &Opts,
     colors: &diff_color::DiffColors,
-    ws_cfg: u32,
+    ws_rules: &mut Option<super::diff::WsRules<'r>>,
     tc: TextconvRef<'_, '_>,
 ) -> std::result::Result<bool, Status> {
     let mut failed = false;
-    let mut rules = WsRules::new(repo, ws_cfg);
+    // `whitespace_rule()` and `ll_merge_marker_size()` (diff.c:4276-4277), over the
+    // command's one `whitespace` check.
+    let rules = ws_rules.get_or_insert_with(|| super::diff::WsRules::new(repo));
     let lp = opts.line_prefix.as_slice();
     let set = colors.get(diff_color::DiffSlot::New);
     let ws_color = colors.get(diff_color::DiffSlot::Whitespace);
@@ -4376,11 +4297,11 @@ fn render_check(
         // `run_checkdiff()`: `other` is the destination path when it differs, and both
         // the reported name and the attribute path come from it when it exists.
         let name = &p.new_path;
-        let (mut ws_rule, marker_size) = rules.at(name);
-        // A symlink being an incomplete line is not news.
-        if p.new_valid() && p.new_mode & IFMT == 0o120000 {
-            ws_rule &= !diff_color::WS_INCOMPLETE_LINE;
-        }
+        // A lookup that dies is `whitespace_rule()`'s `die()` (ws.c:107-109), with the
+        // pairs ahead of it already reported.
+        let ws_rule = super::diff::pair_ws_rule(rules, name.as_bstr(), p.new_valid() && p.new_mode & IFMT == 0o120000)
+            .map_err(|msg| fatal(&msg))?;
+        let marker_size = rules.marker_size(name.as_bstr());
 
         let an = analyze(repo, cache, p, opts, tc)?;
         // Deliberately only the new side is tested for binaryness.
@@ -4591,8 +4512,14 @@ fn analyze(
         if !id.is_null() && super::filespec::read_size(&repo.objects, id).is_err() {
             return Err(fatal(&format!("unable to read {}", id.to_hex())));
         }
-        let (res, null_content) = gix::odb::store::find::read_content_without_type(|| {
-            cache.set_resource(id, mode, path.as_bstr(), kind, &repo.objects)
+        // The platform reads `.gitattributes` into a stack of its own for the `diff` and
+        // conversion attributes, which git asks only through the checks
+        // `userdiff_find_by_path()` and `convert_attrs()` own (attr.c:910-913), so its
+        // parse is one git never makes and reports nothing.
+        let (res, null_content) = gix::attrs::search::without_parse_reports(|| {
+            gix::odb::store::find::read_content_without_type(|| {
+                cache.set_resource(id, mode, path.as_bstr(), kind, &repo.objects)
+            })
         });
         let res = match null_content {
             Some(_) => {
@@ -5872,14 +5799,15 @@ pub(crate) fn pprint_rename(a: &[u8], b: &[u8]) -> Vec<u8> {
 /// `diff_flush_patch_all_file_pairs()` does and what lets `--color-moved` see a block
 /// that moved from one file to another.
 #[allow(clippy::too_many_arguments)]
-fn render_patch(
+fn render_patch<'r>(
     sink: &mut PatchSink<'_>,
-    repo: &gix::Repository,
+    repo: &'r gix::Repository,
     cache: &mut gix::diff::blob::Platform,
     p: &Pair,
     opts: &Opts,
     base_abbrev: usize,
     ws_rule: u32,
+    ws_rules: &mut Option<super::diff::WsRules<'r>>,
     tc: TextconvRef<'_, '_>,
     ext: Option<&ExtCtx<'_, '_>>,
     total: usize,
@@ -5966,6 +5894,47 @@ fn render_patch(
         let an = analyze(repo, cache, step, opts, tc)?;
         let before = sink.plain.len();
         emit_patch(&mut sink.plain, repo, step, &an, opts, base_abbrev);
+        // `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a pair it
+        // takes into its text arm (diff.c:4009-4013), or into `emit_rewrite_diff()` for
+        // a `-B` rewrite (diff.c:1910-1914); a deletion under `-D` and a binary pair
+        // never get there.
+        let text_arm = !(opts.irreversible_delete && !step.new_valid())
+            && !(an.binary && !opts.text && an.converted.is_none());
+        let file_ws_rule = match text_arm {
+            false => ws_rule,
+            true => match super::diff::pair_ws_rule(
+                ws_rules.get_or_insert_with(|| super::diff::WsRules::new(repo)),
+                step.new_path.as_bstr(),
+                step.new_valid() && step.new_mode & IFMT == 0o120000,
+            ) {
+                Ok(rule) => rule,
+                Err(msg) => {
+                    // The `die()` leaves the pairs before this one out, and of this one
+                    // only the header `must_show_header` emitted ahead of the lookup
+                    // (diff.c:3999-4004). Under `--color-moved` the patch is held in
+                    // `o->emitted_symbols` until the last pair (diff.c:7088-7120), so
+                    // none of it is.
+                    let kind = step.kind();
+                    let must_show_header = !step.old_valid()
+                        || !step.new_valid()
+                        || matches!(kind, b'R' | b'C')
+                        || step.old_mode != step.new_mode
+                        || (kind == b'M' && step.score() != 0);
+                    let kept = super::diff::patch_header_kept(must_show_header, &sink.plain[before..]);
+                    sink.plain.truncate(before + kept);
+                    if kept != 0 {
+                        sink.files.push(diff_color::FilePaint::new(ws_rule));
+                    }
+                    if sink.colors.enabled()
+                        && sink.extra.color_moved.is_some_and(|m| m != diff_color::ColorMoved::No)
+                    {
+                        sink.plain.clear();
+                        sink.files.clear();
+                    }
+                    return Err(fatal(&msg));
+                }
+            },
+        };
         // A pair that renders nothing at all contributes no `diff --git` header, so
         // it must not consume a slot in the per-file state either.
         if sink.plain.len() != before {
@@ -5980,7 +5949,7 @@ fn render_patch(
                 None => (an.old_data.as_slice(), an.new_data.as_slice()),
             };
             sink.files.push(diff_color::FilePaint {
-                ws_rule,
+                ws_rule: file_ws_rule,
                 blank_at_eof: diff_color::check_blank_at_eof(bof_old, bof_new),
                 // This command does not resolve a path's userdiff driver, so no driver word
                 // regex is available; `diff.wordRegex` still reaches the emitter through

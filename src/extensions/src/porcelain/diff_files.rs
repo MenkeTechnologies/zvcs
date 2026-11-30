@@ -2361,7 +2361,7 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
         true => deltas.iter().enumerate().find_map(|(i, d)| unhashable_side(&workdir, i, d)),
         false => None,
     };
-    let halted = unhashable.is_some()
+    let mut halted = unhashable.is_some()
         && (opts.diff_from_contents() || opts.fmt & (F_NUMSTAT | F_DIFFSTAT | F_SHORTSTAT) != 0);
     let fillable = unhashable.as_ref().map_or(usize::MAX, |u| u.index);
     if let (Some(u), true) = (&unhashable, opts.diff_from_contents()) {
@@ -2396,6 +2396,10 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
     let mut painted: Vec<(usize, usize)> = Vec::new();
     let mut separator = false;
     let mut check_failed = false;
+    // `whitespace_rule()`'s one `static struct attr_check` (ws.c:84-90), which `--check`
+    // and the patch share, built by its first lookup; and the `die()` a lookup ended in.
+    let mut ws_rules: Option<super::diff::WsRules<'_>> = None;
+    let mut ws_died: Option<String> = None;
 
     // `show_combined_diff()` runs inline during the index scan, so a combined
     // path's output leads the section the queue then fills. It emits at most one
@@ -2457,27 +2461,35 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
         }
         if opts.fmt & F_CHECKDIFF != 0 && !halted {
             // `builtin_checkdiff()` asks both attributes per pair (diff.c:4276-4277).
-            let mut check_rules = super::diff::WsRules::new(repo);
-            let pairs: Vec<CheckPair<'_>> = deltas
-                .iter()
-                .zip(&analyses)
-                .take(fillable)
-                .map(|(d, an)| CheckPair {
+            let check_rules = ws_rules.get_or_insert_with(|| super::diff::WsRules::new(repo));
+            // A lookup that dies is `whitespace_rule()`'s `die()` (ws.c:107-109): the
+            // pairs ahead of it are checked and printed, and nothing after it is.
+            let mut pairs: Vec<CheckPair<'_>> = Vec::with_capacity(deltas.len());
+            for (d, an) in deltas.iter().zip(&analyses).take(fillable) {
+                // `run_checkdiff()` returns before either lookup for an unmerged pair;
+                // `attr_path` is the unstripped name (diff.c:5102-5107).
+                let (ws_rule, marker_size) = match d.unmerged {
+                    true => (0, DEFAULT_CONFLICT_MARKER_SIZE),
+                    false => match check_rules.rule(d.disk.as_bstr()) {
+                        Ok(rule) => (rule, check_rules.marker_size(d.disk.as_bstr())),
+                        Err(msg) => {
+                            ws_died = Some(msg);
+                            break;
+                        }
+                    },
+                };
+                pairs.push(CheckPair {
                     checkable: !d.unmerged && d.new_valid() && !an.binary,
                     path: &d.path,
                     old_data: &an.old_data,
                     new_data: &an.new_data,
-                    // `attr_path` is the unstripped name (diff.c:5102-5107).
-                    ws_rule: check_rules.for_path(d.disk.as_bstr()),
-                    // `run_checkdiff()` returns before the lookup for an unmerged pair.
-                    marker_size: match d.unmerged {
-                        true => DEFAULT_CONFLICT_MARKER_SIZE,
-                        false => check_rules.marker_size(d.disk.as_bstr()),
-                    },
+                    ws_rule,
+                    marker_size,
                     new_is_link: d.new_valid() && d.dst_mode & S_IFMT == 0o120000,
-                })
-                .collect();
+                });
+            }
             check_failed = render_check(&mut rest, &pairs, &colors);
+            halted |= ws_died.is_some();
         }
 
         let dirstat_by_line = opts.fmt & F_DIRSTAT != 0 && opts.dirstat.by_line;
@@ -2672,9 +2684,42 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
                 }
                 let before = plain.len();
                 render_patch(&mut plain, d, an, &opts, patch_abbrev, zlib_level);
+                // `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a
+                // pair it takes into its text arm (diff.c:4009-4013), `name_b` being the
+                // `strip_prefix()`ed post-image name; an unmerged path, a deletion under
+                // `-D` and a binary pair never get there.
+                let text_arm = !d.unmerged && !(opts.irreversible_delete && !d.new_valid()) && !an.binary;
+                let rule = match text_arm {
+                    true => super::diff::pair_ws_rule(
+                        ws_rules.get_or_insert_with(|| super::diff::WsRules::new(repo)),
+                        d.path.as_bstr(),
+                        d.new_valid() && d.dst_mode & S_IFMT == 0o120000,
+                    ),
+                    false => Ok(ws_rule),
+                };
+                let file_ws_rule = match rule {
+                    Ok(rule) => rule,
+                    Err(msg) => {
+                        // The `die()` leaves the pairs before this one out, and of this
+                        // one only the header `must_show_header` emitted ahead of the
+                        // lookup (diff.c:3999-4004).
+                        let must_show_header = !d.old_valid()
+                            || !d.new_valid()
+                            || d.src_mode != d.dst_mode
+                            || d.src.is_some()
+                            || d.score != 0;
+                        let kept = super::diff::patch_header_kept(must_show_header, &plain[before..]);
+                        plain.truncate(before + kept);
+                        if kept != 0 {
+                            files.push(diff_color::FilePaint::new(ws_rule));
+                        }
+                        ws_died = Some(msg);
+                        break;
+                    }
+                };
                 if plain.len() != before {
                     files.push(diff_color::FilePaint {
-                        ws_rule,
+                        ws_rule: file_ws_rule,
                         blank_at_eof: diff_color::check_blank_at_eof(&an.old_data, &an.new_data),
                         // This command does not resolve a path's userdiff driver, so no driver word
                         // regex is available; `diff.wordRegex` still reaches the emitter through
@@ -2683,6 +2728,15 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
                     });
                 }
             }
+            if ws_died.is_some() {
+                break;
+            }
+        }
+        // Under `--color-moved` the patch is held in `o->emitted_symbols` until the
+        // last pair (diff.c:7088-7120), so a `die()` on the way leaves none of it.
+        if ws_died.is_some() && colors.enabled() && extra.color_moved.is_some_and(|m| m != diff_color::ColorMoved::No) {
+            plain.clear();
+            files.clear();
         }
         let at = rest.len();
         rest.extend_from_slice(&diff_color::colorize_patch_ex(
@@ -2710,6 +2764,9 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
             stdout.write_all(&out)?;
             stdout.flush()?;
         }
+    }
+    if let Some(msg) = ws_died {
+        return Err(crate::fatal::die(msg));
     }
     if let Some(u) = unhashable {
         return Err(u.die());

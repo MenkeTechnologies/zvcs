@@ -1933,6 +1933,10 @@ fn run_with(args: &[String], implicit: bool) -> Result<ExitCode> {
         Some(repo) => Some(crate::userdiff::Lookup::new(repo)?),
         None => None,
     };
+    // `whitespace_rule()` and `ll_merge_marker_size()` over the same `o->repo->index`
+    // (ws.c:84-90, merge-ll.c:455-459), so the two operand names are looked up like
+    // tracked paths; outside a repository there is nothing to read.
+    let mut checks = repo.as_ref().map(super::diff::AttrChecks::new);
     // `diff_flush()` asks `diff_flush_patch_quietly()` — which hands the pair to the
     // external program with no output — before each raw, name or check line, and
     // before the exit status of a `--quiet` run, whenever `diff_from_contents` is up
@@ -1954,6 +1958,7 @@ fn run_with(args: &[String], implicit: bool) -> Result<ExitCode> {
         ws_rule,
         stdin_data,
         drivers.as_mut(),
+        checks.as_mut(),
         pathspec.as_deref(),
     ) {
         Ok(result) => result,
@@ -2028,7 +2033,7 @@ fn compare(
     ws_rule: u32,
     stdin_data: Option<Vec<u8>>,
 ) -> std::result::Result<Compared, String> {
-    compare_with_drivers(lhs, rhs, reverse, opts, rename_opts, ws_rule, stdin_data, None, None)
+    compare_with_drivers(lhs, rhs, reverse, opts, rename_opts, ws_rule, stdin_data, None, None, None)
 }
 
 /// `diff_filespec_load_driver()` (diff.c:2308-2320): the userdiff driver a side's own
@@ -2125,6 +2130,9 @@ fn compare_with_drivers(
     ws_rule: u32,
     stdin_data: Option<Vec<u8>>,
     mut drivers: Option<&mut crate::userdiff::Lookup<'_>>,
+    // The attribute checks `whitespace_rule()` and `ll_merge_marker_size()` keep,
+    // `None` outside a repository.
+    mut checks: Option<&mut super::diff::AttrChecks<'_>>,
     // The pathspec past the two directories, `None` when there is none.
     ps: Option<&[super::checkout_sparse::Item]>,
 ) -> std::result::Result<Compared, String> {
@@ -2485,15 +2493,37 @@ fn compare_with_drivers(
         stats.last_mut().expect("just pushed").shown = must_show;
         // `diff_flush_checkdiff()` (diff.c): an unmodified pair is skipped, and only
         // the *new* side is examined — `--check` reports what the change introduces.
-        if opts.fmt.check && !same_content && !stat_binary {
-            check_failed |= emit_check(
-                &mut check_out,
-                b.display_name(),
-                &old_data,
-                &new_data,
-                ws_rule,
-                &opts.colors,
-            );
+        if opts.fmt.check && !same_content {
+            // `builtin_checkdiff()` asks both attributes for `attr_path` before it tests
+            // the new side for binary (diff.c:4276-4292); a lookup that dies is
+            // `whitespace_rule()`'s `die()` (ws.c:107-109).
+            let (mut pair_rule, mut marker_size) = (ws_rule, super::diff_files::DEFAULT_CONFLICT_MARKER_SIZE);
+            if let Some(checks) = checks.as_deref_mut() {
+                let rules = checks.ws_rules();
+                match super::diff::pair_ws_rule(rules, b.name.as_bstr(), false) {
+                    Ok(rule) => pair_rule = rule,
+                    Err(msg) => {
+                        died = Some(msg);
+                        break;
+                    }
+                }
+                marker_size = rules.marker_size(b.name.as_bstr());
+            }
+            // "symlink being an incomplete line is not a news" (diff.c:4279-4281).
+            if b.file.is_some() && b.mode & 0o170000 == 0o120000 {
+                pair_rule &= !diff_color::WS_INCOMPLETE_LINE;
+            }
+            if !stat_binary {
+                check_failed |= emit_check(
+                    &mut check_out,
+                    b.display_name(),
+                    &old_data,
+                    &new_data,
+                    pair_rule,
+                    marker_size,
+                    &opts.colors,
+                );
+            }
         }
         if let Some(pgm) = pgm.filter(|_| opts.fmt.patch) {
             counter += 1;
@@ -2509,9 +2539,30 @@ fn compare_with_drivers(
             continue;
         }
         changed |= !from_contents || must_show;
+        // `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a pair it
+        // takes into its text arm (diff.c:4009-4013): not under `-D` for a deletion, and
+        // not for a binary pair. A lookup that dies leaves the header `must_show_header`
+        // emitted ahead of it (diff.c:3999-4004).
+        let mut pair_rule = ws_rule;
+        let text_arm = !(opts.irreversible_delete && b.file.is_none()) && !binary;
+        if let (true, true, Some(checks)) = (opts.fmt.patch, text_arm, checks.as_deref_mut()) {
+            match super::diff::pair_ws_rule(checks.ws_rules(), b.name.as_bstr(), b.file.is_some() && b.mode & 0o170000 == 0o120000) {
+                Ok(rule) => pair_rule = rule,
+                Err(msg) => {
+                    let must_show_header =
+                        a.file.is_none() || b.file.is_none() || a.mode != b.mode || matches!(pair.status, b'R' | b'C');
+                    if must_show_header {
+                        paints.push(diff_color::FilePaint::new(ws_rule));
+                        emit_header(&mut patch, a, b, &old_data, &new_data, &opts, same_content, binary, &pair);
+                    }
+                    died = Some(msg);
+                    break;
+                }
+            }
+        }
         if opts.fmt.patch && must_show {
             paints.push(diff_color::FilePaint {
-                ws_rule,
+                ws_rule: pair_rule,
                 blank_at_eof: diff_color::check_blank_at_eof(&old_data, &new_data),
                 // The pair's own driver pattern; `diff.wordRegex` still reaches the
                 // emitter through [`diff_color::ExtraPaint`] when there is none.
@@ -2621,15 +2672,16 @@ fn compare_with_drivers(
 /// `-w`/`-b`, no `--ignore-blank-lines`, no indent heuristic and no
 /// `--diff-algorithm` reach it. Returns `o->flags.check_failed` for the pair.
 ///
-/// A no-index path has no `.gitattributes` behind it, so the whitespace rule is the
-/// one `core.whitespace` set for the whole run and the conflict-marker size is the
-/// built-in seven.
+/// `ws_rule` and `marker_size` are what `whitespace_rule()` and `ll_merge_marker_size()`
+/// answered for the pair's `attr_path` (diff.c:4276-4281): its attributes inside a
+/// repository, `core.whitespace` and the built-in seven outside one.
 fn emit_check(
     out: &mut Vec<u8>,
     name: &BString,
     old_data: &[u8],
     new_data: &[u8],
     ws_rule: u32,
+    marker_size: usize,
     colors: &diff_color::DiffColors,
 ) -> bool {
     use gix::diff::blob::InternedInput;
@@ -2662,7 +2714,7 @@ fn emit_check(
                 body.push(b'\n');
                 last_added_is_final = true;
             }
-            if super::diff_files::is_conflict_marker_sized(&body, 7) {
+            if super::diff_files::is_conflict_marker_sized(&body, marker_size) {
                 failed = true;
                 out.extend_from_slice(name.as_slice());
                 out.extend_from_slice(format!(":{lineno}: leftover conflict marker\n").as_bytes());

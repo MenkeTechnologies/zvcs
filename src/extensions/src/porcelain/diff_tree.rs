@@ -1351,7 +1351,12 @@ fn diff_tree_stdin(
                 } else {
                     rest
                 };
-                emit_commit_diff(repo, commit_id, &parents, new_tree, opts, out, differed)?;
+                // A render that failed — a `-G` regex `diff-pairs` cannot compile, a `whitespace_rule()`
+                // `die()` — ends the loop with its status, as the `die()` ends git.
+                let code = emit_commit_diff(repo, commit_id, &parents, new_tree, opts, out, differed)?;
+                if code != 0 {
+                    return Ok(code);
+                }
             }
             gix::object::Kind::Tree => {
                 if rest.len() != 1 {

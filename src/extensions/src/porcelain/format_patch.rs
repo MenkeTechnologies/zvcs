@@ -331,7 +331,7 @@ use super::diff_color::{self, ColorWhen, DiffColors, ExtraPaint, FilePaint, Move
 use super::diffstat::{self, StatWidths};
 use gix::traverse::commit::simple::CommitTimeOrder;
 
-impl Opts {
+impl Opts<'_> {
     /// The prefix `--relative` is narrowing and shortening by, or `None` when the
     /// flag is off. An empty prefix — a bare `--relative` at the top of the worktree
     /// — matches everything and strips nothing, which is what git's zero
@@ -623,7 +623,7 @@ struct ThreadState {
     refs: Vec<String>,
 }
 
-struct Opts {
+struct Opts<'r> {
     // Output shape.
     to_stdout: bool,
     outdir: Option<String>,
@@ -958,10 +958,19 @@ struct Opts {
     /// `Subproject commit <oid>` blobs, `log` and `diff` divert a gitlink pair to
     /// `show_submodule_diff_summary()` / `show_submodule_inline_diff()` instead.
     submodule_format: super::diff::SubmoduleFormat,
-    /// `whitespace_rule()` for the run: `core.whitespace` as parsed by
-    /// `parse_whitespace_rule()`. Per-path `whitespace` attributes are not consulted,
-    /// which is the same reach `git diff`'s own colour path has here.
+    /// `whitespace_rule_cfg`: `core.whitespace` as parsed by `parse_whitespace_rule()`,
+    /// the rule of a pair that never asks for its own.
     ws_rule: u32,
+    /// `whitespace_rule()`'s one `static struct attr_check` (ws.c:84-90) for the whole
+    /// run, built by its first lookup: every patch [`render_changes`] writes asks it for
+    /// the `whitespace` attribute of each pair in `builtin_diff()`'s text arm.
+    ws_rules: std::cell::RefCell<Option<super::diff::WsRules<'r>>>,
+    /// `userdiff_find_by_path()`'s one `static struct attr_check` (userdiff.c:538-547)
+    /// for the whole run, which every commit's patch and diffstat ask, built by the first.
+    drivers: std::cell::OnceCell<std::cell::RefCell<super::cat_file::Textconv<'r>>>,
+    /// The repository [`Opts::ws_rules`] and [`Opts::drivers`] read `.gitattributes`
+    /// through.
+    ws_repo: &'r gix::Repository,
     /// `--output-indicator-new/-old/-context=<char>` as `(new, old, context)`:
     /// `diff_options.output_indicators`, the three bytes `emit_line()` puts in
     /// front of a hunk's body lines (diff.c:6154-6160). Nothing else moves — the
@@ -1366,6 +1375,18 @@ pub fn format_patch(args: &[String]) -> Result<ExitCode> {
                 stdout.flush()?;
                 return Ok(refusal.die());
             }
+            if let Some(PatchDie(died)) = e.downcast_ref::<PatchDie>() {
+                if opts.to_stdout && idx > 0 {
+                    if let Some(p) = &opts.line_prefix {
+                        buffered.extend_from_slice(p.as_bytes());
+                    }
+                    buffered.push(b'\n');
+                }
+                emit_message(&mut buffered, &msg, patch_filename(&commit, nr, &opts)?, &opts, false)?;
+                stdout.write_all(&buffered)?;
+                stdout.flush()?;
+                return Err(crate::fatal::die(died.clone()));
+            }
             emit_message(&mut buffered, &[], patch_filename(&commit, nr, &opts)?, &opts, false)?;
             stdout.write_all(&buffered)?;
             stdout.flush()?;
@@ -1660,8 +1681,8 @@ fn emit_message(
 // Argument parsing
 // ---------------------------------------------------------------------------
 
-enum Parsed {
-    Ready(Box<Opts>),
+enum Parsed<'r> {
+    Ready(Box<Opts<'r>>),
     /// git refused the command line itself; the message is already on stderr.
     Exit(ExitCode),
 }
@@ -1955,7 +1976,7 @@ fn is_flag(arg: &str, name: &str) -> bool {
     arg == name || arg.strip_prefix(name).is_some_and(|r| r.starts_with('='))
 }
 
-fn parse(repo: &gix::Repository, args: &[String]) -> Result<Parsed> {
+fn parse<'r>(repo: &'r gix::Repository, args: &[String]) -> Result<Parsed<'r>> {
     // git reads the `format.*` config as the defaults for its options; the CLI
     // flags below override scalars and append to the address/header lists.
     let snap = repo.config_snapshot();
@@ -2179,6 +2200,9 @@ fn parse(repo: &gix::Repository, args: &[String]) -> Result<Parsed> {
         extra: ExtraPaint::default(),
         ws_error_highlight: diff_color::WSEH_NEW,
         ws_rule: diff_color::whitespace_rule_cfg(repo),
+        ws_rules: std::cell::RefCell::new(None),
+        drivers: std::cell::OnceCell::new(),
+        ws_repo: repo,
         submodule_format: super::diff::SubmoduleFormat::Short,
         diff_merges: DiffMerges::Off,
         line_prefix: None,
@@ -3590,6 +3614,25 @@ impl std::fmt::Display for SignoffIdentDie {
 }
 
 impl std::error::Error for SignoffIdentDie {}
+
+/// `whitespace_rule()`'s `die()` inside a patch (ws.c:107-109), carried out of the
+/// message renderer once the message, its diffstat and the patch ahead of the pair
+/// that asked are written, so the caller can put out what git had written by then.
+struct PatchDie(String);
+
+impl std::fmt::Debug for PatchDie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for PatchDie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PatchDie {}
 
 /// Port of `parse_cover_from_description()` (builtin/log.c).
 fn parse_cover_from_description(arg: &str) -> Option<CoverFrom> {
@@ -5414,6 +5457,10 @@ fn render_message(
             prefix_lines(out, msg_start, end, prefix.as_bytes());
             out.extend_from_slice(prefix.as_bytes());
         }
+        if let (Some(prefix), Some(_)) = (&opts.line_prefix, e.downcast_ref::<PatchDie>()) {
+            let end = out.len();
+            prefix_lines(out, msg_start, end, prefix.as_bytes());
+        }
         return Err(e);
     }
     // Everything a patch message is made of takes `--line-prefix`: `show_log()`
@@ -5703,7 +5750,7 @@ fn emit_commit_diff(
 
     if !changes.is_empty() {
         let mut patch: Vec<u8> = Vec::new();
-        let r = render_changes(repo, &mut patch, &changes, abbrev, opts, &dissimilarity)?;
+        let r = render_changes(repo, &mut patch, &changes, abbrev, opts, &dissimilarity, true)?;
 
         let stat_sep = mime_stat_sep(commit, nr, opts)?;
         emit_stat_blocks(
@@ -5721,6 +5768,9 @@ fn emit_commit_diff(
             raw_spans,
         )?;
         out.extend_from_slice(&patch);
+        if let Some(msg) = r.died {
+            return Err(anyhow::Error::new(PatchDie(msg)));
+        }
     }
     Ok(())
 }
@@ -5834,7 +5884,7 @@ fn emit_commit_diff_stats_only(
         return Ok(());
     }
     let mut discard: Vec<u8> = Vec::new();
-    let r = render_changes(repo, &mut discard, &changes, abbrev, opts, &dissimilarity)?;
+    let r = render_changes(repo, &mut discard, &changes, abbrev, opts, &dissimilarity, false)?;
     let stat_sep = mime_stat_sep(commit, nr, opts)?;
     emit_stat_blocks(
         repo,
@@ -6171,7 +6221,7 @@ fn render_cover_letter(
         rotate_changes(&mut changes, opts);
         apply_diff_filter(&mut changes, opts, &dissimilarity);
         let mut discard: Vec<u8> = Vec::new();
-        let r = render_changes(repo, &mut discard, &changes, abbrev, opts, &dissimilarity)?;
+        let r = render_changes(repo, &mut discard, &changes, abbrev, opts, &dissimilarity, false)?;
         // `show_diffstat()` memcpy's `rev->diffopt`, keeping the width knobs, so
         // the cover letter's combined diffstat honors them too.
         // `show_diffstat()` goes through `diff_flush()`, so every row it writes
@@ -7247,6 +7297,9 @@ fn render_changes(
     abbrev: Abbrev,
     opts: &Opts,
     dissimilarity: &HashMap<Vec<u8>, u32>,
+    // Whether this is the patch `diff_flush()` writes, whose `builtin_diff()` asks
+    // `whitespace_rule()` per pair, rather than a pass run for its diffstat alone.
+    is_patch: bool,
 ) -> Result<Rendered> {
     let from_contents = opts.ws != super::diff_pairs::Whitespace::Keep
         || !opts.ignore_regex.is_empty()
@@ -7267,11 +7320,14 @@ fn render_changes(
         true => super::diff::external_diff_program(repo)?,
         false => None,
     };
-    // One gitattributes stack for the whole commit, shared by the binary test, the
+    // One gitattributes stack for the whole run, shared by the binary test, the
     // driver lookup and `prepare_temp_file()`'s worktree-form materialisation, as
     // git's single `userdiff_find_by_path()` static is.
-    let drivers = std::cell::RefCell::new(super::cat_file::Textconv::new(repo)?);
-    let ext = opts.allow_external.then(|| super::diff::ext_context(&drivers, ext_env.clone()));
+    if opts.drivers.get().is_none() {
+        let _ = opts.drivers.set(std::cell::RefCell::new(super::cat_file::Textconv::new(opts.ws_repo)?));
+    }
+    let drivers = opts.drivers.get().expect("set above");
+    let ext = opts.allow_external.then(|| super::diff::ext_context(drivers, ext_env.clone()));
     // Carry `o->diff_path_counter` in from the commits already rendered, and hand it
     // back below, so one `format-patch` run numbers its driver invocations the way
     // one `diff_options` does.
@@ -7284,9 +7340,60 @@ fn render_changes(
         full_index: opts.full_index,
         abbrev_explicit: opts.abbrev,
     };
+    let mut died: Option<String> = None;
     for change in changes {
         let mut one: Vec<u8> = Vec::new();
-        let (stat, paint) = emit_change(repo, &drivers, &mut one, change, abbrev, opts, dissimilarity)?;
+        let (stat, mut paint) = emit_change(repo, drivers, &mut one, change, abbrev, opts, dissimilarity)?;
+        // `run_diff_cmd()`'s program for the pair (diff.c:4953-4957), which takes it
+        // before `builtin_diff()` would.
+        let pgm = match &ext {
+            Some(ctx) if died.is_none() => {
+                external_for_change(repo, ctx.drivers, &mut ext_cache, change, ext_env.as_ref())?
+            }
+            _ => None,
+        };
+        // After a `die()` only the diffstat's rows are still wanted.
+        if died.is_some() {
+            stats.push(stat);
+            kept.push(change.clone());
+            continue;
+        }
+        // `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a pair it
+        // takes into its text arm (diff.c:4009-4013); a binary pair, a deletion under
+        // `-D`, a submodule shown by `--submodule=log|diff` and a pair an external
+        // program renders never get there.
+        let text_arm = is_patch
+            && !(stat.binary.is_some() && !opts.text)
+            && !(opts.irreversible_delete && matches!(change, ChangeDetached::Deletion { .. }))
+            && !(opts.submodule_format != super::diff::SubmoduleFormat::Short && is_gitlink_pair(change))
+            && pgm.is_none();
+        if text_arm {
+            let mut rules = opts.ws_rules.borrow_mut();
+            let rules = rules.get_or_insert_with(|| super::diff::WsRules::new(opts.ws_repo));
+            let new_is_link = change_modes(change).1 == Some(0o120000);
+            match super::diff::pair_ws_rule(rules, strip_relative(change_dest_path(change), opts).as_bstr(), new_is_link) {
+                Ok(rule) => paint.ws_rule = rule,
+                Err(msg) => {
+                    // The pairs before this one are out, and of this one the header
+                    // `must_show_header` emitted ahead of the lookup (diff.c:3999-4004).
+                    let must_show_header = match change {
+                        ChangeDetached::Modification { location, previous_entry_mode, entry_mode, .. } => {
+                            previous_entry_mode != entry_mode || dissimilarity.contains_key(location.as_slice())
+                        }
+                        _ => true,
+                    };
+                    let kept_len = super::diff::patch_header_kept(must_show_header, &one);
+                    if kept_len != 0 {
+                        plain.extend_from_slice(&one[..kept_len]);
+                        files.push(FilePaint::new(opts.ws_rule));
+                    }
+                    died = Some(msg);
+                    stats.push(stat);
+                    kept.push(change.clone());
+                    continue;
+                }
+            }
+        }
         // builtin_diff() sets `o->found_changes` for any binary pair whose
         // contents differ (diff.c:3943-3989), whatever
         // whitespace is ignored, so only a text edit can come out empty.
@@ -7300,12 +7407,6 @@ fn render_changes(
         // bytes are never re-coloured. The diffstat row is untouched, because
         // `diff_flush_stat()` runs `builtin_diffstat()` on its own pass and never
         // consults an external program.
-        let pgm = match &ext {
-            Some(ctx) => {
-                external_for_change(repo, ctx.drivers, &mut ext_cache, change, ext_env.as_ref())?
-            }
-            None => None,
-        };
         if let (Some(ctx), Some(pgm)) = (ext.as_ref(), pgm) {
             patch.extend_from_slice(&paint_patch(&plain, &files, opts));
             plain.clear();
@@ -7349,11 +7450,20 @@ fn render_changes(
         stats.push(stat);
         kept.push(change.clone());
     }
+    // Under `--color-moved` the patch is held in `o->emitted_symbols` until the last
+    // pair (diff.c:7088-7120), so a `die()` on the way leaves none of it.
+    if died.is_some()
+        && opts.colors.enabled()
+        && opts.extra.color_moved.is_some_and(|m| m != diff_color::ColorMoved::No)
+    {
+        plain.clear();
+        files.clear();
+    }
     patch.extend_from_slice(&paint_patch(&plain, &files, opts));
     if let Some(ctx) = &ext {
         opts.ext_path_counter.set(ctx.counter.get());
     }
-    Ok(Rendered { kept, stats })
+    Ok(Rendered { kept, stats, died })
 }
 
 /// `run_diff_cmd()`'s program for one pair (diff.c:4953-4957):
@@ -7480,6 +7590,10 @@ fn ext_pair(
 struct Rendered {
     kept: Vec<ChangeDetached>,
     stats: Vec<StatEntry>,
+    /// The `die()` a `whitespace_rule()` lookup ended the patch with (ws.c:107-109):
+    /// the patch holds what was written ahead of it, while `stats` still covers every
+    /// pair, as the diffstat `diff_flush()` printed first did.
+    died: Option<String>,
 }
 
 /// `S_ISGITLINK()` on both sides of the pair, with an absent side not objecting —
@@ -8886,7 +9000,7 @@ fn strip_relative<'a>(path: &'a [u8], opts: &Opts) -> &'a [u8] {
 }
 
 /// The source/destination prefixes, as the options and configuration left them.
-fn prefixes(opts: &Opts) -> (&str, &str) {
+fn prefixes<'a>(opts: &'a Opts<'_>) -> (&'a str, &'a str) {
     // `builtin_diff()` (diff.c:3841-3847): under `-R` the pre-image is named with
     // `b_prefix` and the post-image with `a_prefix`.
     match opts.reverse_diff {

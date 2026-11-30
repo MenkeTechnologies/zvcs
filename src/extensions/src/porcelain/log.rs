@@ -6297,7 +6297,9 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // `--check` also asks `whitespace_rule()`, whose `die()` comes after the same output.
         *shown = None;
         let reads_blobs = emit_patch || check || ((stat || numstat || shortstat) && !name_only && !name_status);
-        if reads_blobs && !graph && !line_level && !probe_queue {
+        // Under `-L` only the patch reads a blob here: the walk read the rest before
+        // `show_log()`, and the patch asks `whitespace_rule()` once it has.
+        if reads_blobs && !graph && (!line_level || emit_patch) && !probe_queue {
             let mut head: Vec<u8> = Vec::new();
             if !no_commit_id {
                 if !terminator && !first {
@@ -6375,7 +6377,18 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     if !diff.is_empty() {
                         diff.push(b'\n');
                     }
-                    diff.extend_from_slice(&super::diff::line_range_patch(&repo, pairs, 3, patch_opts.ws)?);
+                    // A `whitespace_rule()` lookup that dies leaves what `diff_flush()` wrote of
+                    // this record's diff ahead of it out.
+                    let patch = super::diff::line_range_patch(&repo, &mut check_attrs, pairs, 3, &patch_opts)
+                        .map_err(|e| match e.downcast_ref::<super::diff::DiedInFlush>() {
+                            Some(died) => {
+                                let mut written = diff.clone();
+                                written.extend_from_slice(&died.written);
+                                super::diff::died_in_flush(crate::fatal::die(e.to_string()), written)
+                            }
+                            None => e,
+                        })?;
+                    diff.extend_from_slice(&patch);
                 }
             }
             if no_commit_id {

@@ -10305,6 +10305,15 @@ impl WalkAbort {
         Some(WalkAbort { missing, child, cause })
     }
 
+    /// [`Self::diagnose`] after the walk's own read of `missing` failed. That read
+    /// already printed what the object database prints for the object (a pack that
+    /// does not match its index, say), and git reads it once, in
+    /// `repo_parse_commit_gently()` (commit.c:600-660), so the lines this second
+    /// read prints are dropped.
+    pub(super) fn rediagnose(repo: &gix::Repository, missing: ObjectId, child: ObjectId) -> Option<WalkAbort> {
+        gix::odb::store::capture_errors(|| Self::diagnose(repo, missing, child)).0
+    }
+
     /// The abort for a read of a parent of `child` that died: see
     /// [`ParentReadFailure::Died`].
     pub(super) fn died(child: ObjectId, fatal: String) -> WalkAbort {
@@ -10344,7 +10353,11 @@ impl WalkAbort {
                 }
                 // The id the walk's own read failed on stays the abort point even
                 // when `parse_commit_buffer()` would have taken it.
-                let abort = Self::diagnose(repo, *parent, *id).or_else(|| {
+                let diagnosed = match named {
+                    true => Self::rediagnose(repo, *parent, *id),
+                    false => Self::diagnose(repo, *parent, *id),
+                };
+                let abort = diagnosed.or_else(|| {
                     named.then_some(WalkAbort {
                         missing: *parent,
                         child: *id,
@@ -10581,7 +10594,7 @@ pub(super) fn walk_reporting(
                 let mut pnode = match gix::odb::store::defer_die(|| reader.read_parent(repo, *parent)) {
                     Ok(Ok(pnode)) => pnode,
                     Ok(Err(_)) => {
-                        let abort = WalkAbort::diagnose(repo, *parent, node.id).unwrap_or(WalkAbort {
+                        let abort = WalkAbort::rediagnose(repo, *parent, node.id).unwrap_or(WalkAbort {
                             missing: *parent,
                             child: node.id,
                             cause: ParentReadFailure::Unreadable,

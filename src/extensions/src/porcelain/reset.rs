@@ -1023,6 +1023,7 @@ pub fn reset(args: &[String]) -> Result<ExitCode> {
         // `reset_index()` is an `unpack_trees()` into the index (builtin/reset.c:117), which marks
         // it `updated_workdir` (unpack-trees.c:2096) for the `post-index-change` hook.
         crate::index_racy::mark_updated_workdir();
+        crate::unpack_sparse::check_updates();
         crate::index_racy::write(&repo, &mut index)?;
         // `if (!pathspec.nr && !unborn)`: an unborn branch has no ref to move and
         // no previous HEAD to save, so `reset_refs()` is skipped outright.
@@ -1981,6 +1982,7 @@ fn reset_worktree_hard(
     // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
     // `post-index-change` hook.
     crate::index_racy::mark_updated_workdir();
+    crate::unpack_sparse::check_updates();
     crate::index_racy::write(repo, &mut new_index)?;
     Ok(())
 }

@@ -21,6 +21,11 @@ pub(crate) struct WorktreeFilter {
     index: gix::index::State,
     /// `HASH_RENORMALIZE`: see [`WorktreeFilter::convert`].
     renormalize: bool,
+    /// `attrs` answers `convert_attrs()`' check, whose one stack the process shares
+    /// ([`crate::unpack_sparse::convert_attrs`]): it parses quietly, and every lookup asks that
+    /// stack first, which reports what a frame it reads refuses. A pipeline handed a stack of its
+    /// own ([`WorktreeFilter::with_attributes`]) reports through that stack instead.
+    convert_check: bool,
 }
 
 impl WorktreeFilter {
@@ -45,7 +50,8 @@ impl WorktreeFilter {
         roundtrip_check: bool,
         renormalize: bool,
     ) -> Result<Self> {
-        let (pipeline, index) = repo.filter_pipeline(None)?;
+        // The stack built here parses quietly for good: `convert_check`.
+        let (pipeline, index) = gix::attrs::search::without_parse_reports(|| repo.filter_pipeline(None))?;
         let (mut pipeline, attrs) = pipeline.into_parts();
         if !roundtrip_check || renormalize {
             pipeline.options_mut().crlf_roundtrip_check =
@@ -57,6 +63,7 @@ impl WorktreeFilter {
             // `gix_index::File` derefs to the `State` the pipeline reads.
             index: index.into_owned().into(),
             renormalize,
+            convert_check: true,
         })
     }
 
@@ -66,6 +73,7 @@ impl WorktreeFilter {
     pub(crate) fn with_attributes(repo: &gix::Repository, attrs: gix::worktree::Stack) -> Result<Self> {
         let mut filter = Self::new(repo, false, false)?;
         filter.attrs = attrs;
+        filter.convert_check = false;
         Ok(filter)
     }
 
@@ -116,6 +124,7 @@ impl WorktreeFilter {
     /// reads `core.bigFileThreshold` for it (object-file.c:952-957). A lookup that fails counts as
     /// no driver; the conversion that follows reports it.
     pub(crate) fn would_convert_to_git_filter_fd(&mut self, repo: &gix::Repository, rela_path: &std::path::Path) -> bool {
+        self.convert_attrs(repo, rela_path);
         let Ok(entry) = self.attrs.at_path(rela_path, None, &repo.objects) else {
             return false;
         };
@@ -141,6 +150,7 @@ impl WorktreeFilter {
         bytes: &[u8],
     ) -> std::result::Result<Vec<u8>, ConvertError> {
         use std::io::Read;
+        self.convert_attrs(repo, rela_path);
         let entry = self
             .attrs
             .at_path(rela_path, None, &repo.objects)
@@ -174,6 +184,19 @@ impl WorktreeFilter {
         let mut converted = Vec::with_capacity(bytes.len());
         outcome.read_to_end(&mut converted).map_err(|e| ConvertError(e.to_string()))?;
         Ok(converted)
+    }
+
+    /// `convert_attrs()` (convert.c:1325-1337) of `rela_path` on the stack the process shares,
+    /// ahead of this pipeline's own quiet lookup.
+    fn convert_attrs(&self, repo: &gix::Repository, rela_path: &std::path::Path) {
+        if self.convert_check {
+            crate::unpack_sparse::convert_attrs(
+                repo,
+                gix::path::to_unix_separators_on_windows(gix::path::into_bstr(rela_path)).as_ref(),
+                crate::unpack_sparse::Istate::Current,
+                crate::unpack_sparse::Direction::Checkin,
+            );
+        }
     }
 }
 

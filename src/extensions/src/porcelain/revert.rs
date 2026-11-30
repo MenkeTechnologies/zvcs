@@ -1809,6 +1809,7 @@ fn apply(
     // index once, after any conflict stages: `do_recursive_merge()` has the one
     // `write_locked_index()` (sequencer.c:800), so `post-index-change` runs once per pick.
     crate::index_racy::mark_updated_workdir();
+    crate::unpack_sparse::check_updates();
     Ok(index)
 }
 

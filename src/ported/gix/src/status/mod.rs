@@ -126,6 +126,7 @@ impl Repository {
                 dirwalk_options: Some(self.dirwalk_options()?),
                 rewrites: None,
                 thread_limit: None,
+                quiet_attributes: false,
             },
         };
 

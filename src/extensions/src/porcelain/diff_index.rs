@@ -2191,9 +2191,11 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     let (mut deltas, racy_paths) = collect(&repo, &tree_id, &opts, &mut selected)?;
     // A racily clean entry inside the pathspec was read back by `ce_modified_check_fs()` while
     // the queue was built, and the first attribute lookup of that read is
-    // `compute_default_attr_source()`'s `die(_("bad --attr-source or GIT_ATTR_SOURCE"))`.
-    if !racy_paths.is_empty() {
-        if let Some(message) = crate::porcelain::bad_default_attr_source(&repo) {
+    // `compute_default_attr_source()`'s `die(_("bad --attr-source or GIT_ATTR_SOURCE"))`;
+    // past it `index_fd()` asks for `core.bigFileThreshold` unless a required filter driver
+    // streams the path (object-file.c:952-957).
+    if let Some(mut refusal) = (!racy_paths.is_empty()).then(|| super::read_tree::HashRefusal::new(&repo)).flatten() {
+        if let Some(message) = racy_paths.iter().find_map(|path| refusal.at(&repo, path.as_bstr())) {
             eprintln!("fatal: {message}");
             return Ok(ExitCode::from(128));
         }

@@ -5518,6 +5518,10 @@ fn collect_tree_index(
 /// hashed by `ce_modified_check_fs()` (read-cache.c:436-441), and that `ce_compare_data()`
 /// reads its attributes, and with them the sparse patterns, from the index (attr.c:821,
 /// dir.c:1557-1574).
+///
+/// Past that lookup `index_fd()` asks for `core.bigFileThreshold` unless a required filter driver
+/// streams the path (object-file.c:952-957), so an unparsable value dies there, before anything
+/// is queued: [`super::read_tree::HashRefusal`].
 fn racy_content_check_attrs(repo: &gix::Repository, index: &gix::index::File, paths: &[String]) -> Result<()> {
     use gix::index::entry::Flags;
     let Some(workdir) = repo.workdir() else { return Ok(()) };
@@ -5532,6 +5536,7 @@ fn racy_content_check_attrs(repo: &gix::Repository, index: &gix::index::File, pa
         return Ok(());
     };
     let backing = index.path_backing();
+    let mut refusal = super::read_tree::HashRefusal::new(repo);
     for e in index.entries() {
         let path = e.path_in(backing);
         if e.stage_raw() != 0
@@ -5541,12 +5546,19 @@ fn racy_content_check_attrs(repo: &gix::Repository, index: &gix::index::File, pa
             continue;
         }
         if crate::index_racy::ie_match_stat_compares_data(repo, index, e, &workdir.join(gix::path::from_bstr(path))) {
+            // `compute_default_attr_source()` dies before the lookup reads a frame (attr.c:1221-1226).
+            if let Some(message) = refusal.as_ref().and_then(|r| r.attr_source()) {
+                return Err(crate::fatal::die(message));
+            }
             crate::unpack_sparse::convert_attrs(
                 repo,
                 path,
                 crate::unpack_sparse::Istate::Current,
                 crate::unpack_sparse::Direction::Checkin,
             );
+            if let Some(message) = refusal.as_mut().and_then(|r| r.at(repo, path)) {
+                return Err(crate::fatal::die(message));
+            }
         }
     }
     Ok(())
@@ -5589,6 +5601,10 @@ fn collect_tree_worktree(
         .index_worktree_options_mut(|o| {
             o.dirwalk_options = None; // exclude untracked files, matching `git diff`
             o.rewrites = None; // no rename detection
+            // `convert_attrs()`' one check reports, where `ie_match_stat()` and
+            // `diff_populate_filespec()` read a file ([`racy_content_check_attrs`],
+            // [`skip_stat_unmatch`]).
+            o.quiet_attributes = true;
         })
         .into_iter(patterns)?;
 
@@ -5905,6 +5921,10 @@ fn collect_index_worktree(
         .index_worktree_options_mut(|o| {
             o.dirwalk_options = None; // exclude untracked files, matching `git diff`
             o.rewrites = None; // no rename detection
+            // `convert_attrs()`' one check reports, where `ie_match_stat()` and
+            // `diff_populate_filespec()` read a file ([`racy_content_check_attrs`],
+            // [`skip_stat_unmatch`]).
+            o.quiet_attributes = true;
         })
         .into_index_worktree_iter(patterns)?;
 

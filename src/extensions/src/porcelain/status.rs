@@ -1129,6 +1129,9 @@ fn status_report(
     let mut platform = repo
         .status(gix::progress::Discard)?
         .index_worktree_options_mut(preload_index_threads(&repo))
+        // Quiet: `convert_attrs()`' one check reports, from the refresh `update_index_if_able()`
+        // runs ([`crate::unpack_sparse::convert_attrs`]).
+        .index_worktree_options_mut(|o| o.quiet_attributes = true)
         // The untracked walk is git's own, [`wt_status_collect_untracked`], run once the
         // diffs are in.
         .untracked_files(gix::status::UntrackedFiles::None);
@@ -3047,6 +3050,9 @@ fn porcelain_v2_output(
     let mut platform = repo
         .status(gix::progress::Discard)?
         .index_worktree_options_mut(preload_index_threads(repo))
+        // Quiet: `convert_attrs()`' one check reports, from the refresh `update_index_if_able()`
+        // runs ([`crate::unpack_sparse::convert_attrs`]).
+        .index_worktree_options_mut(|o| o.quiet_attributes = true)
         .head_tree(head_tree)
         // The untracked walk is git's own, [`wt_status_collect_untracked`], run once the
         // diffs are in.

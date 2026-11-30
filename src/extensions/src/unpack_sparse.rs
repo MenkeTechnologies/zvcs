@@ -221,8 +221,16 @@ impl Drop for GivenIndexPatterns {
 }
 
 /// `convert_attrs()` (convert.c:1325-1337) of `path` on `istate`, under `direction`: the
-/// `.gitattributes` reads `prepare_attr_stack()` makes for it and the sparse-pattern load the
-/// first read from an index runs, with the warnings that load prints.
+/// `.gitattributes` reads `prepare_attr_stack()` makes for it, the sparse-pattern load the
+/// first read from an index runs, with the warnings that load prints, and the lines
+/// `parse_attr_line()` refuses in each file it reads.
+///
+/// `convert_attrs()` keeps one `static struct attr_check` (convert.c:1319-1326), so the process
+/// has one stack for it however many callers ask (attr.c:910-918, :1186): the index write's
+/// `ce_compare_data()`, `diff_populate_filespec()`'s `convert_to_git()`, `would_convert_to_git()`
+/// and every `add`/`update-index` hash. A broken `.gitattributes` is reported once per read of
+/// that one stack, here, and the pipelines that convert for those callers parse quietly (see
+/// [`crate::porcelain::convert_to_git::WorktreeFilter`]).
 pub(crate) fn convert_attrs(repo: &gix::Repository, path: &BStr, istate: Istate, direction: Direction) {
     let mut s = attr_patterns();
     if istate == Istate::Current && std::mem::take(&mut s.flipped) {
@@ -233,8 +241,9 @@ pub(crate) fn convert_attrs(repo: &gix::Repository, path: &BStr, istate: Istate,
         s.direction = direction;
         s.stack = None;
     }
+    let bootstrap = s.stack.is_none();
     let reads = frames_to_read(&mut s.stack, path);
-    read_frames(&mut s, repo, &reads, istate, direction);
+    read_frames(&mut s, repo, &reads, bootstrap, istate, direction);
 }
 
 /// `path_in_sparse_checkout()` of the command's index (dir.c:1576-1622), which loads its sparse
@@ -247,21 +256,113 @@ pub(crate) fn path_in_sparse_checkout(repo: &gix::Repository) {
     index_patterns(&mut s, repo, Istate::Current);
 }
 
-/// `read_attr()` of each of `reads` on `istate` (attr.c:841-874): `true` once that index's
-/// sparse patterns are loaded, by this read or before.
-fn read_frames(s: &mut AttrPatterns, repo: &gix::Repository, reads: &[BString], istate: Istate, direction: Direction) -> bool {
-    for file in reads {
+/// `read_attr()` of each of `reads` on `istate` (attr.c:841-874), the first of them the root
+/// frame `bootstrap_attr_stack()` reads when `bootstrap` is set: the index's sparse patterns
+/// loaded at the first read from it, then the file's refused lines reported.
+fn read_frames(
+    s: &mut AttrPatterns,
+    repo: &gix::Repository,
+    reads: &[BString],
+    bootstrap: bool,
+    istate: Istate,
+    direction: Direction,
+) {
+    let mut loaded = false;
+    let mut report = FrameReport::new(repo);
+    for (n, file) in reads.iter().enumerate() {
+        let root = bootstrap && n == 0;
+        if root {
+            report.globals();
+        }
         // `read_attr()` (attr.c:841-874): under `GIT_ATTR_CHECKIN` a file in the worktree
         // answers and the index is not asked; `read_attr_from_file()` opens it with
         // `O_NOFOLLOW` (attr.c:693-726), so a symlink there does not.
-        if direction == Direction::Checkin && in_worktree(repo, file.as_bstr()) {
-            continue;
+        let in_worktree = in_worktree(repo, file.as_bstr());
+        if !loaded && !(direction == Direction::Checkin && in_worktree) {
+            loaded = index_patterns(s, repo, istate);
         }
-        if index_patterns(s, repo, istate) {
-            return true;
+        report.frame(file.as_bstr(), root, direction);
+        if root {
+            report.info();
         }
     }
-    false
+}
+
+/// What `parse_attr_line()` reports while `bootstrap_attr_stack()` and `prepare_attr_stack()`
+/// read their frames (attr.c:281-288, :409-410, :936-1043): each file is parsed the way the
+/// attribute stacks parse it, which prints its refused lines.
+struct FrameReport<'r> {
+    repo: &'r gix::Repository,
+    search: gix::attrs::Search,
+    collection: gix::attrs::search::MetadataCollection,
+    buf: Vec<u8>,
+}
+
+impl<'r> FrameReport<'r> {
+    fn new(repo: &'r gix::Repository) -> Self {
+        FrameReport {
+            repo,
+            search: Default::default(),
+            collection: Default::default(),
+            buf: Vec::new(),
+        }
+    }
+
+    /// The system-wide and `core.attributesFile` frames (attr.c:924-934), which an attribute stack
+    /// parses when it is built.
+    fn globals(&mut self) {
+        let _ = self.repo.attributes_only(
+            &gix::index::State::new(self.repo.object_hash()),
+            gix::worktree::stack::state::attributes::Source::IdMapping,
+        );
+    }
+
+    /// `read_attr()` of the `.gitattributes` at `file` (attr.c:841-874): under `GIT_ATTR_CHECKIN`
+    /// the worktree file, `O_NOFOLLOW`, then the index; under `GIT_ATTR_CHECKOUT` the other way
+    /// round. A bare repository reads neither.
+    fn frame(&mut self, file: &BStr, root: bool, direction: Direction) {
+        let repo = self.repo;
+        let Some(workdir) = repo.workdir() else { return };
+        let from_file = |r: &mut Self| {
+            r.search
+                .add_patterns_file(
+                    workdir.join(gix::path::from_bstr(file)),
+                    false,
+                    Some(workdir),
+                    &mut r.buf,
+                    &mut r.collection,
+                    root,
+                )
+                .unwrap_or(false)
+        };
+        let from_index = |r: &mut Self| {
+            let Ok(index) = r.repo.index_or_empty() else { return false };
+            let Some(entry) = index.entry_by_path(file) else { return false };
+            let Ok(blob) = r.repo.find_blob(entry.id) else { return false };
+            r.search.add_patterns_buffer(
+                &blob.data,
+                gix::path::from_bstr(file).into_owned(),
+                Some(std::path::Path::new("")),
+                &mut r.collection,
+                root,
+            );
+            true
+        };
+        match direction {
+            Direction::Checkin => {
+                let _ = from_file(self) || from_index(self);
+            }
+            Direction::Checkout => {
+                let _ = from_index(self) || from_file(self);
+            }
+        }
+    }
+
+    /// The `$GIT_DIR/info/attributes` frame `bootstrap_attr_stack()` pushes last (attr.c:940-946).
+    fn info(&mut self) {
+        let info = self.repo.git_dir().join("info").join("attributes");
+        let _ = self.search.add_patterns_file(info, true, None, &mut self.buf, &mut self.collection, true);
+    }
 }
 
 /// `init_sparse_checkout_patterns()` of `istate` (dir.c:1557-1574), as `read_attr_from_index()`
@@ -362,6 +463,17 @@ fn frames_to_read(stack: &mut Option<Vec<BString>>, path: &BStr) -> Vec<BString>
         len = end;
     }
     reads
+}
+
+/// `check_updates()` of an `unpack_trees()` that updates the worktree:
+/// `git_attr_set_direction(GIT_ATTR_CHECKOUT)` and, once the files are written, `GIT_ATTR_CHECKIN`
+/// again (unpack-trees.c:456, :509), each dropping every attribute stack (attr.c:682-691). The
+/// next check-in lookup bootstraps `convert_attrs()`' stack afresh, rereading the root frame.
+pub(crate) fn check_updates() {
+    let mut s = attr_patterns();
+    s.flipped = false;
+    s.direction = Direction::Checkin;
+    s.stack = None;
 }
 
 /// `checkout_entry_ca()`'s `convert_attrs()` of the first regular file `check_updates()`

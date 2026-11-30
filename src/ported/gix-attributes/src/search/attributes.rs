@@ -14,7 +14,9 @@ std::thread_local! {
     static REPORTS_SILENCED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn reports_silenced() -> bool {
+/// Whether a [`without_parse_reports()`] call is active on this thread, so an attribute file
+/// parsed here now would report nothing.
+pub fn reports_silenced() -> bool {
     REPORTS_SILENCED.with(|n| n.get() > 0)
 }
 
@@ -28,6 +30,9 @@ fn reports_silenced() -> bool {
 /// asks for the `diff` attribute `userdiff_find_by_path()` already resolved and for
 /// the conversion attributes `convert_attrs()` resolves — is a second parse git
 /// never makes, and so must not report it a second time.
+///
+/// A `gix-worktree` attribute stack created inside `f` stays quiet for good, on every thread a
+/// clone of it reads on.
 pub fn without_parse_reports<T>(f: impl FnOnce() -> T) -> T {
     struct Restore;
     impl Drop for Restore {

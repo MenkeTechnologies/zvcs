@@ -74,6 +74,7 @@ impl Attributes {
             info_attributes,
             source,
             collection,
+            quiet: gix_attributes::search::reports_silenced(),
         }
     }
 }
@@ -85,6 +86,25 @@ impl Attributes {
 
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn push_directory(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        rela_dir: &BStr,
+        buf: &mut Vec<u8>,
+        id_mappings: &[PathIdMapping],
+        objects: &dyn gix_object::Find,
+        stats: &mut Statistics,
+    ) -> std::io::Result<()> {
+        if self.quiet {
+            return gix_attributes::search::without_parse_reports(|| {
+                self.read_directory(root, dir, rela_dir, buf, id_mappings, objects, stats)
+            });
+        }
+        self.read_directory(root, dir, rela_dir, buf, id_mappings, objects, stats)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn read_directory(
         &mut self,
         root: &Path,
         dir: &Path,

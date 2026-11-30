@@ -247,6 +247,9 @@ fn write_index(repo: &gix::Repository, index: &mut gix::index::File, o: &Opts) -
     // (builtin/read-tree.c:275), which marks it `updated_workdir` (unpack-trees.c:2096)
     // for the `post-index-change` hook.
     crate::index_racy::mark_updated_workdir();
+    if o.update && !o.dry_run {
+        crate::unpack_sparse::check_updates();
+    }
     crate::index_racy::write_with(repo, index, write_options(repo, o))?;
     Ok(())
 }
@@ -2157,6 +2160,55 @@ impl RefreshDeath {
     }
 }
 
+/// The `die()` `index_fd()` meets for a regular file `ce_compare_data()` hands it
+/// (read-cache.c:231-245, object-file.c:944-957): its first step,
+/// `would_convert_to_git_filter_fd()`, looks the path's attributes up, which dies on an
+/// `--attr-source` / `GIT_ATTR_SOURCE` naming no tree-ish (attr.c:1221-1226); a path a
+/// required filter driver then streams is hashed without asking for `core.bigFileThreshold`,
+/// and every other one asks, so an unparsable value dies.
+pub(crate) struct HashRefusal {
+    attr_source: Option<String>,
+    threshold: Option<String>,
+    /// The check-in pipeline `would_convert_to_git_filter_fd()` asks, built at the first
+    /// path the threshold refusal has to weigh.
+    filter: Option<super::convert_to_git::WorktreeFilter>,
+}
+
+impl HashRefusal {
+    /// `None` when neither refusal can happen, so a caller skips its walk.
+    pub(crate) fn new(repo: &gix::Repository) -> Option<Self> {
+        let attr_source = super::pack_objects::bad_default_attr_source(repo).map(str::to_owned);
+        let threshold = crate::config::big_file_threshold_refusal(repo);
+        (attr_source.is_some() || threshold.is_some()).then_some(HashRefusal {
+            attr_source,
+            threshold,
+            filter: None,
+        })
+    }
+
+    /// The bad attribute source `compute_default_attr_source()` dies on before the lookup reads
+    /// any frame (attr.c:1221-1226).
+    pub(crate) fn attr_source(&self) -> Option<&str> {
+        self.attr_source.as_deref()
+    }
+
+    /// The `fatal:` body `index_fd()` dies with for the file the index records at `path`.
+    pub(crate) fn at(&mut self, repo: &gix::Repository, path: &gix::bstr::BStr) -> Option<String> {
+        if let Some(message) = &self.attr_source {
+            return Some(message.clone());
+        }
+        let message = self.threshold.as_ref()?;
+        if self.filter.is_none() {
+            self.filter = super::convert_to_git::WorktreeFilter::new(repo, false, false).ok();
+        }
+        let streamed = self
+            .filter
+            .as_mut()
+            .is_some_and(|f| f.would_convert_to_git_filter_fd(repo, &gix::path::from_bstr(path)));
+        (!streamed).then(|| message.clone())
+    }
+}
+
 pub(crate) struct StatCtx {
     workdir: Option<PathBuf>,
     /// `core.trustCtime` / `core.checkStat`, as `Stat::matches` consumes them.
@@ -2312,12 +2364,9 @@ impl StatCtx {
         // required filter driver streams is hashed without ever asking for
         // `core.bigFileThreshold`, and every other regular file asks before it converts
         // anything (object-file.c:952-957).
-        let attr_source = super::pack_objects::bad_default_attr_source(repo).map(str::to_owned);
-        let threshold = crate::config::big_file_threshold_refusal(repo);
-        if attr_source.is_none() && threshold.is_none() {
+        let Some(mut refusal) = HashRefusal::new(repo) else {
             return Ok(None);
-        }
-        let mut filter: Option<super::convert_to_git::WorktreeFilter> = None;
+        };
         let ctx = Self::new(repo, index)?;
         let state: &gix::index::State = index;
         let mut unmerged: Vec<BString> = Vec::new();
@@ -2337,22 +2386,8 @@ impl StatCtx {
             if !ctx.refresh_compares_data(e, path) {
                 continue;
             }
-            if let Some(message) = attr_source {
+            if let Some(message) = refusal.at(repo, path) {
                 return Ok(Some(RefreshDeath { unmerged, message }));
-            }
-            if let Some(message) = &threshold {
-                if filter.is_none() {
-                    filter = super::convert_to_git::WorktreeFilter::new(repo, false, false).ok();
-                }
-                let streamed = filter
-                    .as_mut()
-                    .is_some_and(|f| f.would_convert_to_git_filter_fd(repo, &gix::path::from_bstr(path)));
-                if !streamed {
-                    return Ok(Some(RefreshDeath {
-                        unmerged,
-                        message: message.clone(),
-                    }));
-                }
             }
         }
         Ok(None)

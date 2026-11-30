@@ -3658,16 +3658,14 @@ impl<'index> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'
 /// `--attr-source` / `GIT_ATTR_SOURCE` naming no tree-ish — whatever format is asked for.
 /// `refresh_index()` and so `require_clean_work_tree()` stat the same way.
 ///
-/// The same read hashes the file, and `index_fd()` asks for `core.bigFileThreshold` before it
-/// converts anything, so an unreadable threshold is the refusal that comes first.
+/// The same read then asks for `core.bigFileThreshold` unless a required filter driver streams the
+/// path, so an unparsable value dies there: [`super::read_tree::HashRefusal`].
 pub(crate) fn die_on_worktree_hash_refusal_by_stat(
     repo: &gix::Repository,
     index: &gix::index::File,
     patterns: &[BString],
 ) -> Result<()> {
-    let Some(message) = crate::config::big_file_threshold_refusal(repo)
-        .or_else(|| crate::porcelain::bad_default_attr_source(repo).map(str::to_owned))
-    else {
+    let Some(mut refusal) = super::read_tree::HashRefusal::new(repo) else {
         return Ok(());
     };
     let ctx = super::read_tree::StatCtx::new(repo, index)?;
@@ -3686,7 +3684,9 @@ pub(crate) fn die_on_worktree_hash_refusal_by_stat(
         let path = e.path(state);
         let included = pathspec.as_mut().map_or(true, |ps| ps.is_included(path, Some(false)));
         if e.stage_raw() == 0 && included && ctx.match_stat_compares_data(e, path) {
-            return Err(crate::fatal::die(message));
+            if let Some(message) = refusal.at(repo, path) {
+                return Err(crate::fatal::die(message));
+            }
         }
     }
     Ok(())
@@ -3771,6 +3771,7 @@ fn collect(
             dirwalk_options: None,
             rewrites: None,
             thread_limit: None,
+            quiet_attributes: false,
         },
     )?;
 

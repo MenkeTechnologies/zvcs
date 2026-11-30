@@ -280,6 +280,9 @@ fn ce_uptodate(
 /// answers from the attributes and configuration alone — a clean filter driver, a
 /// working-tree encoding, any end-of-line action but binary, or `ident`.
 pub(crate) struct Convert<'r> {
+    repo: &'r gix::Repository,
+    /// Quiet: `convert_attrs()`' check reports through the stack the process shares
+    /// ([`crate::unpack_sparse::convert_attrs`]).
     stack: gix::AttributeStack<'r>,
     outcome: gix::attrs::search::Outcome,
     auto_crlf: AutoCrlf,
@@ -312,7 +315,10 @@ impl<'r> Convert<'r> {
             .filter_map(|s| s.header().subsection_name().map(ToOwned::to_owned))
             .collect();
         Ok(Convert {
-            stack: repo.attributes_only(index, gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping)?,
+            repo,
+            stack: gix::attrs::search::without_parse_reports(|| {
+                repo.attributes_only(index, gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping)
+            })?,
             outcome: gix::attrs::search::Outcome::default(),
             auto_crlf,
             drivers,
@@ -321,6 +327,12 @@ impl<'r> Convert<'r> {
 
     pub(crate) fn would_convert_to_git(&mut self, rela: &BStr) -> bool {
         use gix::attrs::StateRef;
+        crate::unpack_sparse::convert_attrs(
+            self.repo,
+            rela,
+            crate::unpack_sparse::Istate::Current,
+            crate::unpack_sparse::Direction::Checkin,
+        );
         let mode = Some(gix::index::entry::Mode::FILE);
         if self.stack.at_entry(rela, mode).is_err() {
             return false;

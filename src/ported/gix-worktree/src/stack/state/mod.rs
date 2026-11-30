@@ -25,6 +25,11 @@ pub struct Attributes {
     collection: gix_attributes::search::MetadataCollection,
     /// Where to read `.gitattributes` data from.
     source: attributes::Source,
+    /// Parse every attribute file of this stack without reports, on whichever thread a clone of it
+    /// reads: set when the stack is created inside
+    /// [`without_parse_reports()`](gix_attributes::search::without_parse_reports), for a stack that
+    /// answers a check whose reports another stack owns.
+    quiet: bool,
 }
 
 /// State related to the exclusion of files, supporting static overrides and globals, along with a stack of dynamically read

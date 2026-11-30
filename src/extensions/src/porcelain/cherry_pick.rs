@@ -2957,6 +2957,7 @@ fn checkout_merge_result(
     // `post-index-change` hook. The index is written once, by the caller: `do_recursive_merge()`
     // has the one `write_locked_index()` (sequencer.c:800).
     crate::index_racy::mark_updated_workdir();
+    crate::unpack_sparse::check_updates();
     Ok(new_index)
 }
 

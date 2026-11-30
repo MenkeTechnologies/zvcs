@@ -1700,6 +1700,7 @@ fn clear_tracked_worktree(
     // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
     // `post-index-change` hook.
     crate::index_racy::mark_updated_workdir();
+    crate::unpack_sparse::check_updates();
     crate::index_racy::write(repo, &mut idx)?;
     Ok(())
 }

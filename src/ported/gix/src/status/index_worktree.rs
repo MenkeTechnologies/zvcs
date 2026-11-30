@@ -60,6 +60,12 @@ pub struct Options {
     /// Otherwise, usually use as many threads as there are logical cores.
     /// A value of 0 is interpreted as no-limit
     pub thread_limit: Option<usize>,
+    /// Parse the `.gitattributes` files the modification check reads without reporting their bad
+    /// lines, as [`gix_attributes::search::without_parse_reports()`] does, on every thread the check
+    /// runs on: for a caller that reports them from the one attribute check git consults for these
+    /// reads, `convert_attrs()`' (convert.c:1325-1337), which `ce_compare_data()` and
+    /// `diff_populate_filespec()` share with the rest of the process.
+    pub quiet_attributes: bool,
 }
 
 impl Repository {
@@ -109,12 +115,19 @@ impl Repository {
     {
         let _span = gix_trace::coarse!("gix::index_worktree_status");
         let workdir = self.workdir().ok_or(Error::MissingWorkDir)?;
-        let attrs_and_excludes = self.attributes(
-            index,
-            crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-            crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-            None,
-        )?;
+        let attributes = || {
+            self.attributes(
+                index,
+                crate::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                crate::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+                None,
+            )
+        };
+        let attrs_and_excludes = if options.quiet_attributes {
+            gix_attributes::search::without_parse_reports(attributes)
+        } else {
+            attributes()
+        }?;
         let pathspec =
             self.index_worktree_status_pathspec::<Error>(patterns, index, options.dirwalk_options.as_ref())?;
 

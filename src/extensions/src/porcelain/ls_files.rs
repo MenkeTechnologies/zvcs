@@ -1057,6 +1057,19 @@ pub fn ls_files(args: &[String]) -> Result<ExitCode> {
     // descends into. Resolved once per repository, as `.gitmodules` cannot change
     // mid-listing.
     let active = active_submodules(&repo, &opts);
+    // `ie_modified()`'s content read for `-m`, and the refusal it can die with (see the loop).
+    // `--deduplicate` with `--cached` jumps to the next name right after the cached line
+    // (builtin/ls-files.c:443-449), so `ie_modified()` is never asked.
+    let mut hash_refusal = if opts.modified { super::read_tree::HashRefusal::new(&repo) } else { None };
+    let stat_ctx = match opts.modified && !(opts.dedup && opts.cached) {
+        true => Some(super::read_tree::StatCtx::new(&repo, &index)?),
+        false => None,
+    };
+    let mut death: Option<String> = None;
+    // `pathspec.nr == 1` (builtin/ls-files.c:456-466): only a lone item, counted after
+    // `parse_pathspec()` appends `.` to an all-exclusion list (pathspec.c:671-678), keeps
+    // the entries outside it from reaching `ie_modified()`.
+    let single_item = patterns.len() == 1 && ps.search().patterns().all(|p| !p.is_excluded());
     let index_entries: &[gix::index::Entry] = if scans_index { index.entries() } else { &[] };
     for entry in index_entries {
         let path = entry.path(&index);
@@ -1086,6 +1099,19 @@ pub fn ls_files(args: &[String]) -> Result<ExitCode> {
             continue;
         }
         seen_items.mark(&ps, path, false, &mut matched);
+        // `show_files()` lstat()s every entry `-i` keeps and asks `ie_modified()` of it before
+        // `show_ce()` tests the pathspec, unless a single item prefilters
+        // (builtin/ls-files.c:436-476): an entry outside a multi-item pathspec can die too.
+        if stat_ctx.is_some()
+            && !single_item
+            && !ps.pattern_matching_relative_path(path, Some(false)).is_some_and(|m| !m.is_excluded())
+            && (!opts.ignored || matcher.is_excluded(path, false))
+        {
+            death = ie_modified_refusal(&repo, &mut hash_refusal, stat_ctx.as_ref(), entry, path);
+            if death.is_some() {
+                break;
+            }
+        }
         let Some(m) = ps.pattern_matching_relative_path(path, Some(false)) else {
             continue;
         };
@@ -1136,6 +1162,11 @@ pub fn ls_files(args: &[String]) -> Result<ExitCode> {
             // pass, so force the direct worktree comparison for them, exactly as
             // git's `show_files` lstats every cache entry uniformly.
             let direct = overlaid.contains(path);
+            // `ie_modified()` of an entry in the pathspec, after its `--cached` line.
+            death = ie_modified_refusal(&repo, &mut hash_refusal, stat_ctx.as_ref(), entry, path);
+            if death.is_some() {
+                break;
+            }
             let (is_deleted, is_modified) =
                 entry_worktree_change(&repo, state, entry, path, direct);
             if opts.deleted && is_deleted {
@@ -1173,7 +1204,7 @@ pub fn ls_files(args: &[String]) -> Result<ExitCode> {
     // only under `-t`/`-v`/`-f`, exactly as git assigns `tag_resolve_undo`. The
     // path is pathspec-matched like an index entry, so a spec that matches only a
     // resolve-undo path still satisfies `--error-unmatch`.
-    if opts.resolve_undo {
+    if opts.resolve_undo && death.is_none() {
         if let Some(records) = index.resolve_undo() {
             let ru_tag = if opts.tags || opts.valid_bit || opts.fsmonitor_bit {
                 "U "
@@ -1235,6 +1266,10 @@ pub fn ls_files(args: &[String]) -> Result<ExitCode> {
         previous = Some(line);
     }
     out.flush()?;
+    if let Some(message) = death {
+        eprintln!("fatal: {message}");
+        return Ok(ExitCode::from(128));
+    }
 
     // `cmd_ls_files` calls `show_files()` first and only then hands `ps_matched`
     // to `report_path_error()`, so the entries that *did* match are already on
@@ -1649,6 +1684,36 @@ impl<'repo> Excludes<'repo> {
     }
 }
 
+/// `ie_modified()` (read-cache.c:446-493) of `entry` for `-m`: a regular file whose stat cannot
+/// settle it goes to `ce_compare_data()`, whose `index_fd()` looks its attributes up through
+/// `convert_attrs()`' one check and dies on a bad attribute source or an unparsable
+/// `core.bigFileThreshold` (read-cache.c:231-245, object-file.c:952-957). The `fatal:` body,
+/// with the lines of the entries before it still to be flushed.
+fn ie_modified_refusal(
+    repo: &gix::Repository,
+    refusal: &mut Option<super::read_tree::HashRefusal>,
+    stat_ctx: Option<&super::read_tree::StatCtx>,
+    entry: &gix::index::Entry,
+    path: &BStr,
+) -> Option<String> {
+    let stat_ctx = stat_ctx?;
+    // `ce_skip_worktree()` entries are never stat()ed (builtin/ls-files.c:454-455).
+    if entry.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE) || !stat_ctx.refresh_compares_data(entry, path) {
+        return None;
+    }
+    // `compute_default_attr_source()` dies before the lookup reads a frame (attr.c:1221-1226).
+    if let Some(message) = refusal.as_ref().and_then(|r| r.attr_source()) {
+        return Some(message.to_owned());
+    }
+    crate::unpack_sparse::convert_attrs(
+        repo,
+        path,
+        crate::unpack_sparse::Istate::Current,
+        crate::unpack_sparse::Direction::Checkin,
+    );
+    refusal.as_mut()?.at(repo, path)
+}
+
 /// Worktree-derived facts needed by `-m` and `-d`.
 struct Worktree {
     /// Tracked paths whose worktree file is gone.
@@ -1673,6 +1738,9 @@ fn collect_worktree(repo: &gix::Repository) -> Result<Worktree> {
 
     let platform = repo
         .status(gix::progress::Discard)?
+        // Quiet: `convert_attrs()`' one check reports from `ie_modified()`'s reads, in the
+        // listing loop.
+        .index_worktree_options_mut(|o| o.quiet_attributes = true)
         .untracked_files(gix::status::UntrackedFiles::None);
     for item in platform.into_index_worktree_iter(Vec::<BString>::new())? {
         match item? {

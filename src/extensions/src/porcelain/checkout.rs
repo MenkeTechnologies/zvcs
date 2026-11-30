@@ -235,6 +235,7 @@ pub fn checkout(args: &[String]) -> Result<ExitCode> {
 fn mark_held_switch_result() {
     if crate::held_index::is_held() {
         crate::index_racy::mark_updated_workdir();
+        crate::unpack_sparse::check_updates();
     }
 }
 
@@ -4277,6 +4278,7 @@ pub(super) fn update_worktree_to_tree(
     // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
     // `post-index-change` hook.
     crate::index_racy::mark_updated_workdir();
+    crate::unpack_sparse::check_updates();
     crate::index_racy::write(repo, &mut index)?;
     // `*o->dst_index = o->internal.result` (unpack-trees.c:2097-2098): the index just written
     // stays `the_repository->index` for `show_local_changes()`.
@@ -4561,6 +4563,7 @@ pub(super) fn reset_worktree_to_tree(repo: &gix::Repository, new_tree: ObjectId)
     // `o->internal.result.updated_workdir = 1` (unpack-trees.c:2096), for the
     // `post-index-change` hook.
     crate::index_racy::mark_updated_workdir();
+    crate::unpack_sparse::check_updates();
     crate::index_racy::write(repo, &mut new_index)?;
     // The in-progress merge, cherry-pick or revert this abandons is dropped by
     // `update_refs_for_switch()`, after the transition message — not here, where

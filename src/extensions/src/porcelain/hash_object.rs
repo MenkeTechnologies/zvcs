@@ -381,6 +381,16 @@ fn run(opts: &Opts, repo: Option<gix::Repository>) -> std::result::Result<(), Fa
         } else {
             opts.path.as_deref()
         };
+        // `hash_fd(0, ...)` hands `index_fd()` the type and descriptor before anything is
+        // read, so a redirected regular file is measured like any other.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            let kind = parse_kind(&opts.type_name)?;
+            if let Ok(stdin) = std::io::stdin().as_fd().try_clone_to_owned() {
+                check_big_file_threshold(&mut filters, repo.as_ref(), &std::fs::File::from(stdin), kind, vpath, opts.write)?;
+            }
+        }
         let mut data = Vec::new();
         if std::io::stdin().lock().read_to_end(&mut data).is_err() {
             return Err(Fatal::new(format!("Unable to hash {}", vpath.unwrap_or("(null)"))));
@@ -484,7 +494,8 @@ fn hash_file<'repo>(
     // The type is validated after the open, but before the content is used —
     // that is why `-t bogus <missing-file>` reports the missing file instead,
     // while `-t bogus <directory>` reports the type.
-    let _kind = parse_kind(&opts.type_name)?;
+    let kind = parse_kind(&opts.type_name)?;
+    check_big_file_threshold(filters, repo, &handle, kind, vpath, opts.write)?;
 
     if read.is_err() {
         return Err(Fatal::new(format!(
@@ -606,6 +617,34 @@ fn convert_for_checkin<'repo>(
     if let Some(message) = super::bad_default_attr_source(repo) {
         return Err(Fatal::new(message));
     }
+    let state = filter_pipeline(filters, repo, write)?;
+    let mut converted = Vec::with_capacity(data.len());
+    match state
+        .pipeline
+        .convert_to_git(data, Path::new(rela_path), &state.index)
+    {
+        Ok(mut outcome) => {
+            outcome
+                .read_to_end(&mut converted)
+                .map_err(|err| Fatal::new(format!("unable to convert '{rela_path}': {err}")))?;
+            Ok(Some(converted))
+        }
+        // A path the attribute stack cannot walk to — `--path=../outside`, or a name
+        // that leaves the worktree — has no attributes to apply. git looks them up and
+        // finds none; here the lookup fails outright, and the answer is the same: hash
+        // the bytes as they are.
+        Err(gix::filter::pipeline::convert_to_git::Error::WorktreeCacheAtPath(_)) => Ok(None),
+        // `core.safecrlf=true` turns a lossy conversion into a refusal, naming the path.
+        Err(err) => Err(Fatal::new(err.to_string())),
+    }
+}
+
+/// The checkin pipeline of `repo`, set up on first use and reused across every input.
+fn filter_pipeline<'a, 'repo>(
+    filters: &'a mut Option<FilterPipeline<'repo>>,
+    repo: &'repo gix::Repository,
+    write: bool,
+) -> std::result::Result<&'a mut FilterPipeline<'repo>, Fatal> {
     if filters.is_none() {
         // hash-object never reads the index: `index_fd()` is handed `the_repository->index`
         // unpopulated (builtin/hash-object.c:29), so `read_attr_from_index()` finds no
@@ -634,25 +673,42 @@ fn convert_for_checkin<'repo>(
         }
         *filters = Some(FilterPipeline { pipeline, index });
     }
-    let state = filters.as_mut().expect("just set");
-    let mut converted = Vec::with_capacity(data.len());
-    match state
-        .pipeline
-        .convert_to_git(data, Path::new(rela_path), &state.index)
-    {
-        Ok(mut outcome) => {
-            outcome
-                .read_to_end(&mut converted)
-                .map_err(|err| Fatal::new(format!("unable to convert '{rela_path}': {err}")))?;
-            Ok(Some(converted))
+    Ok(filters.as_mut().expect("just set"))
+}
+
+/// `index_fd()`'s reading of `core.bigFileThreshold` for an opened `file`
+/// (object-file.c:942-962): a blob with a path whose `required` filter driver will
+/// stream it is not measured (:952-953); any other regular file is (:955-957), so an
+/// unparsable value dies there, before a byte is hashed. A pipe is read whole through
+/// `index_pipe()` (:954) and never asks.
+fn check_big_file_threshold<'repo>(
+    filters: &mut Option<FilterPipeline<'repo>>,
+    repo: Option<&'repo gix::Repository>,
+    file: &std::fs::File,
+    kind: Kind,
+    vpath: Option<&str>,
+    write: bool,
+) -> std::result::Result<(), Fatal> {
+    let Some(repo) = repo else { return Ok(()) };
+    if let (Kind::Blob, Some(path)) = (kind, vpath) {
+        // The first attribute lookup, where `compute_default_attr_source()` dies on an
+        // `--attr-source` naming nothing (attr.c:1201-1228).
+        if let Some(message) = super::bad_default_attr_source(repo) {
+            return Err(Fatal::new(message));
         }
-        // A path the attribute stack cannot walk to — `--path=../outside`, or a name
-        // that leaves the worktree — has no attributes to apply. git looks them up and
-        // finds none; here the lookup fails outright, and the answer is the same: hash
-        // the bytes as they are.
-        Err(gix::filter::pipeline::convert_to_git::Error::WorktreeCacheAtPath(_)) => Ok(None),
-        // `core.safecrlf=true` turns a lossy conversion into a refusal, naming the path.
-        Err(err) => Err(Fatal::new(err.to_string())),
+        if filter_pipeline(filters, repo, write)?
+            .pipeline
+            .would_convert_to_git_filter_fd(Path::new(path))
+        {
+            return Ok(());
+        }
+    }
+    if !file.metadata().is_ok_and(|md| md.is_file()) {
+        return Ok(());
+    }
+    match crate::config::big_file_threshold_refusal(repo) {
+        Some(message) => Err(Fatal::new(message)),
+        None => Ok(()),
     }
 }
 

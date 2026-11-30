@@ -852,7 +852,10 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                 // A symlink's target never reaches the blob hasher that consults
                 // the threshold, so only this branch asks — git adds a lone
                 // symlink under `-c core.bigFileThreshold=warn` and dies on a file.
-                if !big_file_checked {
+                // Nor does a path with a `required` filter driver, which `index_fd()`
+                // streams through the driver instead (object-file.c:952-953).
+                let rela = gix::path::from_bstr(s.path.as_bstr()).into_owned();
+                if !big_file_checked && !filters.would_convert_to_git_filter_fd(repo, &rela) {
                     big_file_checked = true;
                     if let Some(message) = crate::config::big_file_threshold_refusal(repo) {
                         eprintln!("fatal: {message}");
@@ -860,7 +863,6 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                     }
                 }
                 let raw = std::fs::read(&abs)?;
-                let rela = gix::path::from_bstr(s.path.as_bstr()).into_owned();
                 match filters.convert(repo, &rela, &raw) {
                     Ok(converted) => converted,
                     Err(err) => {
@@ -1710,7 +1712,12 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                 resolved_failed = true;
                 continue;
             }
-            if !md.is_symlink() && !big_file_checked {
+            // `index_fd()` skips the threshold for a path with a `required` filter driver
+            // (object-file.c:952-953).
+            if !md.is_symlink()
+                && !big_file_checked
+                && !filters.would_convert_to_git_filter_fd(&repo, &gix::path::from_bstr(path.as_bstr()))
+            {
                 big_file_checked = true;
                 if let Some(message) = crate::config::big_file_threshold_refusal(&repo) {
                     eprintln!("fatal: {message}");
@@ -2493,10 +2500,12 @@ pub(super) fn renormalize_tracked_files(
         // `index_fd()` reads `core.bigFileThreshold` the first time it hashes an
         // opened regular file, ahead of any conversion (object-file.c:955-957,
         // repo-settings.c:167-172); a refusal dies there, with the `-v`/`-n` lines
-        // of the entries before it already out (read-cache.c:818-819).
+        // of the entries before it already out (read-cache.c:818-819). A path with a
+        // `required` filter driver is streamed through it and never asks (:952-953).
         if !big_file_checked
             && std::fs::symlink_metadata(&abs).is_ok_and(|md| md.is_file())
             && std::fs::File::open(&abs).is_ok()
+            && !filters.would_convert_to_git_filter_fd(repo, &gix::path::from_bstr(path))
         {
             big_file_checked = true;
             if let Some(message) = crate::config::big_file_threshold_refusal(repo) {

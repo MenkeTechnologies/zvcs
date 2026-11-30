@@ -196,6 +196,20 @@ impl Pipeline<'_> {
         )?)
     }
 
+    /// `would_convert_to_git_filter_fd()` (convert.c:1386-1403): whether the `filter` attribute at
+    /// `rela_path` names a configured `required` driver. A path whose attributes cannot be looked
+    /// up has none.
+    pub fn would_convert_to_git_filter_fd(&mut self, rela_path: &std::path::Path) -> bool {
+        let Ok(entry) = self.cache.at_path(rela_path, None, &self.repo.objects) else {
+            return false;
+        };
+        self.inner
+            .would_convert_to_git_filter_fd(rela_path, &mut |_, attrs| {
+                entry.matching_attributes(attrs);
+            })
+            .unwrap_or(false)
+    }
+
     /// Convert a `src` buffer located at `rela_path` (in the index) from what's in `git` to the worktree representation.
     /// This method will obtain all attributes and configuration necessary to know exactly which filters to apply.
     /// Note that the return-type implements [`std::io::Read`].

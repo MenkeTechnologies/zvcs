@@ -84,6 +84,29 @@ pub mod to_worktree {
 
 /// Access
 impl Pipeline {
+    /// `would_convert_to_git_filter_fd()` (convert.c:1386-1403): whether the `filter` attribute at
+    /// `rela_path` names a configured driver that is `required`.
+    ///
+    /// `apply_filter()` with no destination answers `1` for any driver (convert.c:1007-1008), so
+    /// neither `clean` nor `process` has to be set. Such a path is hashed through
+    /// `index_stream_convert_blob()` (object-file.c:952-953), which never reads
+    /// `core.bigFileThreshold`.
+    pub fn would_convert_to_git_filter_fd(
+        &mut self,
+        rela_path: &Path,
+        attributes: &mut dyn FnMut(&BStr, &mut gix_attributes::search::Outcome),
+    ) -> Result<bool, configuration::Error> {
+        let bstr_rela_path = gix_path::to_unix_separators_on_windows(gix_path::into_bstr(rela_path));
+        let Configuration { driver, .. } = Configuration::at_path(
+            bstr_rela_path.as_ref(),
+            &self.options.drivers,
+            &mut self.attrs,
+            attributes,
+            self.options.eol_config,
+        )?;
+        Ok(driver.is_some_and(|driver| driver.required))
+    }
+
     /// Convert a `src` stream (to be found at `rela_path`) to a representation suitable for storage in `git`
     /// based on the `attributes` at `rela_path` which is passed as first argument..
     /// When converting to `crlf`, and depending on the configuration, `index_object` might be called to obtain the index

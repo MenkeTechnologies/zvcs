@@ -111,6 +111,21 @@ impl WorktreeFilter {
         Ok(filter)
     }
 
+    /// `would_convert_to_git_filter_fd()` (convert.c:1386-1403): `rela_path` has a `required`
+    /// filter driver, so `index_fd()` hashes it through `index_stream_convert_blob()` and never
+    /// reads `core.bigFileThreshold` for it (object-file.c:952-957). A lookup that fails counts as
+    /// no driver; the conversion that follows reports it.
+    pub(crate) fn would_convert_to_git_filter_fd(&mut self, repo: &gix::Repository, rela_path: &std::path::Path) -> bool {
+        let Ok(entry) = self.attrs.at_path(rela_path, None, &repo.objects) else {
+            return false;
+        };
+        self.pipeline
+            .would_convert_to_git_filter_fd(rela_path, &mut |_, attrs| {
+                entry.matching_attributes(attrs);
+            })
+            .unwrap_or(false)
+    }
+
     /// Convert the worktree bytes of `rela_path` to their stored form.
     ///
     /// Under `--renormalize` the `text=auto` guard is switched off: git normally

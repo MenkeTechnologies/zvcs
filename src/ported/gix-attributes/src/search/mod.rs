@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 use crate::{Assignment, AssignmentRef, Name};
 
 mod attributes;
+pub use attributes::without_parse_reports;
 mod outcome;
 mod refmap;
 pub(crate) use refmap::RefMap;

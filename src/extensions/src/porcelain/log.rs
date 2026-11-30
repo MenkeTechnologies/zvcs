@@ -6151,6 +6151,9 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
     // reported, and only when *none* of them showed anything does the
     // `always_show_header` fallback print a single parentless header.
     let mut merge_shown_any = false;
+    // `--check`'s attribute checks, one stack apiece for the whole walk as git keeps
+    // each `static struct attr_check` (attr.c:910-918).
+    let mut check_attrs = super::diff::AttrChecks::new(&repo);
     // `log_tree_commit()` prints `"\n%s\n"` with the break bar ahead of a commit
     // that is not linear — or, in `--reverse`'s output stage, behind it
     // (log-tree.c:1188-1197) — straight to the file, outside any line prefix.
@@ -6290,9 +6293,10 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // What git has written of this record when `diff_flush()` reads its first blob, for
         // [`log_flavored`]: `show_log()`, and the separator `log_tree_diff_flush()` writes after
         // it for a format that is not `oneline` (log-tree.c:939-967). Under `--no-commit-id`
-        // there is neither. Only the stat formats and the patch read blobs there.
+        // there is neither. Only the stat formats, the patch and `--check` read blobs there;
+        // `--check` also asks `whitespace_rule()`, whose `die()` comes after the same output.
         *shown = None;
-        let reads_blobs = emit_patch || ((stat || numstat || shortstat) && !name_only && !name_status);
+        let reads_blobs = emit_patch || check || ((stat || numstat || shortstat) && !name_only && !name_status);
         if reads_blobs && !graph && !line_level && !probe_queue {
             let mut head: Vec<u8> = Vec::new();
             if !no_commit_id {
@@ -6773,6 +6777,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     if !combined_merge {
                         check_failed |= super::diff::commit_check(
                             &repo,
+                            &mut check_attrs,
                             &mut diff,
                             node.id,
                             diff_parent,

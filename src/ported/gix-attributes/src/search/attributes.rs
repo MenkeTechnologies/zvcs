@@ -9,6 +9,37 @@ use crate::{
     search::{Assignments, MetadataCollection, Outcome, TrackedAssignment, Value},
 };
 
+std::thread_local! {
+    /// How many [`without_parse_reports()`] calls are active on this thread.
+    static REPORTS_SILENCED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn reports_silenced() -> bool {
+    REPORTS_SILENCED.with(|n| n.get() > 0)
+}
+
+/// Run `f` with every attribute file it parses kept quiet: no
+/// `<name> is not a valid attribute name`, negative-pattern or `not allowed` line
+/// reaches stderr, while the patterns parse exactly as they otherwise would.
+///
+/// attr.c parses an attribute file into the stack of the `attr_check` that asked
+/// (attr.c:910-918, :1186), so each file is reported once per check. A stack that answers
+/// for a check whose own stack lives elsewhere — the blob platform of a diff, which
+/// asks for the `diff` attribute `userdiff_find_by_path()` already resolved and for
+/// the conversion attributes `convert_attrs()` resolves — is a second parse git
+/// never makes, and so must not report it a second time.
+pub fn without_parse_reports<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPORTS_SILENCED.with(|n| n.set(n.get() - 1));
+        }
+    }
+    REPORTS_SILENCED.with(|n| n.set(n.get() + 1));
+    let _restore = Restore;
+    f()
+}
+
 /// Instantiation and initialization.
 impl Search {
     /// Create a search instance preloaded with *built-ins* followed by attribute `files` from various global locations.
@@ -127,6 +158,7 @@ impl Pattern for Attributes {
     type Value = Value;
 
     fn bytes_to_patterns(&self, bytes: &[u8], _source: &std::path::Path) -> Vec<pattern::Mapping<Self::Value>> {
+        let report = !reports_silenced();
         // `report_invalid_attr()` (attr.c:281-288):
         //
         // ```c
@@ -139,6 +171,9 @@ impl Pattern for Attributes {
         // `parse_attr_line()` `goto fail_return`s (attr.c:302-310, :409-410). The
         // `collect()` below stops at that same first error for the same reason.
         let report_invalid_attr = |name: &bstr::BStr, line_number: usize| {
+            if !report {
+                return;
+            }
             eprintln!(
                 "{name} is not a valid attribute name: {}:{line_number}",
                 _source.display()
@@ -176,10 +211,12 @@ impl Pattern for Attributes {
                 // stack, which is what makes the count observable.
                 Err(err @ crate::parse::Error::PatternNegation { .. }) => {
                     gix_trace::warn!("{}: {}", _source.display(), err);
-                    eprintln!(
-                        "warning: Negative patterns are ignored in git attributes\n\
-                         Use '\\!' for literal leading exclamation."
-                    );
+                    if report {
+                        eprintln!(
+                            "warning: Negative patterns are ignored in git attributes\n\
+                             Use '\\!' for literal leading exclamation."
+                        );
+                    }
                     None
                 }
                 // `parse_attr_line()` without `READ_ATTR_MACRO_OK` (attr.c:350-353):
@@ -189,9 +226,11 @@ impl Pattern for Attributes {
                 // goto fail_return;
                 // ```
                 Err(crate::parse::Error::MacroNotAllowed { line_number, ref name }) => {
-                    let mut msg = name.to_vec();
-                    msg.extend_from_slice(format!(" not allowed: {}:{line_number}\n", _source.display()).as_bytes());
-                    let _ = std::io::Write::write_all(&mut std::io::stderr(), &msg);
+                    if report {
+                        let mut msg = name.to_vec();
+                        msg.extend_from_slice(format!(" not allowed: {}:{line_number}\n", _source.display()).as_bytes());
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), &msg);
+                    }
                     None
                 }
                 // `parse_attr_line()`'s macro arm validates the name with the

@@ -1223,6 +1223,87 @@ fn resolve_drivers(drivers: &mut DriverCache<'_>, deltas: &mut [Delta]) -> Resul
 /// [`apply_textconv`] and every commit one `log -p` worker renders.
 pub(crate) type DriverCache<'repo> = crate::userdiff::Lookup<'repo>;
 
+/// The two attribute checks a history patch asks per pair: `userdiff_find_by_path()`'s
+/// `diff` (userdiff.c:538-547) and `whitespace_rule()`'s `whitespace` (ws.c:84-90).
+///
+/// Each is a `static struct attr_check` in git, and attr.c builds a check's stack once
+/// and keeps it for the whole process (attr.c:910-918, :1186), so a `.gitattributes`
+/// is parsed — and anything wrong with it reported — once per check however many
+/// commits are shown. A command that renders several commits holds one of these for
+/// all of them. Both stacks are built by their first lookup, as `bootstrap_attr_stack()`
+/// is reached from the first `git_check_attr()`.
+pub(crate) struct AttrChecks<'repo> {
+    repo: &'repo gix::Repository,
+    drivers: Option<DriverCache<'repo>>,
+    ws: Option<WsRules<'repo>>,
+}
+
+impl<'repo> AttrChecks<'repo> {
+    pub(crate) fn new(repo: &'repo gix::Repository) -> Self {
+        Self { repo, drivers: None, ws: None }
+    }
+
+    /// The `diff` check, with the driver table it resolves names in.
+    pub(crate) fn drivers(&mut self) -> Result<&mut DriverCache<'repo>> {
+        Ok(match &mut self.drivers {
+            Some(drivers) => drivers,
+            none => none.insert(DriverCache::new(self.repo)?),
+        })
+    }
+
+    fn ws_rules(&mut self) -> &mut WsRules<'repo> {
+        let repo = self.repo;
+        self.ws.get_or_insert_with(|| WsRules::new(repo))
+    }
+}
+
+/// `whitespace_rule(o->repo->index, name_b)` for a pair `builtin_diff()` takes into its
+/// text arm (diff.c:4009-4013), or into `emit_rewrite_diff()` for a `-B` rewrite of two
+/// text sides (diff.c:1910-1914), or `None` for a pair that stops before either: an
+/// unmerged path, a deletion under `--irreversible-delete` (diff.c:3953-3958) and a
+/// binary pair (diff.c:3959-3989) never ask. `name_b` is the post-image name after
+/// `strip_prefix()` shortened it for `--relative` (diff.c:5013-5017, 4956), which is
+/// what [`Delta::path`] holds.
+fn text_arm_ws_rule(
+    rules: &mut WsRules<'_>,
+    delta: &Delta,
+    an: &Analysis,
+    r: &Render,
+) -> Result<Option<u32>, String> {
+    if delta.unmerged || (r.irreversible_delete && matches!(delta.new, NewSide::Absent)) || (an.binary && !r.text) {
+        return Ok(None);
+    }
+    let mut rule = rules.rule(delta.path.as_bstr())?;
+    // "symlink being an incomplete line is not a news" (diff.c:4011-4013).
+    if delta.new_kind() == Some(EntryKind::Link) {
+        rule &= !diff_color::WS_INCOMPLETE_LINE;
+    }
+    Ok(Some(rule))
+}
+
+/// `must_show_header`: set by `fill_metainfo()` for a copy, a rename and a `-B`
+/// rewrite (diff.c:4491), and by `builtin_diff()` for a creation, a deletion and a
+/// mode change (diff.c:3613-3627). Without it the header waits for the first hunk line.
+fn must_show_header(delta: &Delta) -> bool {
+    let mode_changed = matches!((delta.old, delta.new_kind()), (Some((_, ok)), Some(nk)) if ok != nk);
+    delta.old.is_none()
+        || matches!(delta.new, NewSide::Absent)
+        || delta.renamed()
+        || delta.complete_rewrite()
+        || mode_changed
+}
+
+/// How much of a text pair [`render_patch`] wrote `builtin_diff()` has already put out
+/// when it asks `whitespace_rule()`: the header, which `must_show_header` emits ahead
+/// of the lookup (diff.c:3999-4004), and nothing of the `---`/`+++` lines or the hunks.
+/// A lookup that dies leaves exactly that much of the pair behind.
+fn header_before_ws_rule(delta: &Delta, rendered: &[u8]) -> usize {
+    if !must_show_header(delta) {
+        return 0;
+    }
+    rendered.windows(5).position(|w| w == b"\n--- ").map_or(rendered.len(), |at| at + 1)
+}
+
 /// The `S_IFMT` class of a tree entry mode — what `run_diff()` compares when it
 /// decides a pair is a type change (diff.c:5054). `100644` and `100755` are both
 /// `S_IFREG` and therefore share a class; a blob, a symlink, a tree and a gitlink
@@ -4062,6 +4143,27 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             func_context,
             &ignore,
         )?;
+        // `diff --cached` reads the index, so each blob `diff_populate_filespec()` reads by
+        // id first goes through `reuse_worktree_file()`, whose `would_convert_to_git()`
+        // (diff.c:4409) asks `convert_attrs()`'s one check about the path. The other modes
+        // answer that check elsewhere: a tree-to-tree diff reads no index, and a worktree
+        // diff converts its worktree side.
+        if cached {
+            let index = repo.index_or_empty()?;
+            let mut convert = crate::untracked_cache::Convert::new(&repo, &index)?;
+            for d in deltas[..analyzed].iter().filter(|d| !d.unmerged) {
+                if let Some((_, kind)) = d.old {
+                    if kind != EntryKind::Commit {
+                        convert.would_convert_to_git(d.old_path().as_bstr());
+                    }
+                }
+                if let NewSide::Blob(_, kind) = d.new {
+                    if kind != EntryKind::Commit {
+                        convert.would_convert_to_git(d.path.as_bstr());
+                    }
+                }
+            }
+        }
     }
     // `builtin_checkdiff()` (diff.c:4296-4307) runs xdiff with its own zeroed
     // `xpp`/`xecfg`: `xpp.flags = 0`, no `ignore_regex`, `ctxlen = 1`. So neither
@@ -4249,21 +4351,32 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // `diff.color` / `color.ui` and the terminal test.
     let colors = diff_color::DiffColors::resolve(&repo, diff_color::resolve_color(&repo, color_when));
     let ws_rule = diff_color::whitespace_rule_cfg(&repo);
+    // One `whitespace` check for the run, which `--check` and the patch share as git's
+    // one `attr_whitespace_rule` (ws.c:84-90), built by its first lookup.
+    let mut ws_rules: Option<WsRules<'_>> = None;
     // `run_checkdiff()` resolves the `whitespace` attribute through `attr_path`
     // (diff.c:5122-5133 at v2.55.0), which is the pair's post-image name *before*
     // `strip_prefix()` shortens the printed one — so the lookup has to happen ahead
     // of the `--relative` rewrite below, whose whole job is to shorten `d.path`.
     // `ll_merge_marker_size()` reads the same `attr_path` (diff.c:4277).
-    let check_rules: Option<Vec<(u32, usize)>> = (check && !quiet && !combined).then(|| {
-        let mut rules = WsRules::new(&repo);
-        deltas
-            .iter()
-            .map(|d| match d.unmerged {
+    // A lookup that dies is `whitespace_rule()`'s `die()`, raised when the check
+    // reaches that pair.
+    let check_rules: Option<Vec<Result<(u32, usize), String>>> = (check && !quiet && !combined).then(|| {
+        let rules = ws_rules.get_or_insert_with(|| WsRules::new(&repo));
+        let mut found = Vec::with_capacity(deltas.len());
+        for d in &deltas {
+            let rule = match d.unmerged {
                 // `run_checkdiff()` returns before either lookup (diff.c:5097-5100).
-                true => (ws_rule, super::diff_files::DEFAULT_CONFLICT_MARKER_SIZE),
-                false => (rules.for_path(d.path.as_bstr()), rules.marker_size(d.path.as_bstr())),
-            })
-            .collect()
+                true => Ok((ws_rule, super::diff_files::DEFAULT_CONFLICT_MARKER_SIZE)),
+                false => rules.rule(d.path.as_bstr()).map(|rule| (rule, rules.marker_size(d.path.as_bstr()))),
+            };
+            let died = rule.is_err();
+            found.push(rule);
+            if died {
+                break;
+            }
+        }
+        found
     });
     let extra = match move_word.resolve(&repo) {
         Ok(e) => e,
@@ -4340,10 +4453,17 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
                 }
                 found_changes = true;
             }
-            let (rule, marker_size) = rules
-                .get(i)
-                .copied()
-                .unwrap_or((ws_rule, super::diff_files::DEFAULT_CONFLICT_MARKER_SIZE));
+            let (rule, marker_size) = match rules.get(i) {
+                Some(Ok(found)) => *found,
+                Some(Err(msg)) => {
+                    let buf = apply_line_prefix(buf, &line_prefix);
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = stdout.write_all(&buf);
+                    let _ = stdout.flush();
+                    return Err(crate::fatal::die(msg.clone()));
+                }
+                None => (ws_rule, super::diff_files::DEFAULT_CONFLICT_MARKER_SIZE),
+            };
             let analysis = check_analyses.as_ref().and_then(|a| a.get(i)).unwrap_or(analysis);
             found |= report_whitespace_to(&mut buf, delta, analysis, rule, marker_size, &colors);
         }
@@ -4665,11 +4785,46 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
                         found_changes = true;
                         continue;
                     }
+                    let rule = text_arm_ws_rule(ws_rules.get_or_insert_with(|| WsRules::new(&repo)), delta, an, &r);
                     let before = plain.len();
                     render_patch(&mut plain, &repo, delta, an, &r)?;
+                    let file_ws_rule = match rule {
+                        Ok(rule) => rule.unwrap_or(ws_rule),
+                        Err(msg) => {
+                            // The `die()` leaves the pairs before this one out, and of this
+                            // one only its header.
+                            let kept = header_before_ws_rule(delta, &plain[before..]);
+                            plain.truncate(before + kept);
+                            if kept != 0 {
+                                files.push(diff_color::FilePaint::new(ws_rule));
+                            }
+                            // Under `--color-moved` the patch is held in
+                            // `o->emitted_symbols` until the last pair (diff.c:7088-7120).
+                            let held = colors.enabled()
+                                && extra.color_moved.is_some_and(|m| m != diff_color::ColorMoved::No);
+                            if !held {
+                                let at = out.len();
+                                out.extend_from_slice(&diff_color::colorize_patch_ex(
+                                    &plain,
+                                    &colors,
+                                    &paint_opts,
+                                    &files,
+                                    diff_color::FilePaint::new(ws_rule),
+                                    &extra,
+                                ));
+                                ext_spans.push((at, out.len()));
+                            }
+                            let done =
+                                apply_line_prefix_except(std::mem::take(&mut out), &line_prefix, &ext_spans);
+                            let mut stdout = std::io::stdout().lock();
+                            stdout.write_all(&done)?;
+                            stdout.flush()?;
+                            return Err(crate::fatal::die(msg));
+                        }
+                    };
                     if plain.len() != before {
                         files.push(diff_color::FilePaint {
-                            ws_rule,
+                            ws_rule: file_ws_rule,
                             blank_at_eof: an.blank_at_eof,
                             word_regex: driver_word_regex(
                                 &mut word_res,
@@ -4706,6 +4861,11 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             // change is asked about as its two halves.
             for (delta, an) in patch_steps(queued, queued_an, splits.get(i).and_then(|s| s.as_ref()))
             {
+                // `builtin_diff()` asks for the rule into `/dev/null` as well.
+                if !delta.is_submodule_pair() || submodule_format == SubmoduleFormat::Short {
+                    text_arm_ws_rule(ws_rules.get_or_insert_with(|| WsRules::new(&repo)), delta, an, &r)
+                        .map_err(crate::fatal::die)?;
+                }
                 if pair_reports_change(&mut sink, &repo, delta, an, &r, submodule_format)? {
                     found_changes = true;
                     break 'pairs;
@@ -6840,8 +7000,8 @@ pub(crate) fn commit_patch(
 ) -> Result<Vec<u8>> {
     let mut cache = repo.diff_resource_cache_for_tree_diff()?;
     let r = patch_render(repo, &PatchOpts { ctx, ..Default::default() });
-    let mut drivers = DriverCache::new(repo)?;
-    commit_patch_with(repo, &mut cache, &mut drivers, &r, commit.id, parent, &PatchOpts { ctx, ..Default::default() }, None, false, None)
+    let mut checks = AttrChecks::new(repo);
+    commit_patch_with(repo, &mut cache, &mut checks, &r, commit.id, parent, &PatchOpts { ctx, ..Default::default() }, None, false, None)
 }
 
 /// The render settings `log -p`/`show` use for a patch body. Resolved once per
@@ -7118,6 +7278,30 @@ pub(crate) fn ui_config_prefixes(
     (slot("diff.srcPrefix", b"a/"), slot("diff.dstPrefix", b"b/"))
 }
 
+/// [`commit_patches`] on the calling thread, asking `checks` for every pair: the
+/// form a command that renders its commits one call at a time (`show`) uses to keep
+/// one stack per attribute check across all of them.
+pub(crate) fn commit_patches_with(
+    repo: &gix::Repository,
+    checks: &mut AttrChecks<'_>,
+    jobs: &[(ObjectId, Option<ObjectId>)],
+    opts: &PatchOpts,
+    paths: &[String],
+    follow: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let mut cache = repo.diff_resource_cache_for_tree_diff()?;
+    let r = patch_render(repo, opts);
+    let mut specs = match paths.is_empty() {
+        true => None,
+        false => Some(super::log::PathspecMatcher::new(repo, paths)?),
+    };
+    jobs.iter()
+        .map(|(id, parent)| {
+            commit_patch_with(repo, &mut cache, checks, &r, *id, *parent, opts, specs.as_mut(), follow, None)
+        })
+        .collect()
+}
+
 /// The patch bodies for a batch of commits, one per job, in the caller's order.
 ///
 /// Every entry is an independent tree-to-tree diff over immutable objects, so the
@@ -7149,16 +7333,7 @@ pub(crate) fn commit_patches(
     };
 
     if workers <= 1 {
-        let mut cache = repo.diff_resource_cache_for_tree_diff()?;
-        let r = patch_render(repo, opts);
-        let mut specs = matcher(repo)?;
-        let mut drivers = DriverCache::new(repo)?;
-        return jobs
-            .iter()
-            .map(|(id, parent)| {
-                commit_patch_with(repo, &mut cache, &mut drivers, &r, *id, *parent, opts, specs.as_mut(), follow, None)
-            })
-            .collect();
+        return commit_patches_with(repo, &mut AttrChecks::new(repo), jobs, opts, paths, follow);
     }
 
     let cursor = std::sync::atomic::AtomicUsize::new(0);
@@ -7175,14 +7350,14 @@ pub(crate) fn commit_patches(
                 let mut cache = repo.diff_resource_cache_for_tree_diff()?;
                 let r = patch_render(&repo, opts);
                 let mut specs = matcher(&repo)?;
-                let mut drivers = DriverCache::new(&repo)?;
+                let mut checks = AttrChecks::new(&repo);
                 let mut mine = Vec::new();
                 loop {
                     let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((id, parent)) = jobs.get(i) else { break };
                     mine.push((
                         i,
-                        commit_patch_with(&repo, &mut cache, &mut drivers, &r, *id, *parent, opts, specs.as_mut(), follow, None)?,
+                        commit_patch_with(&repo, &mut cache, &mut checks, &r, *id, *parent, opts, specs.as_mut(), follow, None)?,
                     ));
                 }
                 Ok(mine)
@@ -7270,7 +7445,7 @@ pub(crate) fn commit_patches_ahead(
                     true => None,
                     false => Some(super::log::PathspecMatcher::new(&repo, paths)?),
                 };
-                let mut drivers = DriverCache::new(&repo)?;
+                let mut checks = AttrChecks::new(&repo);
                 let mut mine = Vec::new();
                 loop {
                     let i = cursor.fetch_add(1, Relaxed);
@@ -7281,7 +7456,7 @@ pub(crate) fn commit_patches_ahead(
                     let mut warn = diffcore_rename::Warnings::default();
                     let mut ahead = Ahead::run(|| {
                         let warn = Some(&mut warn);
-                        commit_patch_with(&repo, &mut cache, &mut drivers, &r, *id, *parent, opts, specs.as_mut(), false, warn)
+                        commit_patch_with(&repo, &mut cache, &mut checks, &r, *id, *parent, opts, specs.as_mut(), false, warn)
                     });
                     ahead.rename_warn = warn;
                     if ahead.patch.is_err() {
@@ -7586,7 +7761,7 @@ pub(crate) fn commit_dirstat(
 fn commit_patch_with(
     repo: &gix::Repository,
     cache: &mut gix::diff::blob::Platform,
-    drivers: &mut DriverCache<'_>,
+    checks: &mut AttrChecks<'_>,
     r: &Render,
     commit_id: ObjectId,
     parent: Option<ObjectId>,
@@ -7600,6 +7775,7 @@ fn commit_patch_with(
     follow: bool,
     warn: Option<&mut diffcore_rename::Warnings>,
 ) -> Result<Vec<u8>> {
+    let drivers = checks.drivers()?;
     let mut deltas = commit_deltas(repo, cache, drivers, commit_id, parent, opts, specs, follow, true, warn)?;
     // `fill_textconv()` lives in `builtin_diff()`, so only the patch renderer starts
     // a converter — `commit_dirstat()` shares `commit_deltas` and must not. A
@@ -7796,11 +7972,39 @@ fn commit_patch_with(
                     return Err(died_in_flush(e, out));
                 }
             };
+            let rule = text_arm_ws_rule(checks.ws_rules(), delta, &an, r);
             let before = plain.len();
             render_patch(&mut plain, repo, delta, &an, r)?;
+            let file_ws_rule = match rule {
+                Ok(rule) => rule.unwrap_or(ws_rule),
+                Err(msg) => {
+                    // The `die()` leaves the pairs before this one out, and of this one
+                    // only its header; a held `--color-moved` patch is not out at all.
+                    let kept = header_before_ws_rule(delta, &plain[before..]);
+                    plain.truncate(before + kept);
+                    if kept != 0 {
+                        files.push(diff_color::FilePaint::new(ws_rule));
+                    }
+                    let held = opts.colors.enabled()
+                        && opts.extra.color_moved.is_some_and(|m| m != diff_color::ColorMoved::No);
+                    if !held {
+                        out.extend_from_slice(&diff_color::colorize_patch_ex(
+                            &plain,
+                            &opts.colors,
+                            &paint_opts,
+                            &files,
+                            diff_color::FilePaint::new(ws_rule),
+                            &opts.extra,
+                        ));
+                    } else {
+                        out.clear();
+                    }
+                    return Err(died_in_flush(crate::fatal::die(msg), out));
+                }
+            };
             if plain.len() != before {
                 files.push(diff_color::FilePaint {
-                    ws_rule,
+                    ws_rule: file_ws_rule,
                     blank_at_eof: an.blank_at_eof,
                     word_regex: driver_word_regex(&mut word_res, &delta.drivers, want_driver_words)?,
                 });
@@ -8392,28 +8596,37 @@ fn analyze(
             algo_override,
         );
     }
-    // Whether each side's read came back `NULL`.
-    let (mut old_null, mut new_null) = (false, false);
-    match delta.old {
-        Some((id, k)) => old_null = read_side(cache, (id, k), old_side_path, ResourceKind::OldOrSource, objects, null)?,
-        // An addition's pre-image is git's invalid filespec — `diff_populate_filespec()`
-        // returns an empty one without touching the worktree. See [`set_absent_resource`].
-        None => set_absent_resource(cache, ResourceKind::OldOrSource, old_kind, old_side_path, objects, null)?,
-    };
-    match &delta.new {
-        NewSide::Blob(id, k) => {
-            new_null = read_side(cache, (*id, *k), path, ResourceKind::NewOrDestination, objects, null)?;
-        }
-        NewSide::Worktree(k) => {
-            // With `new_root` set on the cache, a null id reads from the worktree by path.
-            cache.set_resource(null, *k, path, ResourceKind::NewOrDestination, objects)?;
-        }
-        // A deletion's post-image is git's invalid filespec: no content, and never a
-        // worktree read. See [`set_absent_resource`].
-        NewSide::Absent => {
-            set_absent_resource(cache, ResourceKind::NewOrDestination, old_kind, path, objects, null)?;
-        }
-    };
+
+    // The platform reads `.gitattributes` into a stack of its own, for the `diff`
+    // attribute and the conversion attributes. git asks for those through the
+    // checks `userdiff_find_by_path()` and `convert_attrs()` own, whose stacks the
+    // driver lookup and the worktree filters already hold here, so the platform's
+    // parse is one git never makes and reports nothing (attr.c:910-913).
+    let (old_null, new_null) = gix::attrs::search::without_parse_reports(|| -> Result<(bool, bool)> {
+        // Whether each side's read came back `NULL`.
+        let (mut old_null, mut new_null) = (false, false);
+        match delta.old {
+            Some((id, k)) => old_null = read_side(cache, (id, k), old_side_path, ResourceKind::OldOrSource, objects, null)?,
+            // An addition's pre-image is git's invalid filespec — `diff_populate_filespec()`
+            // returns an empty one without touching the worktree. See [`set_absent_resource`].
+            None => set_absent_resource(cache, ResourceKind::OldOrSource, old_kind, old_side_path, objects, null)?,
+        };
+        match &delta.new {
+            NewSide::Blob(id, k) => {
+                new_null = read_side(cache, (*id, *k), path, ResourceKind::NewOrDestination, objects, null)?;
+            }
+            NewSide::Worktree(k) => {
+                // With `new_root` set on the cache, a null id reads from the worktree by path.
+                cache.set_resource(null, *k, path, ResourceKind::NewOrDestination, objects)?;
+            }
+            // A deletion's post-image is git's invalid filespec: no content, and never a
+            // worktree read. See [`set_absent_resource`].
+            NewSide::Absent => {
+                set_absent_resource(cache, ResourceKind::NewOrDestination, old_kind, path, objects, null)?;
+            }
+        };
+        Ok((old_null, new_null))
+    })?;
     // A `NULL` side facing another `NULL` side or an invalid one is two empty buffers to xdiff,
     // which the platform cannot be handed as two absent resources; `fill_mmfile()` populates each
     // `NULL` side once more first, the two ids differing (diff.c:681-695, 4190-4235).
@@ -10070,12 +10283,7 @@ fn render_patch(
     // and a mode change (diff.c:3627). A plain modification whose comparison found
     // nothing — the usual result of `-w`/`-b` on a whitespace-only edit — therefore
     // prints no `diff --git` line at all.
-    let mode_changed = matches!((delta.old, new_kind), (Some((_, ok)), Some(nk)) if ok != nk);
-    let must_show = delta.old.is_none()
-        || matches!(delta.new, NewSide::Absent)
-        || delta.renamed()
-        || delta.complete_rewrite()
-        || mode_changed
+    let must_show = must_show_header(delta)
         || an.hunks.is_some()
         // The binary arm prints `Binary files ... differ` and its header with it,
         // but only once the two sides are known to differ (diff.c:3672).
@@ -12785,6 +12993,10 @@ pub(crate) struct WsRules<'repo> {
     /// same thing the Unspecified arm does.
     stack: Option<gix::AttributeStack<'repo>>,
     outcome: gix::attrs::search::Outcome,
+    repo: &'repo gix::Repository,
+    /// `ll_merge_marker_size()`'s own `static struct attr_check` (merge-ll.c:455-459),
+    /// a stack apart from the `whitespace` one, built by its first lookup.
+    marker_stack: Option<Option<gix::AttributeStack<'repo>>>,
 }
 
 /// The four states `git_check_attr()` can report, owned so the lookup does not keep
@@ -12816,21 +13028,28 @@ impl<'repo> WsRules<'repo> {
     /// files first, the index as the fallback — which is what `git_check_attr()`
     /// answers from for a diff.
     pub(crate) fn new(repo: &'repo gix::Repository) -> Self {
-        let stack = repo.index_or_empty().ok().and_then(|index| {
+        Self {
+            repo,
+            cfg: diff_color::whitespace_rule_cfg(repo),
+            stack: Self::check_stack(repo),
+            outcome: gix::attrs::search::Outcome::default(),
+            marker_stack: None,
+        }
+    }
+
+    fn check_stack(repo: &'repo gix::Repository) -> Option<gix::AttributeStack<'repo>> {
+        repo.index_or_empty().ok().and_then(|index| {
             repo.attributes_only(
                 &index,
                 gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
             )
             .ok()
-        });
-        Self {
-            cfg: diff_color::whitespace_rule_cfg(repo),
-            stack,
-            outcome: gix::attrs::search::Outcome::default(),
-        }
+        })
     }
 
-    /// `whitespace_rule(istate, pathname)`.
+    /// `whitespace_rule(istate, pathname)`, without the reports a `whitespace=<list>`
+    /// value's parse makes: the rule [`Self::rule`] answers, a contradictory list
+    /// included.
     pub(crate) fn for_path(&mut self, path: &gix::bstr::BStr) -> u32 {
         match self.attribute(path) {
             WsAttr::Value(v) => diff_color::parse_whitespace_rule(&v),
@@ -12838,6 +13057,18 @@ impl<'repo> WsRules<'repo> {
             WsAttr::Unset => diff_color::ws_tab_width(self.cfg) as u32,
             WsAttr::Unspecified => self.cfg,
         }
+    }
+
+    /// `whitespace_rule(istate, pathname)`. A `whitespace=<list>` value is parsed on
+    /// every call, so its `tabwidth` warning repeats and its `die()` is the `Err`
+    /// (ws.c:107-109).
+    pub(crate) fn rule(&mut self, path: &gix::bstr::BStr) -> Result<u32, String> {
+        Ok(match self.attribute(path) {
+            WsAttr::Value(v) => diff_color::parse_whitespace_rule_reporting(&v)?,
+            WsAttr::Set => diff_color::ws_tab_width(self.cfg) as u32 | WS_ATTR_ALL,
+            WsAttr::Unset => diff_color::ws_tab_width(self.cfg) as u32,
+            WsAttr::Unspecified => self.cfg,
+        })
     }
 
     /// `ll_merge_marker_size(istate, path)` (merge-ll.c:453-470), which
@@ -12849,7 +13080,8 @@ impl<'repo> WsRules<'repo> {
         if path.is_empty() {
             return default;
         }
-        let Some(stack) = self.stack.as_mut() else {
+        let repo = self.repo;
+        let Some(stack) = self.marker_stack.get_or_insert_with(|| Self::check_stack(repo)).as_mut() else {
             return default;
         };
         let mode = Some(gix::index::entry::Mode::FILE);
@@ -13021,6 +13253,7 @@ fn report_whitespace_to(
 /// into the `02` bit of the exit status.
 pub(crate) fn commit_check(
     repo: &gix::Repository,
+    checks: &mut AttrChecks<'_>,
     out: &mut Vec<u8>,
     commit_id: ObjectId,
     parent: Option<ObjectId>,
@@ -13034,11 +13267,10 @@ pub(crate) fn commit_check(
         false => Some(super::log::PathspecMatcher::new(repo, paths)?),
     };
     let r = patch_render(repo, opts);
-    let mut drivers = DriverCache::new(repo)?;
     let deltas = commit_deltas(
         repo,
         &mut cache,
-        &mut drivers,
+        checks.drivers()?,
         commit_id,
         parent,
         opts,
@@ -13051,7 +13283,7 @@ pub(crate) fn commit_check(
     // `builtin_checkdiff()` asks `whitespace_rule()` per pair (diff.c:4297), so the
     // `whitespace` gitattribute reaches a history verb's `--check` the same way it
     // reaches `git diff --check`.
-    let mut ws_rules = WsRules::new(repo);
+    let ws_rules = checks.ws_rules();
     let mut found = false;
     for queued in &deltas {
         // `run_checkdiff()` sits downstream of `run_diff()`'s type-change split, as
@@ -13085,7 +13317,7 @@ pub(crate) fn commit_check(
                     irreversible_delete: opts.irreversible_delete,
                 },
             )?;
-            let rule = ws_rules.for_path(delta.path.as_bstr());
+            let rule = ws_rules.rule(delta.path.as_bstr()).map_err(|msg| died_in_flush(crate::fatal::die(msg), out.clone()))?;
             let marker_size = ws_rules.marker_size(delta.path.as_bstr());
             found |= report_whitespace_to(out, delta, &an, rule, marker_size, colors);
         }

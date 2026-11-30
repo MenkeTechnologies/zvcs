@@ -88,7 +88,26 @@ const WS_RULE_NAMES: &[WsRuleName] = &[
 /// `parse_whitespace_rule()`: a comma-separated list of rule names, each
 /// optionally prefixed with `-` to turn it off, plus `tabwidth=<n>`. Unknown
 /// names are ignored, exactly as git ignores them.
+///
+/// This is the silent form, for `core.whitespace`, whose warning and contradiction
+/// `git_default_core_config()` already reported when the value was read.
 pub(crate) fn parse_whitespace_rule(spec: &str) -> u32 {
+    parse_whitespace_rule_impl(spec, false)
+}
+
+/// `parse_whitespace_rule()` (ws.c:32-80) as `whitespace_rule()` calls it for a
+/// `whitespace=<list>` attribute (ws.c:107-109), on every lookup: a `tabwidth=`
+/// outside `(0, 0100)` warns each time, and enforcing both `tab-in-indent` and
+/// `indent-with-non-tab` is the `die()` the `Err` carries (ws.c:77-78).
+pub(crate) fn parse_whitespace_rule_reporting(spec: &str) -> Result<u32, String> {
+    let rule = parse_whitespace_rule_impl(spec, true);
+    if rule & WS_TAB_IN_INDENT != 0 && rule & WS_INDENT_WITH_NON_TAB != 0 {
+        return Err("cannot enforce both tab-in-indent and indent-with-non-tab".to_owned());
+    }
+    Ok(rule)
+}
+
+fn parse_whitespace_rule_impl(spec: &str, report: bool) -> u32 {
     let mut rule = WS_DEFAULT_RULE;
     let bytes = spec.as_bytes();
     let mut pos = 0usize;
@@ -129,6 +148,9 @@ pub(crate) fn parse_whitespace_rule(spec: &str) -> u32 {
             if width > 0 && width < 0o100 {
                 rule &= !WS_TAB_WIDTH_MASK;
                 rule |= width;
+            } else if report {
+                // `warning("tabwidth %.*s out of range", (int)(ep - arg), arg)`.
+                eprintln!("warning: tabwidth {arg} out of range");
             }
         }
         pos = end + 1;

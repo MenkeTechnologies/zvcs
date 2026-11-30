@@ -356,6 +356,8 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     let mut pending_move_word: Option<String> = None;
     let mut pending_indicator: Option<&'static str> = None;
     let mut pending_ws_error_highlight = false;
+    // `--ws-error-highlight=<kind>`; `None` leaves `diff.wsErrorHighlight` to decide.
+    let mut ws_error_highlight: Option<u32> = None;
     // `--decorate[=<style>]` / `--no-decorate`, shared with `git log`. `None` means
     // no flag was given, so `log.decorate` (and then git's `auto` default) decides.
     let mut cli_decorate: Option<DecorateStyle> = None;
@@ -613,9 +615,12 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
             continue;
         }
         if std::mem::take(&mut pending_ws_error_highlight) {
-            if let Err(accepted) = diff_color::parse_ws_error_highlight(a) {
-                eprintln!("error: unknown value after ws-error-highlight={}", &a[..accepted]);
-                return Ok(ExitCode::from(129));
+            match diff_color::parse_ws_error_highlight(a) {
+                Ok(v) => ws_error_highlight = Some(v),
+                Err(accepted) => {
+                    eprintln!("error: unknown value after ws-error-highlight={}", &a[..accepted]);
+                    return Ok(ExitCode::from(129));
+                }
             }
             continue;
         }
@@ -1275,14 +1280,17 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                         }
                         None => pending_indicator = Some(name),
                     }
-                // `--ws-error-highlight=<kind>`. Nothing is painted with color off, but
-                // the value is validated the way `diff_opt_ws_error_highlight()` does.
+                // `--ws-error-highlight=<kind>` (`diff_opt_ws_error_highlight()`), which
+                // `emit_line_ws_markup()` reads when the run is colored (diff.c:1376).
                 } else if s == "--ws-error-highlight" {
                     pending_ws_error_highlight = true;
                 } else if let Some(v) = s.strip_prefix("--ws-error-highlight=") {
-                    if let Err(accepted) = diff_color::parse_ws_error_highlight(v) {
-                        eprintln!("error: unknown value after ws-error-highlight={}", &v[..accepted]);
-                        return Ok(ExitCode::from(129));
+                    match diff_color::parse_ws_error_highlight(v) {
+                        Ok(v) => ws_error_highlight = Some(v),
+                        Err(accepted) => {
+                            eprintln!("error: unknown value after ws-error-highlight={}", &v[..accepted]);
+                            return Ok(ExitCode::from(129));
+                        }
                     }
                 } else if s.starts_with('-') {
                     unparsed.get_or_insert(s);
@@ -1530,6 +1538,11 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // exactly as `git log` resolves it — the empty table when this run is not
     // coloring.
     patch_opts.colors = diff_color::DiffColors::resolve(&repo, want_color);
+    // `diff.wsErrorHighlight`, which `--ws-error-highlight` overrides.
+    patch_opts.ws_error_highlight = match ws_error_highlight {
+        Some(v) => v,
+        None => diff_color::ws_error_highlight_default(&repo).unwrap_or(diff_color::WSEH_NEW),
+    };
 
     // `revs->abbrev` reaches every abbreviation in the run, so it goes in front of
     // the same `core.abbrev` lookup gitoxide already makes. `--no-abbrev` is the one
@@ -2358,6 +2371,9 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     };
     let renderer = super::log::EntryRenderer::with_color(&repo, want_color);
     let rename_warn = std::cell::RefCell::new(RenameWarnState::default());
+    // `userdiff_find_by_path()`'s and `whitespace_rule()`'s checks, one stack apiece
+    // for every commit shown (attr.c:910-918).
+    let attr_checks = std::cell::RefCell::new(super::diff::AttrChecks::new(&repo));
     let diff_status = std::cell::Cell::new((false, false));
     let remerge_odb: std::cell::OnceCell<crate::tmp_objdir::TmpObjdir> = std::cell::OnceCell::new();
     let no_prefix: std::cell::RefCell<Vec<(usize, usize)>> = std::cell::RefCell::new(Vec::new());
@@ -2415,6 +2431,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
         terminator,
         renderer: &renderer,
         rename_warn: &rename_warn,
+        attr_checks: &attr_checks,
         z,
         expand_tabs,
         email: super::log::EmailStyle {
@@ -3088,6 +3105,9 @@ struct DisplayOpts<'a> {
     /// those calls (`rev.diffopt.no_free = 1`), so a commit whose own pass never
     /// reached the candidate check still reports the previous commit's numbers.
     rename_warn: &'a std::cell::RefCell<RenameWarnState>,
+    /// The attribute checks every commit's diff asks, held for the whole command as
+    /// git holds each `static struct attr_check`.
+    attr_checks: &'a std::cell::RefCell<super::diff::AttrChecks<'a>>,
     /// The notes trees whose `Notes[ (<ref>)]:` block follows the message.
     notes: &'a [super::notes::Tree],
     /// Whether the notes display is on at all — see `RenderCtx::notes_shown`.
@@ -3435,7 +3455,7 @@ fn show_commit<'a>(
         };
         let mut warn = super::diffcore_rename::Warnings::default();
         let mut paths_against = |parent: Option<ObjectId>| -> Result<Vec<Vec<u8>>> {
-            let queue = collect_changes(repo, commit, parent, &disp.patch, &mut warn, specs.as_ref(), false)?;
+            let queue = collect_changes(repo, commit, parent, &disp.patch, &mut warn, specs.as_ref(), false, disp.attr_checks)?;
             Ok(queue.into_iter().map(|f| f.path).collect())
         };
         use super::log::DiffMerges;
@@ -4037,10 +4057,10 @@ fn show_commit_record(
                 selection,
                 Selection::Blocks { numstat, stat, shortstat, dirstat, .. } if numstat || stat || shortstat || dirstat
             );
-        let mut f = match collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), content) {
+        let mut f = match collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), content, disp.attr_checks) {
             Err(e) if !pickaxe_path && e.downcast_ref::<super::diff::DiedInFlush>().is_some() => {
                 flush_death = Some(e);
-                collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), false)?
+                collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), false, disp.attr_checks)?
             }
             res => res?,
         };
@@ -4624,7 +4644,7 @@ fn show_commit_record(
                 .iter()
                 .map(|p| String::from_utf8_lossy(p).into_owned())
                 .collect();
-            if super::diff::commit_check(repo, out, commit.id, against, &disp.patch, &specs)? {
+            if super::diff::commit_check(repo, &mut disp.attr_checks.borrow_mut(), out, commit.id, against, &disp.patch, &specs)? {
                 disp.status.set((disp.status.get().0, true));
             }
         }
@@ -4741,8 +4761,9 @@ fn show_commit_record(
                         .collect(),
                 };
                 let bare;
-                let body = super::diff::commit_patches(
+                let body = super::diff::commit_patches_with(
                     repo,
+                    &mut disp.attr_checks.borrow_mut(),
                     &[(commit.id, against)],
                     // A re-merge's notices are spliced in by the `diff --git`
                     // lines they find, so that patch is painted bare and prefixed
@@ -4884,6 +4905,8 @@ fn collect_changes(
     // Whether a format reads the blobs in `diff_flush()`: the count formats, the patch,
     // `--check`, or a whitespace rule the queue is re-tested under.
     content: bool,
+    // The `diff` check whose stack `diff_filespec_is_binary()` asks through.
+    checks: &std::cell::RefCell<super::diff::AttrChecks<'_>>,
 ) -> Result<Vec<FileChange>> {
     let ws = opts.ws;
     // `diff_tree_oid()`'s two trees, read as `fill_tree_descriptor()` reads them (tree-walk.c:85-99).
@@ -4945,7 +4968,7 @@ fn collect_changes(
         }
     }
     *warn = detect_renames(repo, &mut out, opts, old_tree.as_ref(), specs)?;
-    apply_diff_drivers(&mut super::cat_file::Textconv::new(repo)?, &mut out, ws)?;
+    apply_diff_drivers(checks.borrow_mut().drivers()?.textconv(), &mut out, ws)?;
     // `diffcore_order()` (diff.c:7519-7520); see [`super::diff_files::order_queue`].
     if let Some(order) = &opts.order {
         super::diff_files::order_queue(order, &mut out, |f| f.path.as_slice());
@@ -5849,7 +5872,7 @@ fn combined_pickaxe_survivors(
     let mut survivors: Option<Vec<Vec<u8>>> = None;
     for parent in parents {
         let mut warn = super::diffcore_rename::Warnings::default();
-        let mut f = collect_changes(repo, commit, Some(parent.detach()), &disp.patch, &mut warn, specs.as_ref(), true)?;
+        let mut f = collect_changes(repo, commit, Some(parent.detach()), &disp.patch, &mut warn, specs.as_ref(), true, disp.attr_checks)?;
         if let Some(specs) = &specs {
             f.retain(|c| specs.matches(&c.path));
         }

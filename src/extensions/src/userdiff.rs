@@ -629,6 +629,13 @@ impl<'repo> Lookup<'repo> {
         self
     }
 
+    /// The `diff` check's stack itself, for a caller that asks it about the binary
+    /// question rather than for a driver (`diff_filespec_is_binary()`), so that both
+    /// questions go through the one stack git's `userdiff_find_by_path()` keeps.
+    pub(crate) fn textconv(&mut self) -> &mut crate::porcelain::cat_file::Textconv<'repo> {
+        &mut self.names
+    }
+
     pub fn for_path(&mut self, path: &BStr) -> Result<Option<std::sync::Arc<Driver>>, String> {
         if let Some(message) = self.bad_attr_source {
             return Err(message.to_owned());

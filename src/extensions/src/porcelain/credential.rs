@@ -252,6 +252,9 @@ fn run(op: Op) -> Result<ExitCode> {
             credential_fill(&ctx, &mut c)?;
             c.next_state();
             let (bytes, fail) = credential_write(&c, OpType::Response);
+            if let Some(WriteFail::Bug(key)) = fail {
+                bug_after_stdio_write(&bytes, key);
+            }
             let mut out = std::io::stdout().lock();
             out.write_all(&bytes)?;
             out.flush()?;
@@ -403,6 +406,34 @@ impl WriteFail {
             }
         }
     }
+}
+
+/// `credential_write(&c, stdout, CREDENTIAL_OP_RESPONSE)` (builtin/credential.c:39)
+/// stopped by the `BUG()` at credential.c:397. The lines before it went to
+/// stdio's `stdout` through `fprintf()` (credential.c:406) and are still in its
+/// buffer when `BUG_vfl()` calls `abort()` (usage.c:334-350); whether that
+/// buffer reaches the stream is the C library's choice (glibc's `abort()` does
+/// not flush, Darwin's does), so the bytes go into a C `FILE` on fd 1 and the C
+/// library's own `abort()` decides, as it does for stock.
+fn bug_after_stdio_write(bytes: &[u8], key: &str) -> ! {
+    #[cfg(unix)]
+    // SAFETY: fd 1 is open for the process; the `FILE` is never closed, as
+    // stock never closes `stdout` before the abort.
+    unsafe {
+        let fp = libc::fdopen(1, c"w".as_ptr());
+        if !fp.is_null() {
+            libc::fwrite(bytes.as_ptr().cast(), 1, bytes.len(), fp);
+        }
+    }
+    // `BUG_vfl_common()` reports through stderr, which is unbuffered.
+    eprintln!("BUG: credential.c:397: credential value for {key} is missing");
+    #[cfg(unix)]
+    // SAFETY: `abort()` never returns.
+    unsafe {
+        libc::abort()
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
 }
 
 /// `credential_write()` (credential.c:409-442) for the leg `op`. The bytes are

@@ -45,7 +45,11 @@ fn git(bin: &str, dir: &Path, args: &[&str], stdin: &[u8]) -> (i32, Vec<u8>, Vec
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    // A command that dies before it reads its input has closed the pipe, or not yet.
+    match child.stdin.take().unwrap().write_all(stdin) {
+        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => panic!("{args:?}: {err}"),
+        _ => {}
+    }
     let out = child.wait_with_output().unwrap();
     (out.status.code().unwrap_or(-1), out.stdout, out.stderr)
 }

@@ -186,6 +186,11 @@ fn a_broken_gitattributes_is_reported_once_per_attribute_check() {
 /// (`make_patch()`, sequencer.c), whose diff asks the `diff` and `whitespace` checks about the
 /// conflicted file, each reporting its `>>>>>>> <id> (<subject>)` marker line once. Every entry is
 /// racily clean, so the index write has already read the file through the conversion check.
+///
+/// The file the merge writes is racily clean only if the index is written within the same second
+/// (`is_racy_stat()`, read-cache.c), which decides on which side of `could not apply` git itself
+/// puts one of the reports. So each run starts with a second, and is repeated from a fresh copy if
+/// it did not end within it.
 #[test]
 fn a_rebase_stop_reports_the_conflicted_gitattributes_from_its_patch() {
     let Some(stock) = stock_git::stock_git() else { return };
@@ -214,14 +219,27 @@ fn a_rebase_stop_reports_the_conflicted_gitattributes_from_its_patch() {
     run(&["checkout", "-q", "main"]);
     let future = SystemTime::now() + Duration::from_secs(10 * 365 * 24 * 3600);
     let mut states = Vec::new();
+    let since_epoch = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
     for (name, bin) in [("stock", stock), ("zvcs", ZVCS)] {
         let repo = root.0.join(name);
-        assert!(Command::new("cp").arg("-R").arg(&template).arg(&repo).status().unwrap().success());
-        for file in git(stock, &repo, &["ls-files"]).1.lines() {
-            std::fs::File::options().write(true).open(repo.join(file)).unwrap().set_modified(future).unwrap();
-        }
-        assert_eq!(git(stock, &repo, &["update-index", "-q", "--refresh"]).0, 0);
-        let run = git(bin, &repo, &["rebase", "crlf"]);
+        let mut attempts = 0;
+        let run = loop {
+            attempts += 1;
+            assert!(attempts <= 30, "{name}: no rebase ended within the second it started in");
+            let _ = std::fs::remove_dir_all(&repo);
+            assert!(Command::new("cp").arg("-R").arg(&template).arg(&repo).status().unwrap().success());
+            for file in git(stock, &repo, &["ls-files"]).1.lines() {
+                std::fs::File::options().write(true).open(repo.join(file)).unwrap().set_modified(future).unwrap();
+            }
+            assert_eq!(git(stock, &repo, &["update-index", "-q", "--refresh"]).0, 0);
+            let now = since_epoch();
+            std::thread::sleep(Duration::from_secs(now.as_secs() + 1) - now);
+            let second = since_epoch().as_secs();
+            let run = git(bin, &repo, &["rebase", "crlf"]);
+            if since_epoch().as_secs() == second {
+                break run;
+            }
+        };
         let state = ["status --porcelain", "ls-files -s"].map(|cmd| git(stock, &repo, &cmd.split(' ').collect::<Vec<_>>()).1);
         let patch = std::fs::read(repo.join(".git/rebase-merge/patch")).ok();
         states.push((run, state, patch));

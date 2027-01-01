@@ -45,7 +45,9 @@ fn git(dir: &Path, home: &Path, args: &[&str]) {
 }
 
 /// Run the binary under test with an isolated, deterministic environment, so no
-/// ambient `repack.*` or `pack.*` config can steer the run.
+/// ambient `repack.*` or `pack.*` config can steer the run. The dates are part of
+/// that: they name the commits and through them the main pack, and the refusal
+/// needs the empty pack, whose name never changes, to sort ahead of it.
 fn run(dir: &Path, home: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
         .args(args)
@@ -54,6 +56,8 @@ fn run(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("ZVCS_HOME", home)
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .env("LC_ALL", "C")
         .output()
         .unwrap()

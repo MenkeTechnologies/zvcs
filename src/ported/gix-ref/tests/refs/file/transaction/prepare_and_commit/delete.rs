@@ -379,13 +379,15 @@ fn non_existing_can_be_deleted_with_the_may_exist_match_constraint() -> crate::R
 }
 
 #[test]
-/// Based on https://github.com/git/git/blob/master/refs/files-backend.c#L514:L515
-fn delete_broken_ref_that_may_not_exist_works_even_in_deref_mode() -> crate::Result {
+/// `lock_raw_ref()` of git 2.56.0 fails on `REF_ISBROKEN` whatever the update is
+/// (refs/files-backend.c:887-959), as the file may stand for a value that was lost.
+fn delete_broken_ref_that_may_not_exist_is_refused_even_in_deref_mode() -> crate::Result {
     let (_keep, store) = empty_store()?;
-    std::fs::write(store.git_dir().join("HEAD"), b"broken")?;
+    let head = store.git_dir().join("HEAD");
+    std::fs::write(&head, b"broken")?;
     assert!(store.try_find_loose("HEAD").is_err(), "the ref is truly broken");
 
-    let edits = store
+    let err = store
         .transaction()
         .prepare(
             Some(RefEdit {
@@ -399,22 +401,16 @@ fn delete_broken_ref_that_may_not_exist_works_even_in_deref_mode() -> crate::Res
             }),
             Fail::Immediately,
             Fail::Immediately,
-        )?
-        .commit(committer().to_ref(&mut TimeBuf::default()))?;
+        )
+        .map(|_| ())
+        .expect_err("a broken reference cannot be locked");
 
-    assert!(store.try_find_loose("HEAD")?.is_none(), "the ref was deleted");
     assert_eq!(
-        edits,
-        vec![RefEdit {
-            change: Change::Delete {
-                expected: PreviousValue::Any,
-                log: RefLog::AndReference,
-                message: Default::default(),
-            },
-            name: "HEAD".try_into()?,
-            deref: false,
-        }]
+        err.to_string(),
+        "cannot lock ref 'HEAD': unable to resolve reference 'HEAD': reference broken"
     );
+    assert_eq!(std::fs::read(&head)?, b"broken", "the file is left alone");
+    assert!(!head.with_extension("lock").exists(), "the lock is released");
     Ok(())
 }
 

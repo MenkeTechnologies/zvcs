@@ -37,6 +37,22 @@ pub(crate) enum FilterOptions {
     Combine(Vec<FilterOptions>),
 }
 
+impl FilterOptions {
+    /// `list_object_filter_config_name()` (list-objects-filter-options.c:17-42): the spec without
+    /// its parameter, as `uploadpackfilter.<filter>.allow` names it.
+    pub(crate) fn config_name(&self) -> &'static str {
+        match self {
+            FilterOptions::Auto => "auto",
+            FilterOptions::BlobNone => "blob:none",
+            FilterOptions::BlobLimit(_) => "blob:limit",
+            FilterOptions::TreeDepth(_) => "tree",
+            FilterOptions::SparseOid(_) => "sparse:oid",
+            FilterOptions::ObjectType(_) => "object:type",
+            FilterOptions::Combine(_) => "combine",
+        }
+    }
+}
+
 /// `gently_parse_list_objects_filter` (list-objects-filter-options.c:44):
 /// match the spec against git's fixed set of filter forms, in git's declaration
 /// order (which decides which diagnostic a near-miss like `blob:` or `object:`

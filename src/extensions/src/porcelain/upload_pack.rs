@@ -16,8 +16,8 @@
 //! Object filters *are* negotiated when `uploadpack.allowFilter` is on: the
 //! `filter` capability is advertised, a `filter <spec>` line is honoured by
 //! leaving the filtered objects out of the pack, and a spec that
-//! `uploadpackfilter.*` bans — or that this server cannot apply — is refused
-//! with an `ERR` pkt-line (see [`filter_ban_reason`]). Shallow/deepen is still
+//! `uploadpackfilter.*` bans is refused with an `ERR` pkt-line (see
+//! [`FilterPolicy`]). Shallow/deepen is still
 //! not negotiated (ignored). `--stateless-rpc` (the smart-HTTP POST half)
 //! suppresses the advertisement, which belongs to the separate
 //! `--advertise-refs` request, and relaxes the want policy to a reachability
@@ -84,6 +84,7 @@
 //! fetch of whoever ran it, while looking like a success to a harness that
 //! compares exit codes.
 
+use super::list_objects_filter::{gently_parse_list_objects_filter, FilterOptions};
 use anyhow::{bail, Result};
 use gix::ObjectId;
 use std::io::{Read, Write};
@@ -546,7 +547,11 @@ fn serve_inner(repo: &gix::Repository, advertise_only: bool, stateless_rpc: bool
             if filter_spec.is_some() {
                 crate::git_fatal!("multiple filter-specs cannot be combined");
             }
-            if let Some(err) = filter_ban_reason(repo, spec) {
+            let refusal = match filter_refusal(repo, spec) {
+                Ok(refusal) => refusal,
+                Err(message) => crate::git_fatal!("{message}"),
+            };
+            if let Some(err) = refusal {
                 // `send_err_and_die()`: the reason reaches the client as an
                 // `ERR` pkt-line before the command dies.
                 let mut out = std::io::stdout().lock();
@@ -988,83 +993,75 @@ fn capabilities(
     caps
 }
 
-/// How a `filter <spec>` line is classified: the key it is allowed or banned
-/// under, whether this server can actually apply it, and the depth of a
-/// `tree:<n>`.
-struct FilterSpec {
-    /// `list_object_filter_config_name()` (list-objects-filter-options.c:17) —
-    /// the spec with its parameter dropped, which is what
-    /// `uploadpackfilter.<key>.allow` is keyed on.
-    key: &'static str,
-    /// Whether this server runs the spec. A spec it would silently ignore must be refused instead: a pack
-    /// that quietly contains everything the client asked to be left out is
-    /// worse than an error, because the client records the filter in
-    /// `remote.<name>.partialclonefilter` and treats the result as complete.
-    appliable: bool,
-    /// `opts->tree_exclude_depth`, for the `uploadpackfilter.tree.maxDepth` cap.
-    depth: Option<u64>,
+/// Which filter specs this server runs: `parse_object_filter_config()`'s share of
+/// `struct upload_pack_data` (upload-pack.c:1262-1297).
+struct FilterPolicy {
+    /// `data->allow_filter_fallback`.
+    fallback: bool,
+    /// `data->allowed_filters`, keyed on [`FilterOptions::config_name`].
+    allowed: std::collections::HashMap<String, bool>,
+    /// `data->tree_filter_max_depth`.
+    tree_max_depth: u64,
 }
 
-/// `gently_parse_list_objects_filter()` — classify a filter spec, or `None`
-/// when it is not one.
-fn classify_filter(spec: &str) -> Option<FilterSpec> {
-    let simple = |key, appliable| Some(FilterSpec { key, appliable, depth: None });
-    match spec {
-        "blob:none" => simple("blob:none", true),
-        s if s.starts_with("sparse:oid=") => simple("sparse:oid", false),
-        s if s.starts_with("combine:") => simple("combine", false),
-        s => {
-            if let Some(limit) = s.strip_prefix("blob:limit=") {
-                // An unparseable magnitude is a spec error in git.
-                return simple("blob:limit", super::pack_objects::magnitude(limit).is_some());
+impl Default for FilterPolicy {
+    /// `upload_pack_data_init()` (upload-pack.c:150-152): everything, at any depth.
+    fn default() -> Self {
+        FilterPolicy { fallback: true, allowed: Default::default(), tree_max_depth: u64::MAX }
+    }
+}
+
+impl FilterPolicy {
+    /// The values in configuration order, the last one winning. `tree.maxDepth` also allows
+    /// `tree`, so it undoes an earlier `tree.allow=false` and yields to a later one. Values git
+    /// refuses were reported by `crate::cmd_config` before this runs.
+    fn from_config<'a>(values: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Self {
+        let mut policy = FilterPolicy::default();
+        for (key, value) in values {
+            let Some(rest) = key.strip_prefix("uploadpackfilter.") else { continue };
+            let allow = || value.is_none_or(|v| crate::optint::maybe_bool(v).unwrap_or(false));
+            match rest.rsplit_once('.') {
+                None if rest == "allow" => policy.fallback = allow(),
+                Some((filter, "allow")) => {
+                    policy.allowed.insert(filter.to_owned(), allow());
+                }
+                Some(("tree", "maxdepth")) => {
+                    if let Some(Ok(depth)) = value.map(crate::config::parse_config_ulong) {
+                        policy.allowed.insert("tree".to_owned(), true);
+                        policy.tree_max_depth = depth;
+                    }
+                }
+                _ => {}
             }
-            if let Some(kind) = s.strip_prefix("object:type=") {
-                let known = matches!(kind, "blob" | "tree" | "commit" | "tag");
-                return simple("object:type", known);
+        }
+        policy
+    }
+
+    /// `check_filter_recurse()` (upload-pack.c:1006-1041): why `filter` is refused, if it is. A
+    /// `combine` has to be allowed itself, and so does each of its parts.
+    fn refusal(&self, filter: &FilterOptions) -> Option<String> {
+        let key = filter.config_name();
+        if !self.allowed.get(key).copied().unwrap_or(self.fallback) {
+            return Some(format!("filter '{key}' not supported"));
+        }
+        match filter {
+            FilterOptions::TreeDepth(depth) if *depth > self.tree_max_depth => {
+                Some(format!("tree filter allows max depth {}, but got {depth}", self.tree_max_depth))
             }
-            if let Some(depth) = s.strip_prefix("tree:") {
-                let depth = depth.parse::<u64>().ok()?;
-                return Some(FilterSpec { key: "tree", appliable: depth == 0, depth: Some(depth) });
-            }
-            None
+            FilterOptions::Combine(subs) => subs.iter().find_map(|sub| self.refusal(sub)),
+            _ => None,
         }
     }
 }
 
-/// `check_one_filter()` (upload-pack.c:1041) — why this server refuses to run
-/// `spec`, or `None` when it will.
-///
-/// Three things can refuse it. The spec may not parse. It may be banned by
-/// `uploadpackfilter.<key>.allow`, falling back to `uploadpackfilter.allow`,
-/// which itself defaults to true (`data->allow_filter_fallback = 1`,
-/// upload-pack.c:151); a `tree:<n>` is additionally capped by
-/// `uploadpackfilter.tree.maxDepth`, which defaults to zero. Or it may be one
-/// this server cannot apply, which git has no equivalent of — git implements
-/// every spec — and which reuses git's "not supported" wording because that is
-/// exactly what it means to the client.
-fn filter_ban_reason(repo: &gix::Repository, spec: &str) -> Option<String> {
-    // `gently_parse_list_objects_filter`'s catch-all.
-    let Some(parsed) = classify_filter(spec) else {
-        return Some(format!("invalid filter-spec '{spec}'"));
-    };
-    let config = repo.config_snapshot();
-
-    let fallback = config.boolean("uploadpackfilter.allow").unwrap_or(true);
-    let allowed =
-        config.boolean(format!("uploadpackfilter.{}.allow", parsed.key).as_str()).unwrap_or(fallback);
-    if !allowed || !parsed.appliable {
-        return Some(format!("filter '{}' not supported", parsed.key));
-    }
-    if let Some(depth) = parsed.depth {
-        let max = config
-            .integer("uploadpackfilter.tree.maxDepth")
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(0);
-        if depth > max {
-            return Some(format!("tree filter allows max depth {max}, but got {depth}"));
-        }
-    }
-    None
+/// `parse_list_objects_filter()` and `die_if_using_banned_filter()` (upload-pack.c:1077-1079,
+/// :1616-1618) for a `filter <spec>` line. `Err` is the `die()` of a spec that does not parse,
+/// which the client is not told about; `Ok(Some(_))` is the refusal it gets as an `ERR` pkt-line.
+fn filter_refusal(repo: &gix::Repository, spec: &str) -> std::result::Result<Option<String>, String> {
+    let filter = gently_parse_list_objects_filter(spec.as_bytes(), false)?;
+    let values = crate::config::walk_config(repo);
+    let policy = FilterPolicy::from_config(values.iter().map(|v| (v.key.as_str(), v.value.as_deref())));
+    Ok(policy.refusal(&filter))
 }
 
 /// git's `allow_uor` bitset: which object ids a client may name in a `want` line
@@ -2301,7 +2298,11 @@ fn process_fetch_args(
                 if args.filter.is_some() {
                     die!("multiple filter-specs cannot be combined");
                 }
-                if let Some(err) = filter_ban_reason(repo, spec) {
+                let refusal = match filter_refusal(repo, spec) {
+                    Ok(refusal) => refusal,
+                    Err(message) => die!("{message}"),
+                };
+                if let Some(err) = refusal {
                     writer.error(&err)?;
                     die!("{err}");
                 }
@@ -2452,7 +2453,7 @@ impl PackPlan<'_> {
             shallows.extend(repo.shallow_commits().ok().flatten().iter().flat_map(|own| own.iter().copied()));
         }
         let filter = match self.filter {
-            Some(spec) => Some(super::list_objects_filter::gently_parse_list_objects_filter(spec.as_bytes(), false)?),
+            Some(spec) => Some(gently_parse_list_objects_filter(spec.as_bytes(), false)?),
             None => None,
         };
         let request = super::pack_objects::PackRequest {
@@ -2735,38 +2736,74 @@ fn object_info_command(
 mod tests {
     use super::*;
 
-    /// The four specs `apply_filter` implements are the four this server may
-    /// accept. Everything else has to be refused, because accepting it would
-    /// send a pack containing exactly what the client asked to be left out
-    /// while the client records the filter and treats the clone as complete.
+    fn refusal(config: &[(&str, Option<&str>)], spec: &str) -> Option<String> {
+        let filter = gently_parse_list_objects_filter(spec.as_bytes(), false).unwrap();
+        FilterPolicy::from_config(config.iter().copied()).refusal(&filter)
+    }
+
+    /// Without `uploadpackfilter.*` every spec that parses is served (upload-pack.c:150-152).
     #[test]
-    fn only_appliable_filter_specs_are_accepted() {
-        for spec in ["blob:none", "blob:limit=1k", "blob:limit=42", "tree:0", "object:type=blob"] {
-            let parsed = classify_filter(spec).unwrap_or_else(|| panic!("{spec} should parse"));
-            assert!(parsed.appliable, "{spec} is implemented by apply_filter");
-        }
+    fn every_filter_spec_is_accepted_by_default() {
         for spec in [
-            "sparse:oid=main:paths",
-            "combine:blob:none+tree:0",
+            "blob:none",
+            "blob:limit=1k",
+            "tree:0",
             "tree:1",
-            "blob:limit=nonsense",
-            "object:type=nonsense",
+            "tree:18446744073709551615",
+            "object:type=blob",
+            "sparse:oid=main:paths",
+            "combine:blob:none+tree:3",
         ] {
-            let parsed = classify_filter(spec).unwrap_or_else(|| panic!("{spec} should parse"));
-            assert!(!parsed.appliable, "{spec} would be silently ignored, so it must be refused");
+            assert_eq!(refusal(&[], spec), None, "{spec}");
         }
-        assert!(classify_filter("nonsense").is_none());
-        assert!(classify_filter("tree:notanumber").is_none());
+        for spec in ["nonsense", "tree:notanumber", "blob:limit=nonsense", "object:type=nonsense", "combine:", "auto"] {
+            assert!(gently_parse_list_objects_filter(spec.as_bytes(), false).is_err(), "{spec}");
+        }
+    }
+
+    /// `check_filter_recurse()` asks about the `combine` first and then about each part.
+    #[test]
+    fn a_combined_filter_needs_every_part_allowed() {
+        let none = ("uploadpackfilter.allow", Some("false"));
+        let combine = ("uploadpackfilter.combine.allow", Some("true"));
+        let blobs = ("uploadpackfilter.blob:none.allow", None);
+        let spec = "combine:blob:none+tree:1";
+        let refused = |key: &str| Some(format!("filter '{key}' not supported"));
+        assert_eq!(refusal(&[none], spec), refused("combine"));
+        assert_eq!(refusal(&[none, combine], spec), refused("blob:none"));
+        assert_eq!(refusal(&[none, combine, blobs], spec), refused("tree"));
+        let depth = ("uploadpackfilter.tree.maxdepth", Some("0"));
+        assert_eq!(
+            refusal(&[none, combine, blobs, depth], spec).as_deref(),
+            Some("tree filter allows max depth 0, but got 1")
+        );
+    }
+
+    /// `uploadpackfilter.tree.maxDepth` inserts `tree` as allowed, so the later of it and
+    /// `tree.allow` decides (upload-pack.c:1281-1292).
+    #[test]
+    fn a_tree_depth_limit_also_allows_trees() {
+        let off = ("uploadpackfilter.tree.allow", Some("false"));
+        let depth = ("uploadpackfilter.tree.maxdepth", Some("1k"));
+        assert_eq!(refusal(&[off, depth], "tree:1024"), None);
+        assert!(refusal(&[off, depth], "tree:1025").is_some());
+        assert_eq!(refusal(&[depth, off], "tree:0").as_deref(), Some("filter 'tree' not supported"));
     }
 
     /// The ban key drops the parameter, as `list_object_filter_config_name()`
     /// does, so `uploadpackfilter.blob:limit.allow` covers every limit.
     #[test]
     fn filter_ban_key_drops_the_parameter() {
-        assert_eq!(classify_filter("blob:limit=1k").unwrap().key, "blob:limit");
-        assert_eq!(classify_filter("object:type=blob").unwrap().key, "object:type");
-        assert_eq!(classify_filter("tree:0").unwrap().key, "tree");
-        assert_eq!(classify_filter("blob:none").unwrap().key, "blob:none");
+        for (spec, key) in [
+            ("blob:limit=1k", "blob:limit"),
+            ("object:type=blob", "object:type"),
+            ("tree:0", "tree"),
+            ("blob:none", "blob:none"),
+            ("sparse:oid=main:paths", "sparse:oid"),
+            ("combine:blob:none", "combine"),
+        ] {
+            assert_eq!(gently_parse_list_objects_filter(spec.as_bytes(), false).unwrap().config_name(), key);
+        }
     }
 
     /// `filter` is advertised exactly when `uploadpack.allowFilter` is on, and

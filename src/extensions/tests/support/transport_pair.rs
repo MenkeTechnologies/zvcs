@@ -84,6 +84,11 @@ impl Pair {
         }
     }
 
+    /// The directory of one side, `g` or `z`.
+    pub fn side(&self, side: &str) -> PathBuf {
+        self.root.join(side)
+    }
+
     /// Build the fixture: stock git runs `args` in `dir` on both sides.
     pub fn setup(&self, dir: &str, args: &[&str]) {
         for side in ["g", "z"] {

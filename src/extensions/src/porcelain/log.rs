@@ -723,7 +723,7 @@ pub fn log(args: &[String]) -> Result<ExitCode> {
 /// had written is held for the record until then, and written here when it does not get there.
 fn log_flavored(args: &[String], flavor: Flavor) -> Result<ExitCode> {
     let mut shown = None;
-    let res = log_flavored_records(args, flavor, &mut shown);
+    let res = log_flavored_records(args, flavor, &mut shown).map_err(UnreadableCommit::raise);
     if let (Err(e), Some(head)) = (&res, shown) {
         if let Some(died) = e.downcast_ref::<super::diff::DiedInFlush>() {
             let mut stdout = crate::cstdio::block();
@@ -1072,6 +1072,8 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
     // themselves and traverse no further. `sorted` (the default) orders them by
     // commit date, newest first; `unsorted` keeps the order they were named in.
     let mut no_walk: Option<NoWalk> = None;
+    // How many revision arguments stood ahead of the last `--no-walk`.
+    let mut no_walk_from = 0;
     // `--expand-tabs[=<n>]` / `--no-expand-tabs`; `None` leaves each pretty format
     // on its own default.
     let mut expand_tabs: Option<usize> = None;
@@ -1386,7 +1388,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                         eprint!("{text}");
                         return Ok(ExitCode::from(128));
                     }
-                    if argument_excludes(a, negate_revs) {
+                    if argument_surely_excludes(a, negate_revs) {
                         no_walk = None;
                     }
                     revs.push(a.clone());
@@ -1405,7 +1407,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             break;
         }
         if seen_end_of_options {
-            if argument_excludes(a, negate_revs) {
+            if argument_surely_excludes(a, negate_revs) {
                 no_walk = None;
             }
             revs.push(a.clone());
@@ -2092,7 +2094,9 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             negate_revs = !negate_revs;
         } else if a == "--no-walk" {
             no_walk = Some(NoWalk::Sorted);
+            no_walk_from = revs.len();
         } else if let Some(v) = a.strip_prefix("--no-walk=") {
+            no_walk_from = revs.len();
             match v {
                 "sorted" => no_walk = Some(NoWalk::Sorted),
                 "unsorted" => no_walk = Some(NoWalk::Unsorted),
@@ -2817,7 +2821,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         } else {
             // A non-flag token before `--` is a revision; git accepts several and
             // walks the union of their histories.
-            if argument_excludes(a, negate_revs) {
+            if argument_surely_excludes(a, negate_revs) {
                 no_walk = None;
             }
             revs.push(a.clone());
@@ -3064,6 +3068,13 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             }
         }
     };
+    // The object table `setup_revisions()` reads the operands through, and what it
+    // settles itself: see [`super::revarg::Answer`].
+    let mut operands = super::revarg::Operands::new(&repo);
+    operands.ignore_missing = ignore_missing;
+    let mut pended: HashMap<usize, Vec<super::revarg::Pend>> = HashMap::new();
+    // How many excluded commits stood ahead of each argument.
+    let mut excluded_before: Vec<usize> = Vec::with_capacity(revs.len() + 1);
     for (at, (spec, negated)) in revs.iter().zip(rev_negated.iter().copied()).enumerate() {
         // The lines `--stdin` supplied are exempt from the ambiguity half, which
         // is what `read_revisions_from_stdin()` clears the switch for.
@@ -3071,6 +3082,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // `REVARG_CANNOT_BE_FILENAME`: a `--stdin` line is never a pathspec, so it
         // takes the diagnostics `seen_dashdash` gates.
         let gated = seen_dashdash || rev_from_stdin[at];
+        excluded_before.push(neg_ids.len());
         // `handle_revision_arg_1()`'s guard ahead of `handle_dotdot()`: a bare
         // `..` is the pathspec for the parent directory, not `HEAD..HEAD`. It
         // falls through to the plain branch, fails to resolve, and is taken as a
@@ -3078,7 +3090,25 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // repository. See [`crate::objname::is_parent_directory_pathspec`].
         if crate::objname::is_parent_directory_pathspec(spec, gated) {
             pos_specs.push((at, spec.to_string(), spec.to_string(), false));
-        } else if let Some((a, b)) = spec.split_once("...") {
+            continue;
+        }
+        match operands.revision_arg(spec, super::revarg::Flags { not: negated, cant_be_filename: gated, committish }) {
+            Err(died) => return Ok(died.exit()),
+            Ok(super::revarg::Answer::Unresolved) if gated || !spec_is_path(&repo, spec) => {
+                eprint!("{}", crate::objname::revision_arg_report(&repo, spec, committish, gated, false));
+                eprint!("{}", bad_revision_message_in_gated(&repo, spec, gated));
+                return Ok(ExitCode::from(128));
+            }
+            Ok(super::revarg::Answer::Pended(pends)) => {
+                parsed.extend(operands.parsed_commits());
+                neg_ids.extend(pends.iter().filter(|p| p.uninteresting).filter_map(|p| p.commit));
+                rev_input_given = true;
+                pended.insert(at, pends);
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if let Some((a, b)) = spec.split_once("...") {
             let a = if a.is_empty() { "HEAD" } else { a };
             let b = if b.is_empty() { "HEAD" } else { b };
             parsed.extend(navigation_path(&repo, a));
@@ -3089,7 +3119,8 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             // `get_merge_bases()` returns the whole set and `handle_dotdot_1()` pends each of
             // them `UNINTERESTING`, which is what keeps a criss-cross history's second base — and
             // its ancestry — out of the symmetric difference.
-            if let (Ok(ia), Ok(ib)) = (resolve_rev(&repo, a), resolve_rev(&repo, b)) {
+            let endpoint = |name: &str| resolve_rev(&repo, crate::objname::canonical_spec(&repo, name).as_ref());
+            if let (Ok(ia), Ok(ib)) = (endpoint(a), endpoint(b)) {
                 let bases = repo.merge_bases_many(ia, &[ib]);
                 // `repo_get_merge_bases()` failing makes `handle_dotdot_1()` return -1
                 // (revision.c:2105-2108): `paint_down_to_common()` has printed the
@@ -3185,6 +3216,8 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                             return Ok(ExitCode::from(128));
                         }
                         crate::objname::Parents::Queued => {
+                            // `handle_revision_arg()` returned 0, parents or none.
+                            rev_input_given = true;
                             parsed.extend(navigation_path(&repo, base));
                             for (name, id, not) in queued {
                                 if not {
@@ -3233,6 +3266,13 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 pos_specs.push((at, bare.to_string(), bare.to_string(), false));
             }
         }
+    }
+    // `add_pending_object_with_path()` clears `revs->no_walk` for each UNINTERESTING
+    // object it pends (revision.c:303-304): what the scan could not tell from the
+    // argument alone, for those after the last `--no-walk`.
+    excluded_before.push(neg_ids.len());
+    if excluded_before.last() > excluded_before.get(no_walk_from) {
+        no_walk = None;
     }
     // Whether the `nth` pending object of kind `kind` (the slots of
     // `reflog_walk_from`) was read after `-g`. Arguments are appended in the order
@@ -3368,6 +3408,24 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 // object` case below rather than a ref to skip; a dangling *symbolic* ref is
                 // dropped by `do_for_each_ref()` before `handle_one_ref()` ever sees it.
                 let recorded = reference.target().try_id().map(ToOwned::to_owned);
+                match recorded.map(|id| operands.one_ref(name, id, sel.negated)) {
+                    Some(Err(died)) => {
+                        *fatal = Some(died.0);
+                        return;
+                    }
+                    Some(Ok(super::revarg::Answer::Pended(pends))) => {
+                        for pend_ in &pends {
+                            let Some(commit) = pend_.commit else { continue };
+                            if let Some(msg) = refuse_reflog_walk(after, sel.negated, name) {
+                                *fatal = Some(msg);
+                                return;
+                            }
+                            pend(commit, name, tips, tip_left, tip_names, tip_sources, neg_ids, before_walk);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 let oid = match reference.into_fully_peeled_id() {
                     Ok(id) => id.detach(),
                     Err(_) => match recorded {
@@ -3498,7 +3556,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // range whose endpoints resolve as names but not as usable objects dies here
         // — before this token is read as a tip and long before the walk finds out.
         // Checked per argument, in argument order, which is the order git dies in.
-        if !in_paths {
+        if !in_paths && !pended.contains_key(&at) {
             if let Some(msg) = revs.get(at).and_then(|t| crate::objname::dotdot_fatal(&repo, t)) {
                 eprint!("{msg}");
                 return Ok(ExitCode::from(128));
@@ -3533,6 +3591,16 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 pathspecs.push(token.clone());
             }
         };
+        for pend in pended.remove(&at).into_iter().flatten().filter(|p| !p.uninteresting) {
+            let Some(commit) = pend.commit else { continue };
+            if !after_reflog_walk(0, at) {
+                tips_before_reflog_walk.insert(tip_names.len());
+            }
+            tips.push(commit);
+            tip_left.push(pend.left);
+            tip_names.push(pend.name.clone());
+            tip_sources.push(pend.name);
+        }
         while let Some((_, spec, name, sym_left)) = specs.next_if(|(i, _, _, _)| *i == at) {
             if in_paths {
                 prune(&mut pathspecs, spec);
@@ -3618,7 +3686,12 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     // than the id. A ref file written by hand can point anywhere,
                     // so this is reachable from a name that resolved perfectly.
                     if repo.find_object(id).is_err() {
-                        eprintln!("fatal: bad object {name}");
+                        // A range whose other endpoint names nothing never got to
+                        // read this one (`handle_dotdot_1()`, revision.c:2075-2077).
+                        match revs.get(at).filter(|token| crate::objname::split_range(token).is_some()) {
+                            Some(token) => eprint!("{}", bad_revision_message_in_gated(&repo, token, gated)),
+                            None => eprintln!("fatal: bad object {name}"),
+                        }
                         return Ok(ExitCode::from(128));
                     }
                     rev_input_given = true;
@@ -3942,6 +4015,11 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         return Ok(ExitCode::from(128));
     }
 
+    // `prepare_revision_walk()` starts with `handle_commit()` over the pending list.
+    if let Err(died) = operands.prepare() {
+        return Ok(died.exit());
+    }
+
     // Walk in git's default commit-date order, then re-sort if a topological
     // order was asked for. `--graph` implies `--topo-order` unless `--date-order`
     // was given explicitly.
@@ -4069,7 +4147,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
     // after the walk. Until `--max-count` cuts the walk short, that is the
     // final entry, whether or not it was shown.
     let mut reflog_last_popped: Option<ReflogEntry> = None;
-    let (mut nodes, abort) = if walk_reflogs {
+    let (mut nodes, mut abort) = if walk_reflogs {
         let names: Vec<String> = tip_names
             .iter()
             .enumerate()
@@ -4775,8 +4853,23 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // (revision.c.) The parent keeps its place in the history; what it loses is
         // everything behind it, which the reachability pass below then drops.
         let mut forced_roots: HashSet<ObjectId> = HashSet::new();
+        // A commit only the commit-graph has is compared by the tree it records.
+        let changed_in = |id: ObjectId, parent: Option<ObjectId>, matcher: &mut PathspecMatcher| -> Result<bool> {
+            let commit = repo.find_object(id).ok().and_then(|object| object.try_into_commit().ok());
+            let read = commit.map(|commit| changes_match(&repo, &commit, parent, matcher));
+            match read {
+                Some(Ok(changed)) => Ok(changed),
+                failed if graph_only_tree(&repo, id).or_else(|| graph_only_tree(&repo, parent?)).is_none() => {
+                    failed.unwrap_or_else(|| Err(anyhow!("An object with id {id} could not be found")))
+                }
+                _ => {
+                    use super::simplify::TreeDiff;
+                    super::rev_list::PathDiff { repo: &repo, specs: matcher, decorations: None, pathspec: true }
+                        .differs(id, parent)
+                }
+            }
+        };
         for node in &nodes {
-            let commit = repo.find_object(node.id)?.try_into_commit()?;
             // `--first-parent` limits the comparison the same way it limits the
             // walk: git never looks at the parents it is not following.
             let parents: &[ObjectId] = if first_parent {
@@ -4795,7 +4888,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 // commit is decorated, so under `--simplify-by-decoration` a tagged
                 // root that adds nothing the pathspec selects is TREESAME all the
                 // same.
-                let changed = changes_match(&repo, &commit, None, &mut matcher)?;
+                let changed = changed_in(node.id, None, &mut matcher)?;
                 if simplify_merges_opt {
                     merge_simp.insert(
                         node.id,
@@ -4861,7 +4954,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 for p in parents {
                     let relevant = !uninteresting.contains(p) || bottoms_set.contains(p);
                     let changed = decorated(&node.id)
-                        || (!undecorated_same && changes_match(&repo, &commit, Some(*p), &mut matcher)?);
+                        || (!undecorated_same && changed_in(node.id, Some(*p), &mut matcher)?);
                     if remove_empty && changed && pathspec_view_is_empty(&repo, *p, &mut matcher)? {
                         forced_roots.insert(*p);
                     }
@@ -4944,7 +5037,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             // `--show-pulls` — whether the merge is still shown.
             let mut treesame: Option<(usize, ObjectId)> = None;
             for (nth, p) in parents.iter().enumerate() {
-                if !decorated(&node.id) && (undecorated_same || !changes_match(&repo, &commit, Some(*p), &mut matcher)?) {
+                if !decorated(&node.id) && (undecorated_same || !changed_in(node.id, Some(*p), &mut matcher)?) {
                     treesame = Some((nth, *p));
                     break;
                 }
@@ -5130,6 +5223,28 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // `revs->prune && revs->dense && want_ancestry(revs)` (revision.c:4317-4318),
         // so `--sparse --parents` prints the ancestry the commits really have.
         if (graph || show_parents) && !simplify_merges_opt && dense {
+            // A streamed walk rewrites each commit's parents as it shows it
+            // (revision.c:4479-4490), reading ahead of the walk.
+            if abort.is_some() {
+                let mut diff =
+                    super::rev_list::PathDiff { repo: &repo, specs: &mut matcher, decorations: None, pathspec: true };
+                let walked = |id: &ObjectId| {
+                    let (parents, shown) = simplified.get(id)?;
+                    Some(match shown {
+                        true => None,
+                        false => parents.first().copied(),
+                    })
+                };
+                for at in 0..nodes.len() {
+                    if let Some(ahead) =
+                        rewrite_abort(&repo, &nodes[at].parents, &walked, &mut diff, full_history, first_parent)?
+                    {
+                        abort = Some(ahead);
+                        nodes.truncate(at);
+                        break;
+                    }
+                }
+            }
             for node in &mut nodes {
                 if full_diff {
                     saved_parents.entry(node.id).or_insert_with(|| node.parents.clone());
@@ -6361,7 +6476,20 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             continue;
         }
         let entry = match from {
-            None => entries.get(&repo, &nodes, ni, &abbrev_cache)?,
+            None => match entries.get(&repo, &nodes, ni, &abbrev_cache) {
+                // `show_log()` has written what it takes from the id by then.
+                Err(e) if !graph && e.downcast_ref::<UnreadableCommit>().is_some() => {
+                    let mut piece: Vec<u8> = Vec::new();
+                    if !terminator && !first {
+                        piece.push(rec_term);
+                    }
+                    piece.extend(show_log_head(&repo, nodes[ni].id, &pretty, abbrev_commit));
+                    let piece = super::diff::apply_line_prefix(piece, &line_prefix);
+                    let _ = stdout.write_all(&piece).and_then(|()| stdout.flush());
+                    return Err(e);
+                }
+                entry => entry?,
+            },
             // A per-parent `-m` record is rendered on its own: the batched window has
             // one slot per commit and no room for the ` (from <oid>)` insert.
             Some(parent) => {
@@ -7624,6 +7752,49 @@ fn simplify_rewrite_one(
     }
 }
 
+/// What `rewrite_parents()` dies on for a commit with these `parents`, in a walk
+/// that streams: `rewrite_one_1()` runs `process_parents()` on every commit it
+/// steps through, whether the walk has come to it or not (revision.c:3988-4010).
+///
+/// `walked` answers for the commits the walk popped: the parent a TREESAME one is
+/// replaced by, or `Some(None)` where the rewrite stops.
+pub(super) fn rewrite_abort(
+    repo: &gix::Repository,
+    parents: &[ObjectId],
+    walked: &dyn Fn(&ObjectId) -> Option<Option<ObjectId>>,
+    diff: &mut dyn super::simplify::TreeDiff,
+    full_history: bool,
+    first_parent: bool,
+) -> Result<Option<WalkAbort>> {
+    for parent in parents {
+        let mut next = Some(*parent);
+        let mut seen = HashSet::new();
+        while let Some(id) = next.filter(|id| seen.insert(*id)) {
+            if let Some(known) = walked(&id) {
+                next = known;
+                continue;
+            }
+            next = None;
+            let grandparents = super::rev_list::commit_parents(repo, id);
+            let compared = if first_parent { 1 } else { grandparents.len() };
+            for grandparent in grandparents.iter().take(compared) {
+                match gix::odb::store::defer_die(|| WalkAbort::diagnose(repo, *grandparent, id)) {
+                    Ok(Some(_)) if graph_only_tree(repo, *grandparent).is_some() => {}
+                    Ok(Some(abort)) => return Ok(Some(abort)),
+                    Err(fatal) => return Ok(Some(WalkAbort::died(id, fatal))),
+                    Ok(None) => {}
+                }
+                let lone = grandparents.len() == 1 || first_parent;
+                if (lone || !full_history) && !diff.differs(id, Some(*grandparent))? {
+                    next = Some(*grandparent);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The `--name-status` letter and path of a `-L` file pair.
 ///
 /// `diff_resolve_rename_copy()` re-derives the letter from the two filespecs of the
@@ -8152,7 +8323,13 @@ impl<'a> EntryWindow<'a> {
     ) -> Result<Entry> {
         if i < self.start || i >= self.start + self.slots.len() {
             let end = (i + Self::SPAN).min(nodes.len());
-            self.slots = self.render_span(repo, &nodes[i..end], i, abbrev)?;
+            self.slots = match self.render_span(repo, &nodes[i..end], i, abbrev) {
+                // Only the record whose turn it is may end the command.
+                Err(e) if e.downcast_ref::<UnreadableCommit>().is_some() => {
+                    self.render_span(repo, &nodes[i..=i], i, abbrev)?
+                }
+                slots => slots?,
+            };
             self.start = i;
         }
         Ok(std::mem::take(&mut self.slots[i - self.start]))
@@ -8259,7 +8436,7 @@ fn entry_block_from(
     from: Option<ObjectId>,
     notes_fence_shown: bool,
 ) -> Result<Entry> {
-    let mut commit = repo.find_object(node.id)?.try_into_commit()?;
+    let mut commit = read_commit_buffer(repo, node.id)?;
     // `show_log()` renders from `repo_logmsg_reencode(commit, NULL, encoding)`
     // (`pretty.c:2315-2316`) rather than from the stored buffer, so the whole
     // object — headers included — is re-coded before anything reads it.
@@ -9717,6 +9894,91 @@ pub(super) fn argument_excludes(spec: &str, negated: bool) -> bool {
     }
 }
 
+/// Whether [`argument_excludes`] holds whatever the objects turn out to be. The
+/// merge bases of `<a>...<b>` and the parents of `<rev>^!`, `<rev>^-<n>` and
+/// `<rev>^@` may be none at all, and then nothing clears `revs->no_walk`.
+pub(super) fn argument_surely_excludes(spec: &str, negated: bool) -> bool {
+    argument_excludes(spec, negated)
+        && (negated || !spec.contains("..."))
+        && matches!(crate::objname::parents_only(spec), crate::objname::ParentsOnly::Absent)
+}
+
+/// `repo_get_commit_buffer()` (commit.c:387-404) for a commit the commit-graph
+/// supplied: dies when the object database cannot.
+pub(super) fn commit_buffer<'r>(repo: &'r gix::Repository, id: ObjectId) -> Result<gix::Commit<'r>> {
+    read_commit_buffer(repo, id).map_err(UnreadableCommit::raise)
+}
+
+/// [`commit_buffer`] for a record rendered ahead of its turn: the failure is an
+/// [`UnreadableCommit`] that has printed nothing yet.
+fn read_commit_buffer<'r>(repo: &'r gix::Repository, id: ObjectId) -> Result<gix::Commit<'r>> {
+    let (object, lines) = gix::odb::store::capture_errors(|| repo.find_object(id));
+    match object {
+        Ok(object) => {
+            lines.iter().for_each(|line| eprintln!("{line}"));
+            Ok(object.try_into_commit()?)
+        }
+        Err(_) => Err(match super::fsck::corrupt_loose_object(repo, id) {
+            Some(corrupt) => UnreadableCommit { errors: corrupt.errors, fatal: corrupt.fatal },
+            None => UnreadableCommit { errors: Vec::new(), fatal: format!("cannot read commit object {id}") },
+        }
+        .into()),
+    }
+}
+
+/// The `error:` lines and the `die()` of a commit buffer that cannot be read.
+#[derive(Debug)]
+struct UnreadableCommit {
+    errors: Vec<String>,
+    fatal: String,
+}
+
+impl UnreadableCommit {
+    /// Print the lines and turn the rest into the `fatal:` the command ends with;
+    /// any other error passes through.
+    fn raise(err: anyhow::Error) -> anyhow::Error {
+        match err.downcast::<UnreadableCommit>() {
+            Ok(unreadable) => {
+                unreadable.errors.iter().for_each(|line| eprintln!("{line}"));
+                crate::fatal::die(unreadable.fatal)
+            }
+            Err(err) => err,
+        }
+    }
+}
+
+impl std::fmt::Display for UnreadableCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.fatal)
+    }
+}
+
+impl std::error::Error for UnreadableCommit {}
+
+/// `get_commit_tree_oid()` (commit.c:421-435) for a commit the object database
+/// cannot supply but the commit-graph can.
+pub(super) fn graph_only_tree(repo: &gix::Repository, id: ObjectId) -> Option<ObjectId> {
+    if gix::odb::store::capture_errors(|| repo.find_header(id).is_ok()).0 {
+        return None;
+    }
+    let graph = repo.commit_graph_if_enabled().ok().flatten()?;
+    graph.commit_by_id(id).map(|commit| commit.root_tree_id().to_owned())
+}
+
+/// What `show_log()` has written by the time it asks for the commit's buffer
+/// (log-tree.c:716-760): the id alone under `--oneline`, the `commit` line under
+/// the built-in multi-line formats, nothing under a user format.
+pub(super) fn show_log_head(repo: &gix::Repository, id: ObjectId, pretty: &Pretty, abbrev: bool) -> Vec<u8> {
+    let name = if abbrev { crate::abbrev::default_unique_abbrev(repo, &id) } else { id.to_string() };
+    match pretty {
+        Pretty::Oneline => format!("{name} ").into_bytes(),
+        Pretty::Short | Pretty::Medium | Pretty::Full | Pretty::Fuller | Pretty::Raw => {
+            format!("commit {name}\n").into_bytes()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The commits a revision argument's `~<n>` / `^<n>` chain reads the parents of.
 ///
 /// `get_oid_1()` follows such a chain one commit at a time, parsing each commit
@@ -10681,6 +10943,65 @@ pub(super) fn report_gentle_parse_failures(repo: &gix::Repository, failed: &[Obj
             abort.report_gently();
         }
     }
+}
+
+/// The commits `tips` reach and `hidden` does not, newest first, each with its
+/// parents, and the read failure that ended the walk: for the commands that print
+/// nothing until the walk is over.
+pub(super) fn walk_range(
+    repo: &gix::Repository,
+    tips: &[ObjectId],
+    hidden: &[ObjectId],
+    first_parent: bool,
+) -> Result<(Vec<(ObjectId, Vec<ObjectId>)>, Option<WalkAbort>)> {
+    use gix::traverse::commit::simple::{collect_gentle_parse_failures, CommitTimeOrder};
+    let mut platform = repo
+        .rev_walk(tips.to_vec())
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(CommitTimeOrder::NewestFirst));
+    if first_parent {
+        platform = platform.first_parent_only();
+    }
+    if !hidden.is_empty() {
+        platform = platform.with_hidden(hidden.to_vec());
+    }
+    let mut walk = platform.all()?;
+    let mut order: Vec<ObjectId> = Vec::new();
+    let mut parents_of: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let mut abort = None;
+    loop {
+        // `limit_list()` parses an uninteresting commit's parents gently and goes on,
+        // past what those parses print (revision.c:1155-1159).
+        let (info, gentle) = collect_gentle_parse_failures(|| gix::odb::store::defer_die(|| walk.next()));
+        report_gentle_parse_failures(repo, &gentle);
+        // A read that died did so for the commit popped last.
+        let info = match info {
+            Ok(info) => info,
+            Err(fatal) => {
+                let child = order.last().copied().unwrap_or_else(|| ObjectId::null(repo.object_hash()));
+                abort = Some(WalkAbort::died(child, fatal));
+                break;
+            }
+        };
+        match info {
+            None => break,
+            Some(Ok(info)) => {
+                order.push(info.id);
+                parents_of.insert(info.id, info.parent_ids.to_vec());
+            }
+            // The iterator notices the unreadable parent one commit later than
+            // `process_parents()` does, so the abort is put back where git has it.
+            Some(Err(err)) => match WalkAbort::locate(repo, &order, &parents_of, WalkAbort::failed_on(&err)) {
+                Some((at, found)) => {
+                    order.truncate(at);
+                    abort = Some(found);
+                    break;
+                }
+                None => return Err(err.into()),
+            },
+        }
+    }
+    let walked = order.into_iter().map(|id| (id, parents_of.remove(&id).unwrap_or_default())).collect();
+    Ok((walked, abort))
 }
 
 /// What `repo_parse_commit()` printed for a commit it could not parse, which is

@@ -41,11 +41,11 @@ impl<'repo> Object<'repo> {
                     return Ok(self);
                 }
                 Kind::Commit => {
-                    let tree_id = self
-                        .try_to_commit_ref_iter()
-                        .expect("commit")
-                        .tree_id()
-                        .expect("valid commit");
+                    // `repo_peel_to_type()` gives up on an object that does not parse
+                    // (object-name.c:805-808).
+                    let Ok(tree_id) = self.try_to_commit_ref_iter().expect("commit").tree_id() else {
+                        return Err(crate::object::find::existing::Error::NotFound { oid: self.id }.into());
+                    };
                     let repo = self.repo;
                     drop(self);
                     self = repo.find_object(tree_id)?;

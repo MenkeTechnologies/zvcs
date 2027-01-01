@@ -60,8 +60,6 @@ use gix::diff::blob::{diff_with_slider_heuristics, Algorithm, InternedInput, Uni
 use gix::hash::{Hasher, ObjectId};
 use gix::object::tree::diff::ChangeDetached;
 use gix::prelude::ObjectIdExt;
-use gix::revision::walk::Sorting;
-use gix::traverse::commit::simple::CommitTimeOrder;
 
 /// git's own usage block for `cherry`, reproduced verbatim.
 /// `cmd_cherry()`'s `struct option options[]` (builtin/cherry.c), in table order,
@@ -209,13 +207,14 @@ pub fn cherry(args: &[String]) -> Result<ExitCode> {
     };
 
     // `add_pending_commit()` order: head first, then upstream, then the limit.
-    let Some(head_id) = resolve_commit(&repo, &head) else {
-        eprintln!("fatal: unknown commit {head}");
-        return Ok(ExitCode::from(128));
+    let mut table = super::revarg::Operands::new(&repo);
+    let head_id = match resolve_commit(&repo, &mut table, &head) {
+        Ok(id) => id,
+        Err(died) => return Ok(died.exit()),
     };
-    let Some(upstream_id) = resolve_commit(&repo, &upstream) else {
-        eprintln!("fatal: unknown commit {upstream}");
-        return Ok(ExitCode::from(128));
+    let upstream_id = match resolve_commit(&repo, &mut table, &upstream) {
+        Ok(id) => id,
+        Err(died) => return Ok(died.exit()),
     };
 
     // "Don't say anything if head and upstream are the same."
@@ -226,7 +225,11 @@ pub fn cherry(args: &[String]) -> Result<ExitCode> {
     // `get_patch_ids()`: the patch IDs of `head..upstream`, non-merges only. The
     // limit is applied only to the listing walk, never to this one.
     let mut ids: HashSet<ObjectId> = HashSet::new();
-    for id in walk(&repo, &[upstream_id], &[head_id])? {
+    let theirs = match walk(&repo, upstream_id, &[head_id])? {
+        Ok(theirs) => theirs,
+        Err(abort) => return Ok(abort.die_setup()),
+    };
+    for id in theirs {
         if let Some(pid) = commit_patch_id(&repo, id)? {
             ids.insert(pid);
         }
@@ -234,16 +237,18 @@ pub fn cherry(args: &[String]) -> Result<ExitCode> {
 
     let mut hidden = vec![upstream_id];
     if let Some(limit) = &limit {
-        let Some(limit_id) = resolve_commit(&repo, limit) else {
-            eprintln!("fatal: unknown commit {limit}");
-            return Ok(ExitCode::from(128));
-        };
-        hidden.push(limit_id);
+        match resolve_commit(&repo, &mut table, limit) {
+            Ok(id) => hidden.push(id),
+            Err(died) => return Ok(died.exit()),
+        }
     }
 
     // The listing walk yields newest first; upstream reverses it by pushing each
     // commit onto the front of a list, so the output runs oldest first.
-    let mut list = walk(&repo, &[head_id], &hidden)?;
+    let mut list = match walk(&repo, head_id, &hidden)? {
+        Ok(list) => list,
+        Err(abort) => return Ok(abort.die_setup()),
+    };
     list.reverse();
 
     let stdout = std::io::stdout();
@@ -316,8 +321,8 @@ fn tracked_upstream(repo: &gix::Repository) -> Result<Option<String>> {
 }
 
 /// `repo_get_oid()` followed by `lookup_commit_reference()`: resolve a revision
-/// and peel it to a commit, or report the failure the caller turns into
-/// `fatal: unknown commit`.
+/// and peel it to a commit, or `die(_("unknown commit %s"))`. The reads go through
+/// the object table the operands share.
 ///
 /// `cmd_cherry()` calls `repo_get_oid()` once per operand — head, then upstream,
 /// then the optional limit — so [`crate::objname::resolve`] carries
@@ -327,36 +332,39 @@ fn tracked_upstream(repo: &gix::Repository) -> Result<Option<String>> {
 /// `lookup_commit_reference()`, so an operand naming a tree or a blob reports
 /// `error: object <id> is a tree, not a commit` ahead of the caller's
 /// `fatal: unknown commit`.
-fn resolve_commit(repo: &gix::Repository, spec: &str) -> Option<ObjectId> {
-    let id = crate::objname::resolve(repo, spec)?;
-    let found = crate::objname::lookup_commit_reference(repo, id);
-    if let Some(err) = found.type_error() {
-        eprintln!("error: {err}");
+fn resolve_commit(
+    repo: &gix::Repository,
+    table: &mut super::revarg::Operands,
+    spec: &str,
+) -> std::result::Result<ObjectId, super::revarg::Died> {
+    // `repo_get_oid()` has no case for a range.
+    if crate::objname::split_range(spec).is_some() && !spec.contains([':', '{']) {
+        return Err(super::revarg::Died(format!("unknown commit {spec}")));
     }
-    match found {
-        crate::objname::CommitRef::Commit(id) => Some(id),
-        _ => None,
-    }
+    let named = crate::objname::resolve(repo, spec);
+    let (read, failed) = table.get_oid_checked(spec, crate::objname::disambiguate_filter(repo))?;
+    let commit = match read.or(named.filter(|_| !failed)) {
+        Some(id) => table.lookup_commit_reference(id, true)?,
+        None => None,
+    };
+    commit.ok_or_else(|| super::revarg::Died(format!("unknown commit {spec}")))
 }
 
-/// A revision walk over `tips` excluding everything reachable from `hidden`,
+/// A revision walk from `tip` excluding everything reachable from `hidden`,
 /// keeping only the commits `revs.max_parents = 1` admits — that is, dropping
 /// merges while leaving root commits in. The filter is on what the walk
-/// *returns*, never on where it goes, matching `get_commit_action()`.
-fn walk(repo: &gix::Repository, tips: &[ObjectId], hidden: &[ObjectId]) -> Result<Vec<ObjectId>> {
-    let platform = repo
-        .rev_walk(tips.iter().copied())
-        .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
-        .with_hidden(hidden.iter().copied());
-
-    let mut out = Vec::new();
-    for info in platform.all()? {
-        let id = info?.id;
-        if repo.find_commit(id)?.parent_ids().count() <= 1 {
-            out.push(id);
-        }
-    }
-    Ok(out)
+/// *returns*, never on where it goes, matching `get_commit_action()`. The exclusion
+/// makes the walk limited, so a parent it cannot read fails the setup.
+fn walk(
+    repo: &gix::Repository,
+    tip: ObjectId,
+    hidden: &[ObjectId],
+) -> Result<std::result::Result<Vec<ObjectId>, super::log::WalkAbort>> {
+    let (walked, abort) = super::log::walk_range(repo, &[tip], hidden, false)?;
+    Ok(match abort {
+        Some(abort) => Err(abort),
+        None => Ok(walked.into_iter().filter(|(_, parents)| parents.len() <= 1).map(|(id, _)| id).collect()),
+    })
 }
 
 /// Port of `commit_patch_id()`: hash the diff of a commit against its first
@@ -387,18 +395,24 @@ pub(super) fn commit_patch_id_within(
     id: ObjectId,
     paths: Option<&super::log::PathspecMatcher>,
 ) -> Result<Option<ObjectId>> {
-    let commit = repo.find_commit(id)?;
-    let mut parents = commit.parent_ids();
-    let first = parents.next();
-    if parents.next().is_some() {
+    let parents = super::rev_list::commit_parents(repo, id);
+    if parents.len() > 1 {
         return Ok(None);
     }
-
-    let new_tree = commit.tree()?;
-    let old_tree = match first {
-        Some(p) => Some(p.object()?.try_into_commit()?.tree()?),
-        None => None,
+    // `diff_tree_oid()` reads both sides as trees by way of the commits, the
+    // parent first (tree-walk.c:95-111), whatever the commit-graph knows of them.
+    let tree_of = |id: ObjectId| match repo.find_commit(id) {
+        Ok(commit) => commit.tree().map_err(anyhow::Error::from),
+        Err(_) => match super::fsck::corrupt_loose_object(repo, id) {
+            Some(corrupt) => {
+                corrupt.errors.iter().for_each(|line| eprintln!("{line}"));
+                gix::odb::store::die(&corrupt.fatal)
+            }
+            None => gix::odb::store::die(&format!("unable to read tree ({id})")),
+        },
     };
+    let old_tree = parents.first().map(|parent| tree_of(*parent)).transpose()?;
+    let new_tree = tree_of(id)?;
 
     // `init_patch_ids()` turns rename detection off and recursion on, which is
     // what `Options::default()` already is.

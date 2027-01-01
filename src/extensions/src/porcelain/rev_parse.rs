@@ -403,6 +403,8 @@ pub fn rev_parse(args: &[String]) -> Result<ExitCode> {
     let mut revs = 0usize;
     // Once a path argument is seen, every later argument is a path too.
     let mut as_is = false;
+    // The object table every operand's reads share.
+    let mut operands: Option<super::revarg::Operands> = None;
     // Set by an explicit `--`: git's `as_is = 2`. Every later token is a pathspec
     // echoed verbatim with no existence check and no flag interpretation.
     let mut dashdash = false;
@@ -633,9 +635,19 @@ pub fn rev_parse(args: &[String]) -> Result<ExitCode> {
         // (`builtin/rev-parse.c:1158-1162`.) The parent shorthands are decided
         // *before* the operand is resolved as a single name, so a name they claim
         // never reaches `repo_get_oid_with_flags()` at all.
-        if try_parent_shorthands(&mut out, &repo, &o, arg)? {
-            continue;
+        let table = operands.get_or_insert_with(|| super::revarg::Operands::new(&repo));
+        match try_parent_shorthands(&mut out, &repo, &o, table, arg)? {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(died) => {
+                out.flush()?;
+                return Ok(died.exit());
+            }
         }
+        // `try_difference()` gave the operand up after it had printed both ends.
+        let mut declined = false;
+        // An object that had to be read to resolve the operand could not be.
+        let mut unreadable = false;
 
         // An empty argument is never a revision and never a path, even though
         // joining it onto the worktree root would name the root itself.
@@ -667,7 +679,14 @@ pub fn rev_parse(args: &[String]) -> Result<ExitCode> {
                     }
                     // The endpoint has already been warned about on the line
                     // above; this is the same resolution, not a second operand.
-                    let a_resolved = crate::objname::resolves_committish_quietly(&repo, range.a);
+                    let a = match table.get_oid(range.a, Some("committish")) {
+                        Ok(a) => a,
+                        Err(died) => {
+                            out.flush()?;
+                            return Ok(died.exit());
+                        }
+                    };
+                    let a_resolved = a.is_some() || crate::objname::resolves_committish_quietly(&repo, range.a);
                     if a_resolved {
                         warn_ambiguous_refname(&repo, range.b, o.quiet);
                         if let ControlFlow::Break(code) =
@@ -678,6 +697,17 @@ pub fn rev_parse(args: &[String]) -> Result<ExitCode> {
                         eprint!("{}", crate::objname::short_oid_report(&repo, range.b, Some("committish"), false));
                         if let ControlFlow::Break(code) = warn_peel_type(&mut out, &repo, range.b, false)? {
                             return Ok(code);
+                        }
+                    }
+                    if let Some(a) = a.filter(|_| arg != "..") {
+                        match try_difference(&mut out, &repo, &o, table, a, &range)? {
+                            Ok(Difference::Claimed) => continue,
+                            Ok(Difference::Declined) => declined = true,
+                            Ok(Difference::Unresolved) => {}
+                            Err(code) => {
+                                out.flush()?;
+                                return Ok(code);
+                            }
                         }
                     }
                 }
@@ -756,10 +786,28 @@ pub fn rev_parse(args: &[String]) -> Result<ExitCode> {
                 true => arg.as_str(),
                 false => crate::objname::uninteresting_mark(arg).0,
             };
+            // The `~<n>`, `^<n>` and `^{<type>}` steps read objects, and the commit
+            // a `~<n>` or `^<n>` lands on is not one of them.
+            let mut navigated = None;
+            if !ranged && name.contains(['~', '^']) {
+                match table.get_oid_checked(name, crate::objname::disambiguate_filter(&repo)) {
+                    Ok((id, failed)) => {
+                        navigated = id;
+                        unreadable = id.is_none() && failed;
+                    }
+                    Err(died) => {
+                        out.flush()?;
+                        return Ok(died.exit());
+                    }
+                }
+            }
             // A full-length hex name *is* the object id and short-circuits ahead
             // of every database lookup, so it answers even for an object that is
             // not present — see [`crate::objname::full_hex`].
-            crate::objname::full_hex(&repo, name).or_else(|| {
+            navigated.or_else(|| crate::objname::full_hex(&repo, name)).or_else(|| {
+                if unreadable {
+                    return None;
+                }
                 // `get_oid_basic()` resolves `<ref>@{<n>}` itself, through
                 // `repo_dwim_log()` rather than gitoxide's ref lookup — which
                 // answers for names git rejects and rejects names git answers.
@@ -919,7 +967,7 @@ pub fn rev_parse(args: &[String]) -> Result<ExitCode> {
                 // a revspec built out of a full-length hex naming an object that is
                 // not present fails to parse at all. git reaches the same specs
                 // through `get_oid()`, which takes full hex at face value.
-                let parsed = if arg == ".." {
+                let parsed = if arg == ".." || declined || unreadable {
                     // The guard quoted above: a bare `..` is the parent
                     // directory's pathspec, not `HEAD..HEAD`, so neither
                     // gitoxide's grammar nor either fallback may make a range of
@@ -1006,6 +1054,11 @@ pub fn rev_parse(args: &[String]) -> Result<ExitCode> {
                     // `GET_OID_ONLY_TO_DIE`, and a `<rev>:<path>` / `:<n>:<path>`
                     // failure has a message of its own there.
                     warn_reflog_reach_again(&repo, arg);
+                    if unreadable && !arg.starts_with('^') {
+                        if let Err(died) = table.read_again(arg) {
+                            return Ok(died.exit());
+                        }
+                    }
                     // The pass's `get_short_oid()` reports, below a `~<n>`/`^<n>` that
                     // dropped its `GET_OID_QUIETLY` (object-name.c:1880-1889).
                     eprint!("{}", crate::objname::misspelt_short_oid_report(&repo, arg));
@@ -2143,20 +2196,23 @@ fn carries_walk_mark(arg: &str) -> bool {
 ///   * `verify` is not consulted at all, so `rev-parse --verify <rev>^!` prints
 ///     every line and *then* fails `Needed a single revision` with `revs_count`
 ///     still zero.
+///
+/// The `Err` is a `die()` inside one of its reads.
 fn try_parent_shorthands(
     out: &mut impl Write,
     repo: &gix::Repository,
     o: &Opts,
+    table: &mut super::revarg::Operands,
     arg: &str,
-) -> Result<bool> {
+) -> Result<std::result::Result<bool, super::revarg::Died>> {
     let (at, include_rev, include_parents, exclude_parent) = if let Some(at) = arg.find("^!") {
         if !arg[at + 2..].is_empty() {
-            return Ok(false);
+            return Ok(Ok(false));
         }
         (at, true, false, 0i32)
     } else if let Some(at) = arg.find("^@") {
         if !arg[at + 2..].is_empty() {
-            return Ok(false);
+            return Ok(Ok(false));
         }
         (at, false, true, 0i32)
     } else if let Some(at) = arg.find("^-") {
@@ -2164,40 +2220,38 @@ fn try_parent_shorthands(
         let n = if tail.is_empty() { 1 } else { strtoul_int(tail).unwrap_or(0) };
         // `if (*end != '\0' || !exclude_parent) return 0;`
         if n == 0 {
-            return Ok(false);
+            return Ok(Ok(false));
         }
         (at, true, false, n)
     } else {
-        return Ok(false);
+        return Ok(Ok(false));
     };
 
     let base = &arg[..at];
     // `repo_get_oid_committish()`, which is where an ambiguous base earns its
     // `warning: refname '<name>' is ambiguous.` — the operand never reaches the
     // scan's own warning because a claimed one `continue`s.
-    let Some(oid) = crate::objname::resolve(repo, base) else {
-        return Ok(false);
+    let resolved = crate::objname::resolve(repo, base);
+    let oid = match table.get_oid(base, Some("committish")) {
+        Ok(oid) => oid.or(resolved),
+        Err(died) => return Ok(Err(died)),
+    };
+    let Some(oid) = oid else {
+        return Ok(Ok(false));
     };
     // `lookup_commit_reference()` peels tags and reports the object's own type
     // when nothing commit-ish is behind it, on stderr and without failing.
-    let commit = match crate::sequencer::peel_id(repo, oid) {
-        crate::sequencer::Side::Commit(id) => id,
-        crate::sequencer::Side::NotACommit(kind) => {
-            out.flush()?;
-            eprintln!("error: object {oid} is a {kind}, not a commit");
-            return Ok(false);
-        }
-        crate::sequencer::Side::Unresolved => return Ok(false),
+    out.flush()?;
+    let parents: Vec<ObjectId> = match table.lookup_commit_reference(oid, true) {
+        Ok(Some(commit)) => table.parents(commit).to_vec(),
+        Ok(None) => return Ok(Ok(false)),
+        Err(died) => return Ok(Err(died)),
     };
-    let Ok(commit) = repo.find_commit(commit) else {
-        return Ok(false);
-    };
-    let parents: Vec<ObjectId> = commit.parent_ids().map(|id| id.detach()).collect();
     // `exclude_parent > commit_list_count(commit->parents)`, where the count is
     // unsigned: a `strtoul` result that wrapped an `int` negative compares as a
     // huge number and is refused here rather than silently selecting no parent.
     if exclude_parent != 0 && exclude_parent as u32 > parents.len() as u32 {
-        return Ok(false);
+        return Ok(Ok(false));
     }
 
     if include_rev {
@@ -2219,7 +2273,63 @@ fn try_parent_shorthands(
             !include_parents,
         )?;
     }
-    Ok(true)
+    Ok(Ok(true))
+}
+
+/// What [`try_difference`] made of a range whose left end resolved.
+enum Difference {
+    /// It printed the range: `return 1`.
+    Claimed,
+    /// It printed both ends, and then one of them was no commit.
+    Declined,
+    /// The right end names nothing.
+    Unresolved,
+}
+
+/// `try_difference()` from its second `repo_get_oid_committish()` on
+/// (builtin/rev-parse.c:302-323). `Err` is the exit code of a `die()` inside a
+/// read, or of merge bases that could not be computed.
+fn try_difference(
+    out: &mut impl Write,
+    repo: &gix::Repository,
+    o: &Opts,
+    table: &mut super::revarg::Operands,
+    start: ObjectId,
+    range: &crate::objname::Range<'_>,
+) -> Result<std::result::Result<Difference, ExitCode>> {
+    let end = match table.get_oid(range.b, Some("committish")) {
+        Ok(Some(end)) => end,
+        Ok(None) => return Ok(Ok(Difference::Unresolved)),
+        Err(died) => {
+            out.flush()?;
+            return Ok(Err(died.exit()));
+        }
+    };
+    show_rev(out, repo, o, &end, Some(range.b.as_bytes().as_bstr()), None, false)?;
+    show_rev(out, repo, o, &start, Some(range.a.as_bytes().as_bstr()), None, !range.symmetric)?;
+    if !range.symmetric {
+        return Ok(Ok(Difference::Claimed));
+    }
+    out.flush()?;
+    let mut sides = [None, None];
+    for (side, id) in sides.iter_mut().zip([start, end]) {
+        match table.lookup_commit_reference(id, true) {
+            Ok(commit) => *side = commit,
+            Err(died) => return Ok(Err(died.exit())),
+        }
+    }
+    let [Some(a), Some(b)] = sides else {
+        return Ok(Ok(Difference::Declined));
+    };
+    let Some(bases) = table.merge_bases(a, b) else {
+        return Ok(Err(ExitCode::from(128)));
+    };
+    for base in bases {
+        // `show_rev(REVERSED, &commit->object.oid, NULL)`: nameless, and subject to
+        // `--not` and the `DO_REVS` filter like any other revision.
+        show_rev(out, repo, o, &base, None, None, true)?;
+    }
+    Ok(Ok(Difference::Claimed))
 }
 
 /// `strtoul(mark + 2, &end, 10)` with the whole tail consumed, reduced to the

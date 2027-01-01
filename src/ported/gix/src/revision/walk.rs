@@ -303,6 +303,13 @@ impl<'repo> Platform<'repo> {
                     }
                     boundary.binary_search(&id.to_owned()).is_err()
                 })
+                // Ahead of `sorting()`, which reads the tips.
+                .commit_graph(
+                    commit_graph.or(use_commit_graph
+                        .map_or_else(|| repo.config.may_use_commit_graph(), Ok)?
+                        .then(|| repo.commit_graph().ok())
+                        .flatten()),
+                )
                 .sorting(sorting.into_simple().expect("for now there is nothing else"))?
                 .parents(parents)
                 // The predicate above no longer has to fake a graft: `.git/shallow` and
@@ -313,16 +320,10 @@ impl<'repo> Platform<'repo> {
                 // different parents, and wrong even for a shallow boundary as soon as
                 // one of the skipped parents is reachable from somewhere else.
                 //
-                // Note that `commit_graph()` below returns nothing while a graft table
+                // Note that `commit_graph()` above returns nothing while a graft table
                 // is in effect (`commit_graph_compatible()`, commit-graph.c:223-242), so
                 // the two can never disagree.
                 .grafts(Some(repo.commit_grafts().clone()))
-                .commit_graph(
-                    commit_graph.or(use_commit_graph
-                        .map_or_else(|| repo.config.may_use_commit_graph(), Ok)?
-                        .then(|| repo.commit_graph().ok())
-                        .flatten()),
-                )
                 .treesame(treesame)
                 .hide(hidden)?
                 .map(|res| res.map_err(iter::Error::from)),

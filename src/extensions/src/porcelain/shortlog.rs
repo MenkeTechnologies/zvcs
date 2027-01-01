@@ -128,8 +128,6 @@ use std::process::ExitCode;
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::hash::ObjectId;
-use gix::revision::walk::Sorting;
-use gix::traverse::commit::simple::CommitTimeOrder;
 
 use crate::revfilter::{compile_patterns, Dialect};
 use super::diff_color;
@@ -999,6 +997,7 @@ pub fn shortlog(args: &[String]) -> Result<ExitCode> {
     let mut excludes: Vec<String> = Vec::new();
     let mut negate = false;
 
+    let mut operands: Option<super::revarg::Operands> = None;
     for (at, action) in actions.iter().enumerate() {
         let repo = repo
             .as_ref()
@@ -1007,15 +1006,14 @@ pub fn shortlog(args: &[String]) -> Result<ExitCode> {
             RevAction::Not => negate = !negate,
             RevAction::Exclude(pattern) => excludes.push(pattern.clone()),
             RevAction::Refs { kind, pattern } => {
-                let selected = match select_refs(repo, *kind, pattern.as_deref(), &excludes)? {
+                let table = operands.get_or_insert_with(|| operand_table(repo, ignore_missing));
+                let selected = match select_refs(repo, table, *kind, pattern.as_deref(), &excludes, negate)? {
                     Ok(ids) => ids,
-                    Err(name) => {
-                        eprintln!("fatal: bad object {name}");
-                        return Ok(ExitCode::from(128));
-                    }
+                    Err(died) => return Ok(died.exit()),
                 };
                 let sink = if negate { &mut hidden } else { &mut tips };
-                sink.extend(selected);
+                pending_objects += selected.iter().filter(|id| id.is_none()).count();
+                sink.extend(selected.into_iter().flatten());
                 excludes.clear();
             }
             // `add_reflogs_to_pending()` reads no ref pattern, so — unlike the
@@ -1033,6 +1031,26 @@ pub fn shortlog(args: &[String]) -> Result<ExitCode> {
                 // quiet — they are the same names again, and git resolves once.
                 super::log::warn_operand(repo, spec, true);
                 let _quiet = crate::objname::AmbiguityWarnings::off();
+                let flags = super::revarg::Flags { not: negate, cant_be_filename: seen_dashdash, committish: false };
+                let table = operands.get_or_insert_with(|| operand_table(repo, ignore_missing));
+                match table.revision_arg(spec, flags) {
+                    Err(died) => return Ok(died.exit()),
+                    Ok(super::revarg::Answer::Pended(pends)) => {
+                        for pend in pends {
+                            match pend.commit {
+                                Some(id) if pend.uninteresting => hidden.push(id),
+                                Some(id) => tips.push(id),
+                                // `handle_commit()` drops it, but it was pended.
+                                None => pending_objects += 1,
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(super::revarg::Answer::Unresolved) if seen_dashdash || !super::log::spec_is_path(repo, spec) => {
+                        return Ok(fatal_rev(repo, spec, seen_dashdash));
+                    }
+                    Ok(_) => {}
+                }
                 // `handle_revision_arg_1()`'s parent-mark block, which
                 // `cmd_shortlog()` reaches through the same `setup_revisions()`:
                 // `<rev>^@` pends the parents alone and claims the operand, while
@@ -1272,6 +1290,11 @@ pub fn shortlog(args: &[String]) -> Result<ExitCode> {
         }
     }
 
+    // `prepare_revision_walk()` starts with `handle_commit()` over the pending list.
+    if let Some(Err(died)) = operands.as_mut().map(super::revarg::Operands::prepare) {
+        return Ok(died.exit());
+    }
+
     let mut groups: BTreeMap<BString, Group> = BTreeMap::new();
 
     if pending == 0 {
@@ -1375,7 +1398,10 @@ pub fn shortlog(args: &[String]) -> Result<ExitCode> {
             // A pathspec puts `try_to_simplify_commit()` (revision.c:1182) ahead of
             // `process_parents()`'s parent loop, and its tree diff hits the
             // unreadable parent first — see [`super::log::WalkAbort::die_simplify`].
+            // A limited walk read it inside `prepare_revision_walk()`.
+            let limited = !hidden.is_empty() || filters.ancestry_path || simplify_by_decoration;
             return Ok(match pathspecs.is_empty() {
+                true if limited => abort.die_setup(),
                 true => abort.die_traverse(),
                 false => abort.die_simplify(),
             });
@@ -1429,7 +1455,7 @@ pub fn shortlog(args: &[String]) -> Result<ExitCode> {
             if !parent_count_matches(counted.len(), &filters) {
                 continue;
             }
-            let commit = repo.find_commit(item.id)?;
+            let commit = super::log::commit_buffer(repo, item.id)?;
             if !time_matches(&commit, &filters)? {
                 continue;
             }
@@ -1884,10 +1910,12 @@ use crate::date::approxidate;
 /// siblings trim of their namespace while `--all` and `--glob` do not.
 fn select_refs(
     repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
     kind: RefKind,
     pattern: Option<&str>,
     excludes: &[String],
-) -> Result<std::result::Result<Vec<ObjectId>, String>> {
+    negate: bool,
+) -> Result<std::result::Result<Vec<Option<ObjectId>>, super::revarg::Died>> {
     let namespace = match kind {
         RefKind::Branches => Some("refs/heads/"),
         RefKind::Tags => Some("refs/tags/"),
@@ -1937,28 +1965,39 @@ fn select_refs(
         };
         // `get_reference()` before any peeling: a ref whose id the database does
         // not have ends the command, naming the ref.
-        if let Some(target) = reference.try_id() {
-            if repo.find_object(target.detach()).is_err() {
-                return Ok(Err(reported));
-            }
-        }
-        let Ok(id) = reference.into_fully_peeled_id() else {
-            continue;
+        let target = match reference.try_id() {
+            Some(id) => id.detach(),
+            None => match reference.into_fully_peeled_id() {
+                Ok(id) => id.detach(),
+                Err(_) => continue,
+            },
         };
-        let Ok(object) = id.object() else { continue };
-        if let Ok(commit) = object.peel_to_commit() {
-            out.push(commit.id);
+        match operands.one_ref(&reported, target, negate) {
+            Err(died) => return Ok(Err(died)),
+            Ok(super::revarg::Answer::Pended(pends)) => out.extend(pends.into_iter().map(|pend| pend.commit)),
+            Ok(_) => {}
         }
     }
     // `--all` is "every ref under refs/, plus HEAD", in that order.
     if kind == RefKind::All {
-        if let Ok(mut head) = repo.head() {
-            if let Ok(Some(id)) = head.try_peel_to_id() {
-                out.push(id.detach());
+        if let Ok(id) = repo.head_id() {
+            match operands.one_ref("HEAD", id.detach(), negate) {
+                Err(died) => return Ok(Err(died)),
+                Ok(super::revarg::Answer::Pended(pends)) => out.extend(pends.into_iter().map(|pend| pend.commit)),
+                Ok(_) => {}
             }
         }
     }
     Ok(Ok(out))
+}
+
+/// The object table `setup_revisions()` reads every operand through; `shortlog`
+/// takes nothing but ids from it, so it has it answer them all.
+fn operand_table(repo: &gix::Repository, ignore_missing: bool) -> super::revarg::Operands {
+    let mut table = super::revarg::Operands::new(repo);
+    table.ignore_missing = ignore_missing;
+    table.always = true;
+    table
 }
 
 /// git's `add_reflogs_to_pending()`: the old and the new id of every entry of
@@ -2017,44 +2056,13 @@ fn walk(
     hidden: &[ObjectId],
     filters: &Filters,
 ) -> Result<(Vec<WalkItem>, Option<super::log::WalkAbort>)> {
-    let mut items = Vec::new();
-    let mut abort: Option<super::log::WalkAbort> = None;
     // Every order walks the same list: `prepare_revision_walk()` runs
     // `limit_list()` — the commit-date traversal below — and only then
     // `sort_in_topological_order(&revs->commits, revs->sort_order)`, so
     // `--topo-order`, `--date-order` and `--author-date-order` all resort that one
     // list rather than traversing differently.
-    {
-        let mut platform = repo
-            .rev_walk(tips.to_vec())
-            .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst));
-        if filters.first_parent {
-            platform = platform.first_parent_only();
-        }
-        if !hidden.is_empty() {
-            platform = platform.with_hidden(hidden.to_vec());
-        }
-        for info in platform.all()? {
-            let info = match info {
-                Ok(info) => info,
-                // See the same interception in `rev_list`: the iterator notices
-                // the unreadable parent one commit later than `process_parents()`
-                // does, so the abort is put back where git has it.
-                Err(err) => match locate_abort(repo, &items) {
-                    Some((at, found)) => {
-                        items.truncate(at);
-                        abort = Some(found);
-                        break;
-                    }
-                    None => return Err(err.into()),
-                },
-            };
-            items.push(WalkItem {
-                id: info.id,
-                parents: info.parent_ids.iter().map(|id| id.to_owned()).collect(),
-            });
-        }
-    }
+    let (walked, abort) = super::log::walk_range(repo, tips, hidden, filters.first_parent)?;
+    let mut items: Vec<WalkItem> = walked.into_iter().map(|(id, parents)| WalkItem { id, parents }).collect();
     // `sort_in_topological_order()`'s `sort_order`: `--topo-order` ranks the ready
     // set by nothing but the graph, `--date-order` by committer date and
     // `--author-date-order` by author date, which is `record_author_date()` feeding
@@ -2097,19 +2105,6 @@ fn walk(
             .collect();
     }
     Ok((items, abort))
-}
-
-/// [`super::log::WalkAbort::locate`] over this walk's item list.
-fn locate_abort(
-    repo: &gix::Repository,
-    items: &[WalkItem],
-) -> Option<(usize, super::log::WalkAbort)> {
-    let walked: Vec<ObjectId> = items.iter().map(|item| item.id).collect();
-    let parents_of: std::collections::HashMap<ObjectId, Vec<ObjectId>> = items
-        .iter()
-        .map(|item| (item.id, item.parents.clone()))
-        .collect();
-    super::log::WalkAbort::locate(repo, &walked, &parents_of, None)
 }
 
 /// The author timestamp `--author-date-order` ranks a commit by, which is git's
@@ -2272,7 +2267,7 @@ fn one_record(
     opts: &Opts,
     output_encoding: &str,
 ) -> Result<(Vec<BString>, BString)> {
-    let commit = repo.find_commit(id)?;
+    let commit = super::log::commit_buffer(repo, id)?;
     // Every key and the default record text come from
     // `repo_format_commit_message()` (builtin/shortlog.c:231, 257), which expands
     // against the commit re-coded to UTF-8 and converts the result to the log

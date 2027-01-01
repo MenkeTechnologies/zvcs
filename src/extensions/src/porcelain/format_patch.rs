@@ -4664,6 +4664,8 @@ struct Pending {
     /// caller's back — `format-patch --tags` in a repository with no tags formats
     /// nothing rather than falling back to HEAD.
     rev_input_given: bool,
+    /// The object table the revision arguments were read through.
+    operands: super::revarg::Operands,
 }
 
 /// `setup_revisions()`'s left-to-right pass over the revision words: resolve each
@@ -4705,6 +4707,7 @@ fn seed_pending(
         hidden: Vec::new(),
         paths: o.paths.clone(),
         rev_input_given: false,
+        operands: super::revarg::Operands::new(repo),
     };
 
     for word in &o.revs {
@@ -4729,6 +4732,37 @@ fn seed_pending(
                 None => compute(),
             }
         };
+        // What the object table makes of a word it has to read a damaged object
+        // for. It prints as it reads, so an earlier option error goes first.
+        if let Some(e) = opt_preempts(o, rpos) {
+            return Ok(Err(e));
+        }
+        let flags = super::revarg::Flags { not: negate, cant_be_filename: o.seen_dashdash, committish: false };
+        match p.operands.revision_arg(spec, flags) {
+            Err(died) => return Ok(Err(died.exit())),
+            Ok(super::revarg::Answer::Pended(pends)) => {
+                p.rev_input_given = true;
+                for pend in pends {
+                    if pend.left {
+                        p.symmetric_left.push(pend.commit.unwrap_or(pend.id));
+                    }
+                    if pend.uninteresting { p.hidden.push(pend.id) } else { p.tips.push(pend.id) }
+                }
+                continue;
+            }
+            Ok(super::revarg::Answer::Unresolved) if o.seen_dashdash || spec.starts_with('^') => {
+                return Ok(Err(fatal(&format!("bad revision '{spec}'"))));
+            }
+            Ok(super::revarg::Answer::Unresolved) => {
+                let rest = revision_argv_from(&o.argv, rpos);
+                if let Some(msg) = verify_filenames(repo, &rest) {
+                    return Ok(Err(fatal(&msg)));
+                }
+                p.paths.extend(rest.iter().map(|s| (*s).to_owned()));
+                break;
+            }
+            Ok(super::revarg::Answer::Sound) => {}
+        }
         // `handle_dotdot()` is the first thing `handle_revision_arg_1()` tries,
         // and `handle_dotdot_1()` is the *whole* of the range rule: endpoint
         // resolution by `get_oid_with_context()`, `parse_object()` on both, and
@@ -4854,8 +4888,15 @@ fn seed_pending(
                 p.symmetric_left.push(a);
                 // Both ends are commits by now: the symmetric form ran them
                 // through `lookup_commit_reference()` before it got here.
-                for base in repo.merge_bases_many(a, &[b])? {
-                    bases.push(base.detach());
+                match p.operands.merge_bases(a, b) {
+                    Some(found) => bases.extend(found),
+                    None => {
+                        let message = match o.seen_dashdash {
+                            true => Some(format!("bad revision '{spec}'")),
+                            false => verify_filenames(repo, &[spec]),
+                        };
+                        return Ok(Err(fatal(&message.unwrap_or_default())));
+                    }
                 }
             } else if negate {
                 // The left side always carries the opposite sense of the right.
@@ -4971,6 +5012,7 @@ fn seed_pending(
         if let Some(since) = p.tips.pop() {
             p.hidden.push(since);
         }
+        p.operands.exclude_pending();
         if let Ok(head) = repo.head_id() {
             p.tips.push(head.detach());
         }
@@ -5087,6 +5129,7 @@ fn select_commits(repo: &gix::Repository, o: &Opts) -> Result<Selected> {
         hidden,
         paths,
         symmetric_left,
+        mut operands,
         ..
     } = match seed_pending(repo, o)? {
         Ok(p) => p,
@@ -5097,10 +5140,13 @@ fn select_commits(repo: &gix::Repository, o: &Opts) -> Result<Selected> {
     // `rev.tree_objects`/`rev.blob_objects` are off for format-patch. It happens
     // *after* `cmd_format_patch` has counted `rev.pending.nr`, which is why the
     // filter is here rather than in `seed_pending`.
-    let walkable = |ids: Vec<ObjectId>| -> Vec<ObjectId> {
-        ids.into_iter().filter_map(|id| crate::objname::walk_pending(repo, id)).collect()
+    let mut walkable = |ids: Vec<ObjectId>| -> Vec<ObjectId> {
+        ids.into_iter().filter_map(|id| operands.commit_of(id)).collect()
     };
     let (tips, hidden) = (walkable(tips), walkable(hidden));
+    if let Err(died) = operands.prepare() {
+        return Ok(Selected::Exit(died.exit()));
+    }
 
     // `parse_pathspec()` runs inside `setup_revisions()`, so a malformed spec is
     // fatal before a single commit is walked — including on the paths below that
@@ -5152,6 +5198,7 @@ fn select_commits(repo: &gix::Repository, o: &Opts) -> Result<Selected> {
     // needs them and so does the merge filter below.
     let mut walked: Vec<ObjectId> = Vec::new();
     let mut parents_of: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let mut abort = None;
     if o.no_walk {
         // `prepare_revision_walk()` returns before `limit_list()` under
         // `--no-walk`, so the list is exactly the pending commits — sorted by
@@ -5176,19 +5223,25 @@ fn select_commits(repo: &gix::Repository, o: &Opts) -> Result<Selected> {
             parents_of.insert(*id, super::rev_list::commit_parents(repo, *id));
         }
     } else {
-        let mut platform = repo
-            .rev_walk(tips.clone())
-            .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst));
-        if o.first_parent {
-            platform = platform.first_parent_only();
+        let (commits, failed) = super::log::walk_range(repo, &tips, &hidden, o.first_parent)?;
+        for (id, parents) in commits {
+            parents_of.insert(id, parents);
+            walked.push(id);
         }
-        if !hidden.is_empty() {
-            platform = platform.with_hidden(hidden);
-        }
-        for info in platform.all()? {
-            let info = info?;
-            parents_of.insert(info.id, info.parent_ids.to_vec());
-            walked.push(info.id);
+        abort = failed;
+    }
+    // A limited or ordered walk reads every commit inside `prepare_revision_walk()`.
+    let limited = !hidden.is_empty()
+        || o.order != Order::Default
+        || o.cherry_pick
+        || o.left_only
+        || o.right_only;
+    if limited {
+        if let Some(abort) = abort.take() {
+            return Ok(Selected::Exit(match paths.is_empty() {
+                true => abort.die_setup(),
+                false => abort.die_simplify(),
+            }));
         }
     }
 
@@ -5254,6 +5307,13 @@ fn select_commits(repo: &gix::Repository, o: &Opts) -> Result<Selected> {
             break;
         }
         out.push(id);
+    }
+    // A streamed walk ends at the read that failed, unless `-<n>` ended it before.
+    if let Some(abort) = abort.filter(|_| o.max_count.is_none_or(|max| out.len() < max)) {
+        return Ok(Selected::Exit(match paths.is_empty() {
+            true => abort.die_traverse(),
+            false => abort.die_simplify(),
+        }));
     }
     // The walk is newest-first; git emits oldest-first unless asked to reverse.
     if !o.reverse {

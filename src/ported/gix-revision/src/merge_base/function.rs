@@ -210,6 +210,10 @@ fn paint_down_to_common(
         }
     }
 
+    // merge_bases_many() leaves out what was painted STALE after it was found
+    // (commit-reach.c:317-321): an ancestor of a later base, or a commit a
+    // replacement made its own ancestor.
+    out.retain(|(id, _)| graph.get(id).is_some_and(|commit| !commit.data.contains(Flags::STALE)));
     Ok(out)
 }
 

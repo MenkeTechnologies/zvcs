@@ -524,7 +524,10 @@ mod init {
         Find: gix_object::Find,
         Predicate: FnMut(&gix_hash::oid) -> bool,
     {
-        /// Set the `sorting` method.
+        /// Set the `sorting` method, queueing the tips by the dates the
+        /// [commit-graph](Self::commit_graph()) gives them if one is already set.
+        ///
+        /// Tips are queued here, by the date the [commit-graph](Self::commit_graph()) gives them if one is already set.
         pub fn sorting(mut self, sorting: Sorting) -> Result<Self, Error> {
             self.sorting = sorting;
             match self.sorting {
@@ -537,6 +540,7 @@ mod init {
                             order,
                             sorting.cutoff_time(),
                             &mut state.queue,
+                            self.cache.as_ref(),
                             &self.objects,
                             &mut state.buf,
                         )?;
@@ -659,12 +663,17 @@ mod init {
         order: CommitTimeOrder,
         cutoff_time: Option<SecondsSinceUnixEpoch>,
         queue: &mut CommitDateQueue,
+        cache: Option<&gix_commitgraph::Graph>,
         objects: &impl gix_object::Find,
         buf: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let commit_iter = objects.find_commit_iter(&commit_id, buf)?;
-        // `parse_commit_date()` (commit.c:128-194): an unreadable ident is date 0.
-        let time = commit_iter.walk_info()?.date;
+        // `get_reference()` takes a tip the commit-graph holds from there
+        // (object.c:339-343), so its object may be gone.
+        let time = match super::super::find(cache, objects, &commit_id, buf)? {
+            Either::CachedCommit(commit) => commit.committer_timestamp() as SecondsSinceUnixEpoch,
+            // `parse_commit_date()` (commit.c:128-194): an unreadable ident is date 0.
+            Either::CommitRefIter(commit) => commit.walk_info()?.date,
+        };
         let key = to_queue_key(time, order);
         match (cutoff_time, order) {
             (Some(cutoff_time), _) if time >= cutoff_time => queue.insert(key, commit_id),

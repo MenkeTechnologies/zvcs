@@ -1199,6 +1199,8 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
     // Annotated tag objects encountered while peeling seeds. `--objects` lists
     // them, named by the tag's own name field, ahead of any tree.
     let mut pending: Vec<Pending> = Vec::new();
+    // The object table `setup_revisions()` reads the operands through.
+    let mut operands = super::revarg::Operands::new(&repo);
     // git's `flags` in `setup_revisions`: `--not` XORs UNINTERESTING|BOTTOM onto
     // every revision named after it, and a leading `^` XORs it again.
     let mut negate = false;
@@ -1286,12 +1288,14 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
         // straight to `handle_revision_arg()`, whatever it starts with.
         if origin[i] == Origin::StdinAfterEndOfOptions {
             super::log::warn_operand(&repo, a, false);
-            if let Err(e) = seed_revision(&repo, a, negate, true, &mut seeds, &mut pending) {
+            operands.ignore_missing = ignore_missing;
+            operands.tolerant = exclude_promisor || !missing_action_is_error;
+            if let Err(e) = seed_operand(&repo, &mut operands, a, negate, true, &mut seeds, &mut pending) {
                 return Ok(fatal_text(&e));
             }
             note_parsed(&repo, a, &seeds[seeds_before..], &mut parsed_commits)?;
             rev_input_given = true;
-            if seeds[seeds_before..].iter().any(|s| s.uninteresting) {
+            if operands.take_excluded() || seeds[seeds_before..].iter().any(|s| s.uninteresting) {
                 no_walk = false;
             }
             i += 1;
@@ -1969,8 +1973,11 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
                     std::mem::take(&mut ref_excludes),
                     negate,
                 );
+                operands.ignore_missing = ignore_missing;
+                operands.tolerant = exclude_promisor || !missing_action_is_error;
                 if let Err(e) = seed_ref_set(
                     &repo,
+                    &mut operands,
                     &sel,
                     negate,
                     &hidden_refs,
@@ -2012,8 +2019,11 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
                     std::mem::take(&mut ref_excludes),
                     negate,
                 );
+                operands.ignore_missing = ignore_missing;
+                operands.tolerant = exclude_promisor || !missing_action_is_error;
                 if let Err(e) = seed_ref_set(
                     &repo,
+                    &mut operands,
                     &sel,
                     negate,
                     &hidden_refs,
@@ -2199,8 +2209,11 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
                 // stdin still warns, and does so at this position.
                 let from_stdin = origin[i] != Origin::Argv;
                 super::log::warn_operand(&repo, s, !from_stdin);
-                if let Err(e) = seed_revision(
+                operands.ignore_missing = ignore_missing;
+                operands.tolerant = exclude_promisor || !missing_action_is_error;
+                if let Err(e) = seed_operand(
                     &repo,
+                    &mut operands,
                     s,
                     negate,
                     seen_dashdash || from_stdin,
@@ -2340,7 +2353,8 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
         // bases of `<a>...<b>`, anything after `--not`, `--branches`/`--tags`/`--all`
         // while `--not` is in force — cancels a `--no-walk` seen before it. Both are
         // positional, so a `--no-walk` written afterwards turns walking off again.
-        if seeds[seeds_before..].iter().any(|s| s.uninteresting) {
+        // The object need not be a commit, or even be read later on.
+        if operands.take_excluded() || seeds[seeds_before..].iter().any(|s| s.uninteresting) {
             no_walk = false;
         }
         i += 1;
@@ -2683,6 +2697,10 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
     if missing_only && disk_usage {
         return Ok(fatal("options '--missing-only' and '--disk-usage' cannot be used together"));
     }
+    // `prepare_revision_walk()` starts with `handle_commit()` over the pending list.
+    if let Err(died) = operands.prepare() {
+        return Ok(died.exit());
+    }
     // `show_commit()` and `show_object()` return on `arg_missing_only` before
     // any output (builtin/rev-list.c:263-266, 406-407) — the same early return
     // `REV_LIST_QUIET` takes a few lines later, with `--count` and
@@ -2848,6 +2866,7 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
                         // for them is printed where the walk dies.
                         for id in commits.drain(at..) {
                             abort_lines.extend(walk_lines.remove(&id).unwrap_or_default());
+                            parents_of.remove(&id);
                         }
                         abort_lines.extend(lines);
                         abort = Some(found);
@@ -3438,9 +3457,10 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
     // `sort_in_topological_order()`. Everything below this point is
     // `get_revision()`'s work, applied per commit as the traversal streams them:
     // `--min-parents`/`--merges`, `--grep`, `--skip` and `--max-count` never
-    // reach the edge list, so the snapshot is taken here.
-    let edge_source: Vec<ObjectId> = match edge_hint {
-        true => commits.clone(),
+    // reach the edge list, so the snapshot is taken here: the parents of the listed
+    // commits, which are all the pass looks at. Under `-g` the list is empty.
+    let edge_source: Vec<ObjectId> = match (edge_hint || objects) && !walk_reflogs {
+        true => commits.iter().filter_map(|id| parents_of.get(id)).flatten().copied().collect(),
         false => Vec::new(),
     };
     // Under `-g` the reflog entries never reach `revs->pending` (revision.c:305-316,
@@ -3721,6 +3741,29 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
             simplified_display.into_iter().collect()
         } else {
             let survivors: HashSet<ObjectId> = commits.iter().copied().collect();
+            // A streamed walk rewrites each commit's parents as it shows it
+            // (revision.c:4479-4490), reading ahead of the walk.
+            if abort.is_some() {
+                let mut specs = super::log::PathspecMatcher::new(&repo, &pathspecs)?;
+                let mut diff = PathDiff { repo: &repo, specs: &mut specs, decorations: None, pathspec: true };
+                let walked = |id: &ObjectId| {
+                    let parents = parents_of.get(id)?;
+                    Some(match survivors.contains(id) {
+                        true => None,
+                        false => one_relevant_parent(parents, &parents_of, first_parent),
+                    })
+                };
+                for (at, id) in commits.iter().enumerate() {
+                    let parents = parents_of.get(id).map_or(&[][..], Vec::as_slice);
+                    if let Some(ahead) =
+                        super::log::rewrite_abort(&repo, parents, &walked, &mut diff, full_history, first_parent)?
+                    {
+                        abort = Some(ahead);
+                        commits.truncate(at);
+                        break;
+                    }
+                }
+            }
             commits
                 .iter()
                 .map(|id| {
@@ -3815,18 +3858,17 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
     };
 
     let mut out: Vec<u8> = Vec::new();
+    // What `mark_parents_uninteresting()` (revision.c:1043-1071) painted over the
+    // ancestry of every `^rev`.
+    let uninteresting = match edge_hint || objects {
+        true => uninteresting_ancestry(&repo, &hidden, exclude_first_parent_only),
+        false => HashSet::new(),
+    };
     // `mark_edges_uninteresting()` (list-objects.c:283-335) runs before
     // `traverse_commit_list()`, so every `-<id>` precedes the listing itself.
     if edge_hint && (!hidden.is_empty() || edge_aggressive) {
         // `mark_edge_parents_uninteresting()` (list-objects.c:244) tests the
-        // parent's UNINTERESTING flag, which `mark_parents_uninteresting()`
-        // (revision.c:1043-1071) has already painted over the *whole* ancestry of
-        // every `^rev` — not just the excluded tips. `parents_of` only holds the
-        // commits the walk yielded, so the closure is recomputed from the odb;
-        // `--exclude-first-parent-only` is the one case where that painting stops
-        // at each excluded commit's first parent.
-        let uninteresting =
-            super::log::ancestor_closure_opt(&repo, &hidden, exclude_first_parent_only)?;
+        // parent's UNINTERESTING flag.
         let mut edges: Vec<ObjectId> = Vec::new();
         // `parent->object.flags |= SHOWN` before `show_edge(parent)`, and every
         // later pass re-checks that flag, so an edge is printed once.
@@ -3834,11 +3876,9 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
         // `limit_list()` drops every UNINTERESTING commit from `revs->commits`
         // (revision.c:1473-1479), so the first arm of the non-sparse loop is dead
         // for a limited walk and only the parent arm can fire here.
-        for id in &edge_source {
-            for parent in parents_of.get(id).into_iter().flatten() {
-                if uninteresting.contains(parent) && seen_edge.insert(*parent) {
-                    edges.push(*parent);
-                }
+        for parent in &edge_source {
+            if uninteresting.contains(parent) && seen_edge.insert(*parent) {
+                edges.push(*parent);
             }
         }
         // ```c
@@ -3878,8 +3918,6 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
     let mut count_same = 0usize;
     let mut disk_total: u64 = 0;
 
-    // Objects reachable from an excluded (`^rev`) commit are pre-marked as seen
-    // so they never appear, which is how git keeps `a..b --objects` to b's data.
     let object_specs = if pathspecs.is_empty() {
         None
     } else {
@@ -3900,15 +3938,33 @@ pub fn rev_list(args: &[String]) -> Result<ExitCode> {
         true => promisor_pack_objects(&repo),
         false => HashSet::new(),
     };
-    // `mark_edges_uninteresting()` (`list-objects.c:283-321`) walks `revs->commits`
-    // — the list `prepare_revision_walk()` left behind — and marks the trees of
-    // the uninteresting commits *in it*. An exclusion that leaves nothing to walk
-    // leaves that list empty, so nothing is marked and a tree named on the
-    // command line survives: stock `git rev-list --objects ^main main` prints
-    // nothing while `git rev-list --objects ^main main^{tree}` prints the whole
-    // tree.
-    if objects && !hidden.is_empty() && !commits.is_empty() {
-        mark_hidden_objects(&repo, &hidden, first_parent, &mut seen)?;
+    // `mark_edges_uninteresting()` (`list-objects.c:283-335`) walks `revs->commits`
+    // — the list `prepare_revision_walk()` left behind — and marks the trees of the
+    // uninteresting parents of the commits in it, and no others: a blob an older
+    // excluded commit held and the range brings back is listed. An exclusion that
+    // leaves nothing to walk leaves that list empty, so nothing is marked and a tree
+    // named on the command line survives: stock `git rev-list --objects ^main main`
+    // prints nothing while `git rev-list --objects ^main main^{tree}` prints the
+    // whole tree. Only `--no-walk` leaves uninteresting commits in the list, whose
+    // own trees are marked; the aggressive pass marks those of the excluded
+    // operands.
+    if objects && !hidden.is_empty() {
+        let own = match no_walk {
+            true => hidden.clone(),
+            false => Vec::new(),
+        };
+        let operands = seeds.iter().filter(|seed| edge_aggressive && seed.cmdline_commit).map(|seed| seed.id);
+        let edges: HashSet<ObjectId> = own
+            .into_iter()
+            .chain(operands)
+            .chain(edge_source)
+            .filter(|id| uninteresting.contains(id))
+            .collect();
+        for id in edges {
+            if let Some(tree) = commit_tree(&repo, id) {
+                mark_tree_seen(&repo, tree, &mut seen);
+            }
+        }
     }
     let mut trav = Traversal {
         repo: &repo,
@@ -4763,6 +4819,7 @@ fn add_cache_tree(
 
 fn seed_ref_set(
     repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
     sel: &super::log::RefSelection,
     negate: bool,
     hidden: &[String],
@@ -4806,6 +4863,15 @@ fn seed_ref_set(
         // id (revision.c:389-400). `path` is the name the iterator reported — the
         // full ref for `--all`, the trimmed one for `--branches`/`--tags`/
         // `--remotes`, which is `sel.selects()`'s answer here.
+        match operands.one_ref(name, target, negate) {
+            Err(died) => return Err(format!("fatal: {}\n", died.0)),
+            Ok(super::revarg::Answer::Pended(pends)) => {
+                reflog_for_walk(reflog.as_deref_mut(), name, pends.iter().any(|p| p.commit == Some(p.id)), negate)?;
+                seed_pends(repo, pends, seeds, pending);
+                continue;
+            }
+            Ok(_) => {}
+        }
         if repo.find_object(target).is_err() {
             return Err(format!("fatal: bad object {name}\n"));
         }
@@ -4826,6 +4892,16 @@ fn seed_ref_set(
     // exclusion pattern never removes it.
     if sel.head && !sel.excluded("HEAD") && !ref_is_hidden("HEAD", hidden) {
         if let Ok(head) = repo.head_id() {
+            match operands.one_ref("HEAD", head.detach(), negate) {
+                Err(died) => return Err(format!("fatal: {}\n", died.0)),
+                Ok(super::revarg::Answer::Pended(pends)) => {
+                    let is_commit = pends.iter().any(|p| p.commit == Some(p.id));
+                    reflog_for_walk(reflog.as_deref_mut(), "HEAD", is_commit, negate)?;
+                    seed_pends(repo, pends, seeds, pending);
+                    return Ok(());
+                }
+                Ok(_) => {}
+            }
             let cmdline_commit = names_a_commit(repo, head.detach());
             reflog_for_walk(reflog.as_deref_mut(), "HEAD", cmdline_commit, negate)?;
             if let Some(id) = peel_recording_tags(repo, head.detach(), negate, pending) {
@@ -4885,10 +4961,68 @@ pub(super) fn stdin_revision_error(
     negate: bool,
     ignore_missing: bool,
 ) -> Option<String> {
+    // What a failed read or a tree or blob endpoint decides is the caller's pass
+    // over the operands to report.
+    use super::revarg::{Answer, Flags, Operands};
+    let flags = Flags { not: negate, cant_be_filename: true, committish: false };
+    let mut table = Operands::new(repo);
+    table.ignore_missing = ignore_missing;
+    table.silent = true;
+    let (answer, _) = gix::odb::store::capture_errors(|| table.revision_arg(line, flags));
+    if !matches!(answer, Ok(Answer::Sound)) {
+        return None;
+    }
     let text = seed_revision(repo, line, negate, true, &mut Vec::new(), &mut Vec::new()).err()?;
     match ignore_missing && text == unresolvable_in(repo, line, true) {
         true => None,
         false => Some(text),
+    }
+}
+
+/// [`seed_revision`] once the object table has read the operand: what only a
+/// failed read or a tree or blob endpoint decides is settled by
+/// [`super::revarg::Operands::revision_arg`], and everything else resolves here.
+fn seed_operand(
+    repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
+    spec: &str,
+    negate: bool,
+    cant_be_filename: bool,
+    seeds: &mut Vec<Seed>,
+    pending: &mut Vec<Pending>,
+) -> Result<(), String> {
+    use super::revarg::{Answer, Flags};
+    let flags = Flags { not: negate, cant_be_filename, committish: false };
+    match operands.revision_arg(spec, flags) {
+        Err(died) => Err(format!("fatal: {}\n", died.0)),
+        Ok(Answer::Unresolved) => Err(unresolvable_in(repo, spec, cant_be_filename)),
+        Ok(Answer::Sound) => seed_revision(repo, spec, negate, cant_be_filename, seeds, pending),
+        Ok(Answer::Pended(pends)) => {
+            seed_pends(repo, pends, seeds, pending);
+            Ok(())
+        }
+    }
+}
+
+/// Seeds for what [`super::revarg::Answer::Pended`] already resolved.
+fn seed_pends(
+    repo: &gix::Repository,
+    pends: Vec<super::revarg::Pend>,
+    seeds: &mut Vec<Seed>,
+    pending: &mut Vec<Pending>,
+) {
+    for pend in pends {
+        // The tags it peels through are pended for `--objects`.
+        let path = operand_path(repo, &pend.name);
+        peel_recording_tags_at(repo, pend.id, &path, pend.uninteresting, pending);
+        let Some(id) = pend.commit else { continue };
+        seeds.push(Seed {
+            id,
+            uninteresting: pend.uninteresting,
+            symmetric_left: pend.left,
+            bottom: pend.uninteresting,
+            cmdline_commit: id == pend.id,
+        });
     }
 }
 
@@ -5568,7 +5702,15 @@ fn author_date(repo: &gix::Repository, id: ObjectId) -> i64 {
 /// The commit's parent ids, empty when the object cannot be read.
 pub(crate) fn commit_parents(repo: &gix::Repository, id: ObjectId) -> Vec<ObjectId> {
     let Ok(object) = repo.find_object(id) else {
-        return Vec::new();
+        // `repo_parse_commit_gently()` asks the commit-graph first (commit.c:611).
+        let graph = repo.commit_graph_if_enabled().ok().flatten();
+        return graph
+            .as_ref()
+            .and_then(|graph| {
+                let parents = graph.commit_by_id(id)?.iter_parents();
+                parents.map(|at| Some(graph.id_at(at.ok()?).to_owned())).collect()
+            })
+            .unwrap_or_default();
     };
     if object.kind != gix::object::Kind::Commit {
         return Vec::new();
@@ -5640,6 +5782,26 @@ pub(super) fn limit_to_ancestry(
         .collect()
 }
 
+/// `one_relevant_parent()`: the first parent when there is only one (or under
+/// `--first-parent`), otherwise the sole relevant parent, if there is exactly one.
+///
+/// `relevant_commit()`: a parent outside the walk is UNINTERESTING, and only a
+/// BOTTOM one of those counts as relevant — which a rewritten chain never is.
+fn one_relevant_parent(
+    parents: &[ObjectId],
+    parents_of: &HashMap<ObjectId, Vec<ObjectId>>,
+    first_parent: bool,
+) -> Option<ObjectId> {
+    if first_parent || parents.len() == 1 {
+        return parents.first().copied();
+    }
+    let mut relevant = parents.iter().filter(|p| parents_of.contains_key(*p));
+    match (relevant.next(), relevant.next()) {
+        (Some(sole), None) => Some(*sole),
+        _ => None,
+    }
+}
+
 /// git's `rewrite_parents` over `rewrite_one`, then `remove_duplicate_parents`.
 ///
 /// Under a path limit a parent that is TREESAME — here, one the walk visited but
@@ -5653,30 +5815,6 @@ fn rewrite_parents(
     parents_of: &HashMap<ObjectId, Vec<ObjectId>>,
     first_parent: bool,
 ) -> Vec<ObjectId> {
-    // `relevant_commit`: a parent outside the walk is UNINTERESTING, and only a
-    // BOTTOM one of those counts as relevant — which a rewritten chain never is.
-    let relevant = |c: &ObjectId| parents_of.contains_key(c);
-    // `one_relevant_parent`: the first parent when there is only one (or under
-    // `--first-parent`), otherwise the sole relevant parent, if there is exactly
-    // one.
-    let one_relevant = |parents: &[ObjectId]| -> Option<ObjectId> {
-        if parents.is_empty() {
-            return None;
-        }
-        if first_parent || parents.len() == 1 {
-            return Some(parents[0]);
-        }
-        let mut sole = None;
-        for p in parents {
-            if relevant(p) {
-                if sole.is_some() {
-                    return None;
-                }
-                sole = Some(*p);
-            }
-        }
-        sole
-    };
 
     let mut out: Vec<ObjectId> = Vec::new();
     for start in parents_of.get(id).into_iter().flatten() {
@@ -5693,7 +5831,7 @@ fn rewrite_parents(
             if parents.is_empty() {
                 break None;
             }
-            match one_relevant(parents) {
+            match one_relevant_parent(parents, parents_of, first_parent) {
                 Some(next) => p = next,
                 None => break Some(p),
             }
@@ -6050,27 +6188,20 @@ pub(crate) fn topo_sort(
     out
 }
 
-/// git's `mark_edges_uninteresting`: record everything an excluded (`^rev`)
-/// commit reaches as already-emitted, so `--objects` on `a..b` lists only b's
-/// new data.
-fn mark_hidden_objects(
-    repo: &gix::Repository,
-    hidden: &[ObjectId],
-    first_parent: bool,
-    seen: &mut HashSet<ObjectId>,
-) -> Result<()> {
-    let mut platform = repo
-        .rev_walk(hidden.to_vec())
-        .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst));
-    if first_parent {
-        platform = platform.first_parent_only();
-    }
-    for info in platform.all()? {
-        if let Some(tree) = commit_tree(repo, info?.id) {
-            mark_tree_seen(repo, tree, seen);
+/// The commits an exclusion paints UNINTERESTING: `hidden` and everything behind
+/// it, or behind first parents alone under `--exclude-first-parent-only`. What the
+/// walk could not parse it has reported already, and nothing lies behind it
+/// (revision.c:1155-1159).
+fn uninteresting_ancestry(repo: &gix::Repository, hidden: &[ObjectId], first_only: bool) -> HashSet<ObjectId> {
+    let mut painted = HashSet::new();
+    let mut queue = hidden.to_vec();
+    while let Some(id) = queue.pop() {
+        if painted.insert(id) {
+            let (parents, _) = gix::odb::store::capture_errors(|| commit_parents(repo, id));
+            queue.extend(parents.into_iter().take(if first_only { 1 } else { usize::MAX }));
         }
     }
-    Ok(())
+    painted
 }
 
 /// The root tree of one commit, walked the way `do_traverse()` pends it
@@ -6311,7 +6442,9 @@ fn process_tree_contents(
 /// The tree a commit points at, or `None` if the object is missing or is not a
 /// commit. Never panics: gix's `into_commit` would, and a panic reads as a crash.
 fn commit_tree(repo: &gix::Repository, id: ObjectId) -> Option<ObjectId> {
-    let object = repo.find_object(id).ok()?;
+    let Ok(object) = repo.find_object(id) else {
+        return super::log::graph_only_tree(repo, id);
+    };
     if object.kind != gix::object::Kind::Commit {
         return None;
     }

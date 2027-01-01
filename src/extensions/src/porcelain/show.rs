@@ -391,6 +391,10 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // `unsorted_input` never reaches `cmd_show`'s own loop, which is why
     // `--no-walk=sorted` and `--no-walk=unsorted` are indistinguishable here.
     let mut no_walk = true;
+    // How many revision arguments stood ahead of the last `--no-walk`.
+    let mut no_walk_from = 0;
+    // `revs->ignore_missing` (revision.c:2714).
+    let mut ignore_missing = false;
     // The first option this port does not parse itself. `cmd_show()` hands a walk to
     // `cmd_log_walk()` (builtin/log.c:696-701), so once a range has cleared `no_walk`
     // the whole command line goes to `git log`'s parser under `Flavor::Show`, which
@@ -495,7 +499,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 pathspecs.push(s.as_bytes().to_vec());
                 continue;
             }
-            if super::log::argument_excludes(s, negate_revs) {
+            if super::log::argument_surely_excludes(s, negate_revs) {
                 no_walk = false;
             }
             specs.push(s);
@@ -686,6 +690,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
             "-z" => z = true,
             "--stdin" => read_stdin = true,
             "--not" => negate_revs = !negate_revs,
+            "--ignore-missing" => ignore_missing = true,
             "--numstat" => formats.numstat = true,
             "--shortstat" => formats.shortstat = true,
             "--summary" => formats.summary = true,
@@ -1131,6 +1136,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                     }
                 } else if s == "--no-walk" {
                     no_walk = true;
+                    no_walk_from = specs.len();
                 } else if let Some(v) = s.strip_prefix("--no-walk=") {
                     if v != "sorted" && v != "unsorted" {
                         eprintln!("error: invalid argument to --no-walk");
@@ -1138,6 +1144,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                         return Ok(ExitCode::from(128));
                     }
                     no_walk = true;
+                    no_walk_from = specs.len();
                 } else if s == "--do-walk" {
                     no_walk = false;
                 } else if s == "--log-size" {
@@ -1308,7 +1315,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                         pathspecs.push(s.as_bytes().to_vec());
                         continue;
                     }
-                    if super::log::argument_excludes(s, negate_revs) {
+                    if super::log::argument_surely_excludes(s, negate_revs) {
                         no_walk = false;
                     }
                     specs.push(s);
@@ -1423,7 +1430,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // between argv and stdin specs is remembered for the warning below.
     let mut argv_specs = specs.len();
     for line in stdin_text.lines().filter(|l| !l.is_empty()) {
-        if super::log::argument_excludes(line, negate_revs) {
+        if super::log::argument_surely_excludes(line, negate_revs) {
             no_walk = false;
         }
         specs.push(line);
@@ -1692,8 +1699,9 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                              walk_tip_sources: &mut Vec<String>,
                              walk_hidden: &mut Vec<ObjectId>,
                              plain: &mut Vec<(String, ObjectId)>,
-                             no_walk: &mut bool|
-     -> Result<()> {
+                             no_walk: &mut bool,
+                             operands: &mut super::revarg::Operands|
+     -> Result<Option<super::revarg::Died>> {
         for sel in ref_selections.iter().filter(|s| s.at == at) {
             // `handle_one_ref()` (revision.c:1625-1637) pends `get_reference()`'s
             // object — the one the ref *names*, with no peeling at all — while a
@@ -1716,13 +1724,22 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 let Ok(reference) = reference else { continue };
                 let full = reference.name().as_bstr().to_string();
                 let Some(name) = sel.selects(&full) else { continue };
+                let recorded = reference.target().try_id().map(ToOwned::to_owned);
+                if let Some(id) = recorded {
+                    match operands.one_ref(name, id, sel.negated) {
+                        Err(died) => return Ok(Some(died)),
+                        Ok(super::revarg::Answer::Pended(pends)) => {
+                            for p in pends {
+                                pend(p.id, p.commit.unwrap_or(p.id), name);
+                            }
+                            continue;
+                        }
+                        Ok(_) => {}
+                    }
+                }
                 let direct = reference.target().id().to_owned();
                 let Ok(id) = reference.into_fully_peeled_id() else { continue };
-                let oid = id.detach();
-                if !repo.find_object(oid).is_ok_and(|o| o.kind == Kind::Commit) {
-                    continue;
-                }
-                pend(direct, oid, name);
+                pend(direct, id.detach(), name);
             }
             if sel.head && !sel.excluded("HEAD") {
                 if let Some(id) = repo.head().ok().and_then(|mut h| h.try_peel_to_id().ok().flatten())
@@ -1731,21 +1748,61 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     };
+    // The object table `setup_revisions()` reads the operands through.
+    let mut operands = super::revarg::Operands::new(&repo);
+    operands.ignore_missing = ignore_missing;
+    operands.always = ignore_missing;
+    // The excluded commits each argument added, as the range of `walk_hidden` it
+    // took: `add_pending_object_with_path()` clears `revs->no_walk` for an
+    // UNINTERESTING object (revision.c:303-304), which the scan above cannot tell
+    // from `A...B` or `<rev>^!` alone.
+    let mut hidden_by: Vec<usize> = Vec::with_capacity(specs.len());
+    let mut hidden_from_refs = 0;
     for (at, (spec, negated)) in specs.iter().zip(spec_negated.iter().copied()).enumerate() {
-        push_ref_tips(
+        let before_refs = walk_hidden.len();
+        if let Some(died) = push_ref_tips(
             at,
             &mut walk_tips,
             &mut walk_tip_sources,
             &mut walk_hidden,
             &mut plain,
             &mut no_walk,
-        )?;
+            &mut operands,
+        )? {
+            return Ok(died.exit());
+        }
+        hidden_from_refs += walk_hidden.len() - before_refs;
+        hidden_by.push(walk_hidden.len() - hidden_from_refs);
         // Both of `get_oid_basic()`'s warnings, once per endpoint, with the
         // short-circuit `handle_dotdot_1()`'s `||` gives a range. The ambiguity
         // half is skipped for what `--stdin` supplied.
         super::log::warn_operand(&repo, spec, at < argv_specs);
+        // Under `-g` a commit names its reflog rather than being pended, below.
+        if !reflog_from.is_some_and(|(g, _)| at >= g) {
+            let gated = seen_dashdash || at >= argv_specs;
+            let flags = super::revarg::Flags { not: negated, cant_be_filename: gated, committish: false };
+            match operands.revision_arg(spec, flags) {
+                Err(died) => return Ok(died.exit()),
+                Ok(super::revarg::Answer::Unresolved) => return Ok(bad_revision(&repo, spec, gated)),
+                Ok(super::revarg::Answer::Pended(pends)) => {
+                    parsed_commits.extend(operands.parsed_commits());
+                    for pend in pends {
+                        plain.push((pend.name.clone(), pend.id));
+                        symmetric_left |= pend.left;
+                        if pend.uninteresting {
+                            walk_hidden.extend(pend.commit);
+                        } else {
+                            walk_tips.push(pend.commit.unwrap_or(pend.id));
+                            walk_tip_sources.push(pend.name);
+                        }
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
         // The `~<n>`/`^<n>` chains a token navigates are how far
         // `mark_parents_uninteresting()` can reach while `no_walk` stands.
         for endpoint in spec.trim_start_matches('^').split("..") {
@@ -2041,16 +2098,18 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 // computes as `theirs ours --not $(merge-base theirs ours)`. Under
                 // `--not` the endpoints take the excluded flags and the merge bases
                 // the positive ones: the same three objects with their sides swapped.
-                let bases: Vec<ObjectId> = repo
-                    .merge_bases_many(theirs, &[ours])?
-                    .iter()
-                    .map(|c| c.detach())
-                    .collect();
+                // `handle_dotdot_1()` takes the bases of the commits the endpoints
+                // peel to (revision.c:2089-2108).
+                let peel = |id| crate::objname::walk_pending(&repo, id).unwrap_or(id);
+                let (theirs_commit, ours_commit) = (peel(theirs), peel(ours));
+                let Some(bases) = operands.merge_bases(theirs_commit, ours_commit) else {
+                    return Ok(bad_revision(&repo, spec, seen_dashdash || at >= argv_specs));
+                };
                 // `get_merge_bases()` parses what its paint reaches, and those are
                 // the parent lists `mark_parents_uninteresting()` can follow. With a
                 // commit-graph the paint is not modelled; the bases' whole ancestry
                 // stands in for it.
-                match super::log::merge_base_parsed(&repo, theirs, &[ours]) {
+                match super::log::merge_base_parsed(&repo, theirs_commit, &[ours_commit]) {
                     Some(painted) => parsed_commits.extend(painted),
                     None => parsed_commits.extend(super::log::ancestor_closure(&repo, &bases)?),
                 }
@@ -2111,15 +2170,22 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
             }
         }
     }
+    hidden_by.push(walk_hidden.len() - hidden_from_refs);
+    if hidden_by.last() > hidden_by.get(no_walk_from) {
+        no_walk = false;
+    }
     // Ref selections written after the last revision argument.
-    push_ref_tips(
+    if let Some(died) = push_ref_tips(
         specs.len(),
         &mut walk_tips,
         &mut walk_tip_sources,
         &mut walk_hidden,
         &mut plain,
         &mut no_walk,
-    )?;
+        &mut operands,
+    )? {
+        return Ok(died.exit());
+    }
     // Any `^<rev>` clears `revs->no_walk` (`add_pending_object_with_path`), so `cmd_show` hands
     // the whole pending list to `cmd_log_walk` instead of printing the objects one by one. Both
     // gates that list then passes — `check_single_commit`'s `deref_tag` and `handle_commit`'s tag
@@ -2165,6 +2231,10 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
         bail!("unsupported option --graph");
     }
     if needs_walk {
+        // `prepare_revision_walk()` starts with `handle_commit()` over the pending list.
+        if let Err(died) = operands.prepare() {
+            return Ok(died.exit());
+        }
         for id in walk_tips.iter_mut().chain(walk_hidden.iter_mut()) {
             if let Some(peeled) = repo
                 .find_object(*id)
@@ -2184,7 +2254,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
         let mut tips = Vec::with_capacity(walk_tips.len());
         let mut sources = Vec::with_capacity(walk_tip_sources.len());
         for (tip, source) in walk_tips.drain(..).zip(walk_tip_sources.drain(..)) {
-            if repo.find_object(tip).is_ok_and(|o| o.kind == Kind::Commit) {
+            if operands.is_commit(tip) || repo.find_object(tip).is_ok_and(|o| o.kind == Kind::Commit) {
                 tips.push(tip);
                 sources.push(source);
             }
@@ -2197,6 +2267,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // tips and parents entered it. Sharing `git log`'s walk is what keeps
     // `git show <range>` from ordering a merge's two lanes differently from
     // `git log <range>` — gitoxide's default `Sorting::BreadthFirst` did.
+    let mut walk_abort = None;
     let walked = if needs_walk && reflog_from.is_some() {
         // `get_revision_1()` takes nothing but reflog entries (revision.c:4386-4388);
         // a commit excluded before `-g` hides what it reaches.
@@ -2232,11 +2303,17 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
         let generation_numbers = repo.commit_graph().ok().is_some_and(|g| {
             g.num_commits() > 0 && g.commit_at(gix::commitgraph::Position(0)).generation() != 0
         });
+        let topo = order != super::log::Order::Default;
+        let limited = match topo {
+            true => !generation_numbers,
+            false => !walk_hidden.is_empty(),
+        };
+        let mut abort = None;
         let hidden = if walk_hidden.is_empty() {
             std::collections::HashSet::new()
-        } else if order == super::log::Order::Default || !generation_numbers {
+        } else if limited {
             let tips: Vec<(ObjectId, bool)> = walk_tips.iter().map(|id| (*id, false)).collect();
-            super::log::limit_list_paint(
+            let paint = super::log::limit_list_paint(
                 &repo,
                 &super::log::LimitInput {
                     tips: &tips,
@@ -2246,12 +2323,13 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                     exclude_first_parent_only: false,
                     ages: &counts.ages(),
                 },
-            )
-            .uninteresting
+            );
+            abort = paint.abort;
+            paint.uninteresting
         } else {
             super::log::ancestor_closure(&repo, &walk_hidden)?
         };
-        let nodes = super::log::walk(
+        let (nodes, stopped) = super::log::walk_reporting(
             &repo,
             &walk_tips,
             &walk_tip_sources,
@@ -2259,7 +2337,19 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
             &hidden,
             None,
             None,
+            None,
         )?;
+        if let Some(abort) = abort.or(stopped) {
+            if limited {
+                // `limit_list()` failed inside `prepare_revision_walk()`, or in
+                // `try_to_simplify_commit()` ahead of it (revision.c:1034-1037).
+                return Ok(match pathspecs.is_empty() {
+                    true => abort.die_setup(),
+                    false => abort.die_simplify(),
+                });
+            }
+            walk_abort = Some(abort);
+        }
         if order == super::log::Order::Default {
             nodes
         } else {
@@ -2398,6 +2488,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
         false => pathspecs.clone(),
     };
     let disp = DisplayOpts {
+        operands: std::cell::RefCell::new(operands),
         shown_dashes: std::cell::Cell::new(false),
         reflog: std::cell::RefCell::new(None),
         reflog_walk: reflog_from.is_some(),
@@ -2570,11 +2661,19 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
         } else {
             nodes.drain(..counts.skip.min(nodes.len()));
             if let Some(n) = max_count {
+                if nodes.len() >= n {
+                    // The walk was never asked for the commit it cannot hand out.
+                    walk_abort = None;
+                }
                 nodes.truncate(n);
             }
         }
         if reverse {
             nodes.reverse();
+            // `--reverse` collects the whole walk before it prints any of it.
+            if let Some(abort) = walk_abort.take() {
+                return Ok(abort.die_traverse());
+            }
         }
         for node in &nodes {
             let id = node.id;
@@ -2585,7 +2684,20 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 shown.clear();
             }
             *disp.reflog.borrow_mut() = node.reflog.clone();
-            show_one(&repo, &mut out, &id.to_string(), id, &pretty, selection, &diff_pathspecs, &disp, &pickaxe, &mut shown, source_mode.then_some(node.source.as_str()), &mut shown_one, None)?;
+            let shown_this = show_one(&repo, &mut out, &id.to_string(), id, &pretty, selection, &diff_pathspecs, &disp, &pickaxe, &mut shown, source_mode.then_some(node.source.as_str()), &mut shown_one, None);
+            if let Err(e) = shown_this {
+                if e.downcast_ref::<crate::fatal::Fatal>().is_some() {
+                    write_shown(out, &line_prefix, &no_prefix.borrow());
+                }
+                return Err(e);
+            }
+        }
+        if let Some(abort) = walk_abort {
+            write_shown(out, &line_prefix, &no_prefix.borrow());
+            return Ok(match pathspecs.is_empty() {
+                true => abort.die_traverse(),
+                false => abort.die_simplify(),
+            });
         }
     } else {
         // `cmd_show` reuses one `rev_info` across its pending loop, and the first
@@ -2630,6 +2742,12 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
         // never spends one.
         let mut skip_left = counts.skip;
         for (spec, id) in &plain {
+            // `cmd_log_walk()` starts with `handle_commit()` parsing it.
+            let parsed = disp.operands.borrow_mut().parse_pended(*id, spec);
+            if let Err(died) = parsed {
+                write_shown(out, &line_prefix, &no_prefix.borrow());
+                return Ok(died.exit());
+            }
             let is_commit = repo.find_object(*id).is_ok_and(|o| o.kind == Kind::Commit);
             // Under `-g` the one-entry walk `cmd_show` runs for a pending commit
             // hands out reflog entries only, and there are none: it prints
@@ -2680,9 +2798,11 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 // git writes each object as `cmd_show()` reaches it, so a `die()`
                 // partway through the list — `regcomp_or_die()` on the first commit
                 // diffed, say — leaves the objects before it already printed.
-                let done = apply_line_prefix_except(out, &line_prefix, &no_prefix.borrow());
-                let mut stdout = std::io::stdout().lock();
-                let _ = stdout.write_all(&done).and_then(|()| stdout.flush());
+                write_shown(out, &line_prefix, &no_prefix.borrow());
+                // `ret = error(…)` ends the loop and is `cmd_show()`'s return value.
+                if e.downcast_ref::<UnreadableTagged>().is_some() {
+                    return Ok(ExitCode::from(255));
+                }
                 return Err(e);
             }
         }
@@ -3011,6 +3131,8 @@ struct RenameWarnState {
 }
 
 struct DisplayOpts<'a> {
+    /// The object table the operands were read through, for what a tag names.
+    operands: std::cell::RefCell<super::revarg::Operands>,
     /// `opt->shown_dashes`, which `cmd_show()`'s shared `rev_info` carries from one
     /// record to the next: raised by a mail format's notes fence
     /// (`next_commentary_block()`, log-tree.c:685-693) and lowered only by
@@ -3214,6 +3336,25 @@ fn line_patch_died(
     shown
 }
 
+/// The records `cmd_show()` had printed when it died.
+fn write_shown(out: Vec<u8>, line_prefix: &[u8], no_prefix: &[(usize, usize)]) {
+    let done = apply_line_prefix_except(out, line_prefix, no_prefix);
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&done).and_then(|()| stdout.flush());
+}
+
+/// A tag's object that `parse_object()` could not read, already reported.
+#[derive(Debug)]
+struct UnreadableTagged;
+
+impl std::fmt::Display for UnreadableTagged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not read object")
+    }
+}
+
+impl std::error::Error for UnreadableTagged {}
+
 fn show_one(
     repo: &gix::Repository,
     out: &mut Vec<u8>,
@@ -3231,7 +3372,16 @@ fn show_one(
     // section with the tracked file pairs, clipped to their ranges.
     line_log_pairs: Option<&[(line_log::Pair, Vec<line_log::Range>)]>,
 ) -> Result<()> {
-    let mut obj = repo.find_object(id)?;
+    let (object, _) = gix::odb::store::capture_errors(|| repo.find_object(id).map(|obj| obj.detach()));
+    let mut obj = match object {
+        Ok(obj) => obj.attach(repo),
+        // A commit only the commit-graph has: `show_log()` writes what it takes from
+        // the id before it needs the buffer.
+        Err(_) => {
+            out.extend(super::log::show_log_head(repo, id, pretty, disp.abbrev_commit));
+            super::log::commit_buffer(repo, id)?.detach().attach(repo)
+        }
+    };
     // `cmd_show()` writes a blob, a tree and a tag's own lines straight to stdout
     // (`stream_blob_to_fd()`, `fprintf()`, `show_tag_object()`'s `fwrite()`,
     // builtin/log.c:614-639, 708-743), so `--line-prefix` — which only
@@ -3285,7 +3435,16 @@ fn show_one(
             Kind::Tag => {
                 let target = show_tag(out, &obj, pretty, disp, shown_one)?;
                 exempt(start, out);
-                obj = repo.find_object(target)?;
+                // `parse_object()` on what it names (builtin/log.c:722-725).
+                let parsed = disp.operands.borrow_mut().parse_object(target, false, false);
+                match parsed {
+                    Err(died) => return Err(crate::fatal::die(died.0)),
+                    Ok(false) => {
+                        eprintln!("error: could not read object {target}");
+                        return Err(UnreadableTagged.into());
+                    }
+                    Ok(true) => obj = repo.find_object(target)?,
+                }
             }
         }
     }
@@ -3992,6 +4151,7 @@ fn show_commit_record(
         Some(Remerge::Diff { tree, .. }) => Some(*tree),
         _ => from.or_else(|| parents.first().map(|p| p.detach())),
     };
+    let against = against.map(|id| super::log::graph_only_tree(repo, id).unwrap_or(id));
     // `res.path_messages` for this record, empty for every non-remerge one.
     let remerge_headers: &[(Vec<u8>, Vec<String>)] = match remerge {
         Some(Remerge::Diff { headers, .. }) => headers,

@@ -705,6 +705,7 @@ mod for_each_repo;
 mod format_patch;
 mod format_rev;
 mod fsck;
+pub(crate) mod revarg;
 mod fsck_objects;
 mod pack_check;
 #[allow(non_snake_case)] // maps to git's `fsmonitor--daemon` subcommand

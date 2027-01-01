@@ -11,6 +11,8 @@ use gix_object::FindExt;
 use gix_worktree::Stack;
 use io_close::Close;
 
+use crate::checkout::WriteStep;
+
 pub struct Context<'a, Find> {
     pub objects: &'a mut Find,
     pub path_cache: &'a mut Stack,
@@ -71,6 +73,7 @@ pub fn checkout<'entry, Find>(
         destination_is_initially_empty,
         overwrite_existing,
         filter_process_delay,
+        keep_going_on_write_error,
         ..
     }: crate::checkout::chunk::Options,
 ) -> Result<Outcome<'entry>, crate::checkout::Error>
@@ -82,6 +85,34 @@ where
     })?;
     let path_cache = path_cache.at_path(dest_relative.as_ref(), Some(entry.mode), &*objects)?;
     let dest = path_cache.path();
+
+    // A failure that only says another entry or thread took the path stays what it was: the
+    // caller sorts collisions out.
+    let write_error = |step: WriteStep| {
+        move |source: std::io::Error| match keep_going_on_write_error && !gix_fs::symlink::is_collision_error(&source) {
+            true => crate::checkout::Error::Write {
+                source,
+                step,
+                path: entry_path.to_owned(),
+            },
+            false => crate::checkout::Error::Io(source),
+        }
+    };
+    let unlink_old = |dest: &Path| -> Result<(), crate::checkout::Error> {
+        if !keep_going_on_write_error {
+            return Ok(());
+        }
+        match std::fs::symlink_metadata(dest) {
+            Ok(meta) => try_unlink_path_recursively(dest, &meta).map_err(write_error(WriteStep::UnlinkOld)),
+            Err(_) => Ok(()),
+        }
+    };
+    let mode = entry.mode;
+    let create_file = |dest: &Path| -> Result<(std::fs::File, bool), crate::checkout::Error> {
+        unlink_old(dest)?;
+        open_file(dest, destination_is_initially_empty, overwrite_existing, executable_bit, mode)
+            .map_err(write_error(WriteStep::CreateFile))
+    };
 
     let object_size = match entry.mode {
         gix_index::entry::Mode::FILE | gix_index::entry::Mode::FILE_EXECUTABLE => {
@@ -115,24 +146,12 @@ where
             };
             let (num_bytes, file, set_executable_after_creation) = match filtered {
                 ToWorktreeOutcome::Unchanged(buf) | ToWorktreeOutcome::Buffer(buf) => {
-                    let (mut file, flag) = open_file(
-                        dest,
-                        destination_is_initially_empty,
-                        overwrite_existing,
-                        executable_bit,
-                        entry.mode,
-                    )?;
+                    let (mut file, flag) = create_file(dest)?;
                     file.write_all(buf)?;
                     (buf.len(), file, flag)
                 }
                 ToWorktreeOutcome::Process(MaybeDelayed::Immediate(mut filtered)) => {
-                    let (mut file, flag) = open_file(
-                        dest,
-                        destination_is_initially_empty,
-                        overwrite_existing,
-                        executable_bit,
-                        entry.mode,
-                    )?;
+                    let (mut file, flag) = create_file(dest)?;
                     let num_bytes = std::io::copy(&mut filtered, &mut file)? as usize;
                     (num_bytes, file, flag)
                 }
@@ -169,9 +188,11 @@ where
                     symlink_destination = gix_path::to_native_path_on_windows(gix_path::into_bstr(symlink_destination))
                 }
 
+                unlink_old(dest)?;
                 try_op_or_unlink(dest, overwrite_existing, |p| {
                     gix_fs::symlink::create(symlink_destination.as_ref(), p)
-                })?;
+                })
+                .map_err(write_error(WriteStep::CreateSymlink))?;
             } else {
                 let mut file = try_op_or_unlink(dest, overwrite_existing, |p| {
                     open_options(p, destination_is_initially_empty, overwrite_existing).open(dest)

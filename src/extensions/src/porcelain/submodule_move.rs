@@ -205,8 +205,9 @@ impl Recursion {
             }
             PreState::Missing => {
                 // `write_entry()`'s `mkdir(path, 0777)`; the worktree writer may
-                // already have made it for the gitlink.
-                if !full.is_dir() && std::fs::create_dir(&full).is_err() {
+                // already have made it for the gitlink. `create_directories()`
+                // (entry.c:582) makes the ones above it first.
+                if !full.is_dir() && std::fs::create_dir_all(&full).is_err() {
                     eprintln!("error: cannot create submodule directory {path}");
                     return Ok(-1);
                 }
@@ -261,7 +262,7 @@ impl Recursion {
             let path = g.path.as_bstr();
             if self.is_submodule(path) {
                 errs |= self.checkout_entry(path, &g.id.to_string(), g.before)? != 0;
-            } else if g.before == PreState::Missing && std::fs::create_dir(self.full(path)).is_err() {
+            } else if g.before == PreState::Missing && std::fs::create_dir_all(self.full(path)).is_err() {
                 eprintln!("error: cannot create submodule directory {path}");
                 errs = true;
             }

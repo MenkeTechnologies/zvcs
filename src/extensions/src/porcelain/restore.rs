@@ -295,127 +295,6 @@ fn three_way_merge(
     Ok(out)
 }
 
-/// Reset a submodule's worktree to `commit`, overwriting local modifications,
-/// and detach its `HEAD` there — the behavior `git restore --recurse-submodules`
-/// applies to each matched active submodule (git-restore(1), `submodule_move_head`
-/// in git's `builtin/checkout.c`).
-///
-/// The recorded commit is peeled to its tree, unpacked into an index, and checked
-/// out over the existing worktree with overwrite; files tracked before but absent
-/// in the target tree are deleted, the submodule index is rewritten with fresh
-/// stats, and `HEAD` is repointed to the detached commit.
-pub(super) fn restore_submodule_worktree(
-    sm_repo: &gix::Repository,
-    commit: ObjectId,
-    should_interrupt: &AtomicBool,
-) -> Result<()> {
-    let sm_workdir = match sm_repo.workdir() {
-        Some(w) => w.to_owned(),
-        // A bare submodule checkout has no worktree to restore.
-        None => return Ok(()),
-    };
-    let tree_id = sm_repo.find_object(commit)?.peel_to_tree()?.id;
-
-    // Target index (all target-tree entries) — the write target and deletion set.
-    let mut target_index = sm_repo.index_from_tree(&tree_id)?;
-    let new_paths: HashSet<BString> = {
-        let b = target_index.path_backing();
-        target_index.entries().iter().map(|e| e.path_in(b).to_owned()).collect()
-    };
-
-    // Files tracked in the submodule's current index but gone from the target.
-    let old_paths: Vec<BString> = match sm_repo.open_index() {
-        Ok(idx) => {
-            let b = idx.path_backing();
-            idx.entries().iter().map(|e| e.path_in(b).to_owned()).collect()
-        }
-        Err(_) => Vec::new(),
-    };
-
-    // Check out the full target index over the existing worktree (a separate copy
-    // is passed since `checkout` takes the index's path backing out).
-    let mut subset = target_index.clone();
-    // `GIT_ATTR_CHECKOUT`: the index first, the worktree file as the fallback
-    // (attr.c:784-787). The whole target index is checked out here, so its
-    // `.gitattributes` entries are already all present.
-    let mut opts = sm_repo
-        .checkout_options(gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree)?;
-    opts.destination_is_initially_empty = false;
-    opts.overwrite_existing = true;
-    let odb = sm_repo.objects.clone().into_arc()?;
-    let discard_files = gix::progress::Discard;
-    let discard_bytes = gix::progress::Discard;
-    crate::worktree::checkout_subset(
-        &mut subset,
-        sm_workdir.as_path(),
-        odb,
-        &discard_files,
-        &discard_bytes,
-        should_interrupt,
-        opts,
-    )?;
-
-    // Remove files that the target tree no longer tracks.
-    for p in &old_paths {
-        if !new_paths.contains(p) {
-            if let Some(full) = sm_repo.workdir_path(BStr::new(p)) {
-                let _ = std::fs::remove_file(full);
-            }
-        }
-    }
-
-    // Copy the fresh checkout stats into the target index before persisting it.
-    let mut fresh: HashMap<BString, Stat> = HashMap::with_capacity(subset.entries().len());
-    {
-        let b = subset.path_backing();
-        for e in subset.entries() {
-            fresh.insert(e.path_in(b).to_owned(), e.stat);
-        }
-    }
-    {
-        let b = target_index.path_backing().to_owned();
-        for e in target_index.entries_mut() {
-            if let Some(stat) = fresh.get(&e.path_in(&b).to_owned()) {
-                e.stat = *stat;
-            }
-        }
-    }
-    // `unpack_trees()` leaves a repaired cache-tree behind (unpack-trees.c:2088-2092).
-    super::write_tree::rebuild_cache_tree(sm_repo, &mut target_index);
-    // The *submodule's* index, so the submodule repository's settings decide the
-    // trailer — which is what git gets too, since it moves a submodule HEAD by
-    // running the plumbing inside the submodule and the command-line `-c`
-    // overrides reach that child through the environment.
-    crate::index_racy::write(sm_repo, &mut target_index)?;
-
-    // Detach the submodule HEAD at the restored commit (git detaches here).
-    //
-    // `submodule_move_head()` (submodule.c:1990) ends in
-    // `update_ref(NULL, "HEAD", new_head, NULL, 0, UPDATE_REFS_DIE_ON_ERR)`:
-    // the reflog message is `NULL`, so the entry git appends carries an *empty*
-    // message, and it is appended even when the submodule was already at that
-    // commit — the old id it records is the one `HEAD` resolved to, not the
-    // symref it replaced. That entry comes out of the transaction itself: a
-    // `HEAD` holding `ref: refs/heads/<name>` is git's `REF_ISSYMREF`, which the
-    // unchanged-value shortcut in `lock_ref_for_update()` excludes
-    // (refs/files-backend.c:2807-2808, v2.55.0) and gix-ref now excludes with it,
-    // so no line is appended here by hand — doing so would write it twice.
-    sm_repo.edit_reference(RefEdit {
-        change: Change::Update {
-            log: LogChange {
-                mode: RefLog::AndReference,
-                force_create_reflog: true,
-                message: Default::default(),
-            },
-            expected: PreviousValue::Any,
-            new: Target::Object(commit),
-        },
-        name: "HEAD".try_into().map_err(|e| anyhow!("invalid ref name HEAD: {e}"))?,
-        deref: false,
-    })?;
-    Ok(())
-}
-
 pub fn restore(args: &[String]) -> Result<ExitCode> {
     // --- Argument parsing ---------------------------------------------------
     // git's `opts->checkout_index` / `opts->checkout_worktree`, which start at
@@ -1294,6 +1173,8 @@ pub fn restore(args: &[String]) -> Result<ExitCode> {
         unmerged.iter().map(|(p, s)| (p.clone(), s.clone())).collect()
     };
 
+    // Read before the removals leave the index: `unlink_entry()` treats a gitlink apart.
+    let removed_gitlinks = super::checkout::gitlinks_among(&cur, &removals);
     if staged {
         // Resolve unmerged matched paths: drop all their stage entries so the
         // source (a tree) can re-add a single stage-0 entry below.
@@ -1305,6 +1186,9 @@ pub fn restore(args: &[String]) -> Result<ExitCode> {
             cur.remove_entries(|_, p, e| e.stage_raw() != 0 && overlaid.contains(&p.to_owned()));
             invalidated.extend(overlaid.iter().cloned());
         }
+        // `ADD_CACHE_OK_TO_REPLACE` (builtin/checkout.c:231) also drops an entry a new path
+        // turns into a directory, and the entries below one it turns into a file.
+        super::update_index::remove_file_directory_conflicts(&mut cur, updates.iter().map(|u| &u.0).chain(inserts.iter().map(|i| &i.0)));
         let mut need_sort = false;
         // Resolved once, up front. `add_index_entry()` keeps the index sorted at
         // every step (read-cache.c), but `dangerously_push_entry()` appends: looking
@@ -1417,42 +1301,11 @@ pub fn restore(args: &[String]) -> Result<ExitCode> {
         super::checkout::checkout_worktree_convert_attrs(&repo, &cur, &subset);
         sparse_dirs.truncate_at_abort(&repo, &mut subset, &mut remove);
         super::checkout::drop_uptodate(&repo, &mut subset, &cur, &|path, _| sparse_dirs.is_fresh(path))?;
-        let written =
-            super::checkout::checkout_interleaved(&repo, &mut subset, &remove, &cur, &should_interrupt)?;
+        super::checkout::set_recurse_submodules(recurse_submodules);
+        let (written, write_errs) =
+            super::checkout::checkout_interleaved(&repo, &mut subset, &remove, &removed_gitlinks, &cur, &should_interrupt)?;
         fresh_stats.extend(written.into_iter().map(|(path, (_, _, stat))| (path, stat)));
-        sparse_errs = sparse_dirs.checkout_worktree(&repo)?;
-
-        // --- Recurse into matched submodules --------------------------------
-        // git-restore(1): when the restore location includes the working tree
-        // and `--recurse-submodules` is given, every matched *active* submodule
-        // has its worktree reset to the commit recorded in the superproject
-        // (the restore source), overwriting local modifications and detaching
-        // the submodule HEAD. Without the flag submodule worktrees are left
-        // untouched. A submodule whose gitlink is absent from the source, is
-        // inactive, or is uninitialized (no checked-out repo) is skipped.
-        if recurse_submodules {
-            if let Some(subs) = repo.submodules()? {
-                for sm in subs {
-                    let sm_path = sm.path()?;
-                    if !path_matches(BStr::new(&sm_path), match_all, &spec_set) {
-                        continue;
-                    }
-                    // Target commit = the gitlink recorded in the restore source.
-                    let target = match source_map.get(&sm_path) {
-                        Some((id, _, _, _)) => *id,
-                        None => continue,
-                    };
-                    if !sm.is_active().unwrap_or(false) {
-                        continue;
-                    }
-                    let sm_repo = match sm.open()? {
-                        Some(r) => r,
-                        None => continue,
-                    };
-                    restore_submodule_worktree(&sm_repo, target, &should_interrupt)?;
-                }
-            }
-        }
+        sparse_errs = sparse_dirs.checkout_worktree(&repo)? | write_errs;
     }
 
     // --- Persist the index --------------------------------------------------

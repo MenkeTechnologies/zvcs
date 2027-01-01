@@ -64,6 +64,12 @@ pub struct Options {
     /// due to a conflict.
     /// The checkout operation will never fail, but count the encountered errors instead along with their paths.
     pub keep_going: bool,
+    /// If true, default false, an entry whose old file cannot be unlinked or whose new one cannot be
+    /// created is recorded as [`Error::Write`] in [`Outcome::errors`] and the checkout goes on with the
+    /// next entry. Every other error still aborts it.
+    ///
+    /// An old file that cannot be unlinked is then left alone rather than written in place.
+    pub keep_going_on_write_error: bool,
     /// Control how stat comparisons are made when checking if a file is fresh.
     pub stat_options: stat::Options,
     /// A stack of attributes to use with the filesystem cache to use as driver for filters.
@@ -82,6 +88,28 @@ pub struct Options {
     /// earlier lookup built for as long as the direction stays (attr.c:682-691, 950-1006), so a
     /// caller that knows which files those were names them here.
     pub attribute_id_mappings: Option<Vec<(bstr::BString, gix_index::hash::ObjectId)>>,
+}
+
+/// What was being done to the worktree when [`Error::Write`] happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStep {
+    /// The file standing at the path could not be removed.
+    UnlinkOld,
+    /// The regular file could not be created.
+    CreateFile,
+    /// The symbolic link could not be created.
+    CreateSymlink,
+}
+
+impl WriteStep {
+    /// The step in words, to be followed by the path.
+    pub fn describe(self) -> &'static str {
+        match self {
+            WriteStep::UnlinkOld => "unable to unlink old",
+            WriteStep::CreateFile => "unable to create file",
+            WriteStep::CreateSymlink => "unable to create symlink",
+        }
+    }
 }
 
 /// The error returned by the [checkout()][crate::checkout()] function.
@@ -105,6 +133,14 @@ pub enum Error {
     IoPath {
         #[source]
         source: std::io::Error,
+        path: BString,
+    },
+    /// Only produced with [`Options::keep_going_on_write_error`].
+    #[error("{} '{path}'", .step.describe())]
+    Write {
+        #[source]
+        source: std::io::Error,
+        step: WriteStep,
         path: BString,
     },
     #[error("object for checkout at {} could not be retrieved from object database", .path.display())]

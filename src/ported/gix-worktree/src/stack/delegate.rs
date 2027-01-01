@@ -166,25 +166,39 @@ fn create_leading_directory(
     if is_last_component && !crate::stack::mode_is_dir(mode).unwrap_or(false) {
         return Ok(());
     }
-    *mkdir_calls += 1;
-    match std::fs::create_dir(stack.current()) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let meta = stack.current().symlink_metadata()?;
-            if meta.is_dir() {
-                Ok(())
-            } else if unlink_on_collision {
-                if meta.file_type().is_symlink() {
-                    gix_fs::symlink::remove(stack.current())?;
-                } else {
-                    std::fs::remove_file(stack.current())?;
-                }
-                *mkdir_calls += 1;
-                std::fs::create_dir(stack.current())
-            } else {
-                Err(err)
+    // Every checkout thread has a stack of its own, so two of them can find the same file or
+    // symlink standing where a directory has to go. The one that loses the race for a step
+    // looks again: whatever the other left there decides, never the error of the lost step.
+    let mut attempts = 0;
+    loop {
+        *mkdir_calls += 1;
+        let err = match std::fs::create_dir(stack.current()) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+        let file_type = match stack.current().symlink_metadata() {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(meta) => Some(meta.file_type()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        attempts += 1;
+        if !unlink_on_collision || attempts > 16 {
+            return Err(err);
+        }
+        let removed = match file_type {
+            Some(kind) if kind.is_symlink() => gix_fs::symlink::remove(stack.current()),
+            Some(_) => std::fs::remove_file(stack.current()),
+            None => Ok(()),
+        };
+        if let Err(err) = removed {
+            let replaced = stack.current().symlink_metadata().map_or(true, |meta| meta.is_dir());
+            if !replaced {
+                return Err(err);
             }
         }
-        Err(err) => Err(err),
     }
 }

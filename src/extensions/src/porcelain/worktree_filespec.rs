@@ -41,6 +41,39 @@ pub(crate) fn gitlink_head(workdir: &Path, rela_path: &BStr) -> Option<ObjectId>
         .filter(|id| !id.is_null())
 }
 
+/// `check_removed()` (diff-lib.c:42-78) for the entry `rela_path`, a gitlink when
+/// `is_gitlink`: whether `run_diff_files()` calls it deleted.
+///
+/// ```c
+/// if (lstat(ce->name, st) < 0) {
+///         if (!is_missing_file_error(errno))
+///                 return -1;
+///         return 1;
+/// }
+/// if (has_symlink_leading_path(ce->name, ce_namelen(ce)))
+///         return 1;
+/// if (S_ISDIR(st->st_mode)) {
+///         struct object_id sub;
+///         if (!S_ISGITLINK(ce->ce_mode) &&
+///             repo_resolve_gitlink_ref(the_repository, ce->name, "HEAD", &sub))
+///                 return 1;
+/// }
+/// return 0;
+/// ```
+pub(crate) fn is_removed(workdir: &Path, rela_path: &BStr, is_gitlink: bool) -> bool {
+    match std::fs::symlink_metadata(workdir.join(gix::path::from_bstr(rela_path).as_ref())) {
+        Err(err) => is_missing_file_error(&err),
+        Ok(_) if super::check_ignore::has_symlink_leading_path(workdir, rela_path) => true,
+        Ok(md) => md.is_dir() && !is_gitlink && gitlink_head(workdir, rela_path).is_none(),
+    }
+}
+
+/// `is_missing_file_error()` (wrapper.h): `ENOENT` or `ENOTDIR`.
+fn is_missing_file_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
 /// `check_removed()`'s directory arm (diff-lib.c:58):
 ///
 /// ```c

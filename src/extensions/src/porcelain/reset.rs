@@ -901,6 +901,16 @@ pub fn reset(args: &[String]) -> Result<ExitCode> {
 
     // Serialize the whole read-modify-write; held for the rest of the function.
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
+    // `repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)` (builtin/reset.c:491)
+    // comes before the reset touches the work tree or a ref. The lock is only probed here and
+    // let go again: the index write takes it for itself.
+    if mode != ResetMode::Soft {
+        drop(gix::lock::File::acquire_to_update_resource(
+            repo.index_path(),
+            gix::lock::acquire::Fail::Immediately,
+            None,
+        )?);
+    }
 
     // Capture the pre-reset index (worktree stats + tracked set) before mutating.
     // `repo_read_index()` (builtin/reset.c:480) takes a missing index file for an empty index
@@ -1082,7 +1092,17 @@ pub fn reset(args: &[String]) -> Result<ExitCode> {
     // `submodule_move_head()` cannot move — leaves `HEAD` where it was.
     if mode == ResetMode::Hard {
         let should_interrupt = AtomicBool::new(false);
-        reset_worktree_hard(&repo, &old_index, target_tree, recurse_submodules, &should_interrupt)?;
+        // `if (unpack_trees(...)) goto out;`: an entry `check_updates()` could not write
+        // leaves the index and `HEAD` unwritten (builtin/reset.c:108-109, :525-526).
+        if reset_worktree_hard(&repo, &old_index, target_tree, recurse_submodules, &should_interrupt)? {
+            eprintln!("fatal: Could not reset index file to revision '{reflog_spec}'.");
+            return Ok(ExitCode::from(128));
+        }
+    }
+    if mode == ResetMode::Mixed {
+        let mut index = reset_index_to_tree(&repo, &old_index, target_tree, intent_to_add)?;
+        mark_new_entries_outside_the_cone(&repo, &old_index, &mut index);
+        finish_mixed(&repo, &old_index, &mut index, quiet, refresh, false)?;
     }
     let mut head_moved = true;
     if let Some(commit) = &head_commit {
@@ -1093,12 +1113,7 @@ pub fn reset(args: &[String]) -> Result<ExitCode> {
     }
 
     match mode {
-        ResetMode::Soft => {}
-        ResetMode::Mixed => {
-            let mut index = reset_index_to_tree(&repo, &old_index, target_tree, intent_to_add)?;
-            mark_new_entries_outside_the_cone(&repo, &old_index, &mut index);
-            finish_mixed(&repo, &old_index, &mut index, quiet, refresh, false)?;
-        }
+        ResetMode::Soft | ResetMode::Mixed => {}
         ResetMode::Hard => {
             // `print_new_head_line()` sits inside the same `!unborn` guard as
             // `reset_refs()`, so an unborn `--hard` empties the worktree silently.
@@ -1658,54 +1673,26 @@ pub(super) fn carry_stat_of_unchanged(old: &gix::index::File, new_index: &mut gi
 /// `warning: unable to rmdir 'sub': Directory not empty`, while the recursing
 /// spelling moves the submodule to nothing first (`submodule_move_head()`,
 /// [`super::submodule_move`]) and the whole directory goes.
-///
-/// The `check_leading_path()` early return is expressed here as "warn only if the
-/// path is still there": both guard the same thing — not complaining about a path
-/// something else already removed — and this side does not track the leading-path
-/// cache that makes the C test cheap.
 fn unlink_entry(
     repo: &gix::Repository,
-    workdir: &std::path::Path,
     path: &BStr,
     mode: Option<Mode>,
     subs: Option<&super::submodule_move::Recursion>,
 ) -> Result<()> {
-    let Some(full) = repo.workdir_path(path) else {
-        return Ok(());
-    };
-    if mode == Some(Mode::COMMIT) {
-        if let Some(subs) = subs {
-            subs.unlink_entry(path)?;
-        }
-        // `remove_or_warn()` (entry.c:200-203) sends a gitlink to `rmdir_or_warn()`.
-        if let Err(err) = std::fs::remove_dir(&full) {
-            if full.exists() {
-                eprintln!(
-                    "warning: unable to rmdir '{path}': {}",
-                    crate::external::strerror(&err)
-                );
-                return Ok(());
-            }
-        }
-    } else {
-        let _ = std::fs::remove_file(&full);
-    }
-    // `unlink_entry()`'s `schedule_dir_for_removal()`: the directory whose last
-    // file just went goes with it.
-    crate::worktree::prune_empty_dirs(workdir, &full);
-    Ok(())
+    super::checkout::unlink_entry_recursing(repo, path, mode, subs)
 }
 
 /// `--hard`: overwrite the worktree and index from `tree`, discarding local changes
 /// to tracked files and deleting files the reset removes. Untracked files are left
 /// untouched, matching `git reset --hard`.
+/// Returns whether an entry could not be written; the index is then left as it was.
 fn reset_worktree_hard(
     repo: &gix::Repository,
     old: &gix::index::File,
     tree: ObjectId,
     recurse_submodules: bool,
     should_interrupt: &AtomicBool,
-) -> Result<()> {
+) -> Result<bool> {
     let workdir = repo
         .workdir()
         .ok_or_else(|| anyhow!("hard reset not allowed in a bare repository"))?
@@ -1731,6 +1718,9 @@ fn reset_worktree_hard(
     // paths the sparse checkout deliberately left out.
     carry_skip_worktree(old, &mut new_index);
     carry_stat_of_unchanged(old, &mut new_index);
+    // `o->internal.result.timestamp` is the source index's (unpack-trees.c:1941-1942): the
+    // stat data carried above is racy, or not, against the index it was read from.
+    new_index.set_timestamp(old.timestamp());
     // Outside a sparse checkout `o->skip_sparse_checkout` is set (unpack-trees.c:1931-1932),
     // so no `apply_sparse_checkout()` clears the `CE_UPDATE` `merged_entry()` gives an entry
     // the reset changes, and `check_updates()` writes it with its migrated `CE_SKIP_WORKTREE`
@@ -1775,8 +1765,11 @@ fn reset_worktree_hard(
         old.entries().iter().map(|e| (e.path_in(backing).to_owned(), e.id, e.mode.bits())).collect()
     };
     // That `ie_match_stat()` is asked of `o->src_index` (unpack-trees.c:3036-3042), so a
-    // racily clean kept entry is hashed with its attributes read from the index as read.
+    // racily clean kept entry is hashed with its attributes read from the index as read, and
+    // one whose filtered content is still the blob is up to date (`ce_compare_data()`).
+    let mut racily_verified: HashSet<BString> = HashSet::new();
     {
+        let mut filter = None;
         let target: HashSet<(&BStr, ObjectId, u32)> = {
             let backing = new_index.path_backing();
             new_index.entries().iter().map(|e| (e.path_in(backing), e.id, e.mode.bits())).collect()
@@ -1789,13 +1782,19 @@ fn reset_worktree_hard(
             {
                 continue;
             }
-            if crate::index_racy::ie_match_stat_compares_data(repo, old, e, &workdir.join(gix::path::from_bstr(path))) {
+            let full = workdir.join(gix::path::from_bstr(path));
+            if crate::index_racy::ie_match_stat_compares_data(repo, old, e, &full) {
                 crate::unpack_sparse::convert_attrs(
                     repo,
                     path,
                     crate::unpack_sparse::Istate::Source,
                     crate::unpack_sparse::Direction::Checkin,
                 );
+                if !super::check_ignore::has_symlink_leading_path(&workdir, path)
+                    && !crate::index_racy::compare_data(repo, &mut filter, path, &full, &e.id)
+                {
+                    racily_verified.insert(path.to_owned());
+                }
             }
         }
     }
@@ -1806,7 +1805,7 @@ fn reset_worktree_hard(
             .entries()
             .iter()
             .map(|e| (e.path_in(backing).to_owned(), e.id, e.mode.bits()))
-            .filter(|key| fresh.contains(&key.0) && kept.contains(key))
+            .filter(|key| (fresh.contains(&key.0) || racily_verified.contains(&key.0)) && kept.contains(key))
             .map(|(path, _, _)| path)
             .collect()
     };
@@ -1898,7 +1897,6 @@ fn reset_worktree_hard(
             for path in remove {
                 unlink_entry(
                     repo,
-                    &workdir,
                     path.as_ref(),
                     old.entry_by_path(path.as_ref()).map(|e| e.mode),
                     subs.as_ref(),
@@ -1912,7 +1910,6 @@ fn reset_worktree_hard(
                 if !new_paths.contains(&path.to_owned()) {
                     unlink_entry(
                         repo,
-                        &workdir,
                         path,
                         Some(e.mode),
                         subs.as_ref(),
@@ -1952,7 +1949,8 @@ fn reset_worktree_hard(
     let odb = repo.objects.clone().into_arc()?;
     let discard_files = gix::progress::Discard;
     let discard_bytes = gix::progress::Discard;
-    let written = crate::worktree::checkout_subset(
+    opts.keep_going_on_write_error = true;
+    let written = crate::worktree::checkout_subset_errors(
         &mut new_index,
         workdir.as_path(),
         odb,
@@ -1967,12 +1965,15 @@ fn reset_worktree_hard(
     for &i in &materialised {
         new_index.entries_mut()[i].flags.insert(Flags::SKIP_WORKTREE);
     }
-    written?;
+    let mut errs = crate::worktree::report_write_errors(&written?);
     if let Some(subs) = subs.as_mut() {
         let wrote_gitmodules = new_index
             .entry_index_by_path(".gitmodules".into())
             .is_ok_and(|i| !hidden.contains(&i));
-        subs.checkout_gitlinks(&gitlinks, wrote_gitmodules)?;
+        errs |= subs.checkout_gitlinks(&gitlinks, wrote_gitmodules)?;
+    }
+    if errs {
+        return Ok(true);
     }
 
     // `unpack_trees()` ends with `cache_tree_update(..., WRITE_TREE_SILENT | WRITE_TREE_REPAIR)`
@@ -1984,7 +1985,7 @@ fn reset_worktree_hard(
     crate::index_racy::mark_updated_workdir();
     crate::unpack_sparse::check_updates();
     crate::index_racy::write(repo, &mut new_index)?;
-    Ok(())
+    Ok(false)
 }
 
 /// Which entry of `unpack_plumbing_errors[]` (unpack-trees.c:31-60) a refused
@@ -2385,7 +2386,6 @@ fn reset_two_tree(
     for (p, mode) in &deletes {
         unlink_entry(
             repo,
-            &workdir,
             BStr::new(p),
             *mode,
             subs.as_ref(),

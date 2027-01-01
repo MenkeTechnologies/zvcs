@@ -537,7 +537,14 @@ fn checkout_entry(ctx: &mut Ctx<'_>, ents: &[Ent], idx: usize) -> Result<bool> {
     }
 
     let dest = dest_path(ctx, &ents[idx].path);
-    match gix::index::fs::Metadata::from_path_no_follow(&dest) {
+    // `check_path()` (entry.c:457-467): a destination that is not below real directories
+    // is not there. What `lstat()` finds through a symbolic link is another path's file,
+    // and unlinking it to make room lost it.
+    let found = match has_dirs_only_path(ctx, &dest) {
+        true => gix::index::fs::Metadata::from_path_no_follow(&dest),
+        false => Err(std::io::ErrorKind::NotFound.into()),
+    };
+    match found {
         Ok(md) => {
             if !entry_changed(ctx, &ents[idx], &md, &dest)? {
                 return Ok(true);
@@ -574,8 +581,9 @@ fn checkout_entry(ctx: &mut Ctx<'_>, ents: &[Ent], idx: usize) -> Result<bool> {
                 remove_subtree(&dest)?;
             } else if let Err(e) = std::fs::remove_file(&dest) {
                 eprintln!(
-                    "error: unable to unlink old '{}': {e}",
-                    display_path(ctx, &ents[idx].path)
+                    "error: unable to unlink old '{}': {}",
+                    display_path(ctx, &ents[idx].path),
+                    crate::external::strerror(&e)
                 );
                 return Ok(false);
             }
@@ -676,8 +684,9 @@ fn write_entry(ctx: &mut Ctx<'_>, ents: &[Ent], idx: usize, to_tempfile: bool) -
                 create_directories(ctx, &dest)?;
                 if let Err(e) = create_symlink(&dest, &target) {
                     eprintln!(
-                        "error: unable to create symlink {}: {e}",
-                        display_path(ctx, &ent.path)
+                        "error: unable to create symlink {}: {}",
+                        display_path(ctx, &ent.path),
+                        crate::external::strerror(&e)
                     );
                     return Ok(false);
                 }
@@ -769,8 +778,9 @@ fn write_regular(
             Ok(()) => Ok(true),
             Err(e) => {
                 eprintln!(
-                    "error: unable to create file {}: {e}",
-                    display_path(ctx, &ents[idx].path)
+                    "error: unable to create file {}: {}",
+                    display_path(ctx, &ents[idx].path),
+                    crate::external::strerror(&e)
                 );
                 Ok(false)
             }
@@ -847,26 +857,50 @@ fn create_directories(ctx: &Ctx<'_>, dest: &Path) -> Result<()> {
     for comp in rel.components() {
         at.push(comp);
         so_far += comp.as_os_str().len() + usize::from(so_far > 0);
-        let within_prefix = so_far <= base_dir_len;
-        let already_a_dir = match within_prefix {
-            true => std::fs::metadata(&at).map(|m| m.is_dir()).unwrap_or(false),
-            false => std::fs::symlink_metadata(&at).map(|m| m.is_dir()).unwrap_or(false),
-        };
-        if already_a_dir {
+        if is_leading_dir(&at, so_far <= base_dir_len) {
             continue;
         }
+        let die = |e: std::io::Error| -> anyhow::Error {
+            let shown = at.strip_prefix(&ctx.workdir).unwrap_or(&at).display();
+            crate::fatal::die(format!("cannot create directory at '{shown}': {}", crate::external::strerror(&e)))
+        };
         match std::fs::create_dir(&at) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && ctx.opts.force => {
                 if std::fs::remove_file(&at).is_ok() && std::fs::create_dir(&at).is_ok() {
                     continue;
                 }
-                crate::git_fatal!("cannot create directory at '{}': {e}", at.display());
+                return Err(die(e));
             }
-            Err(e) => crate::git_fatal!("cannot create directory at '{}': {e}", at.display()),
+            Err(e) => return Err(die(e)),
         }
     }
     Ok(())
+}
+
+/// Whether `at` is a directory to `has_dirs_only_path()` (symlinks.c:267-290): a symbolic
+/// link to one counts inside the `--prefix` alone.
+fn is_leading_dir(at: &Path, within_prefix: bool) -> bool {
+    match within_prefix {
+        true => std::fs::metadata(at),
+        false => std::fs::symlink_metadata(at),
+    }
+    .is_ok_and(|m| m.is_dir())
+}
+
+/// `has_dirs_only_path(path, slash - path, state->base_dir_len)` for the directories above
+/// `dest`.
+fn has_dirs_only_path(ctx: &Ctx<'_>, dest: &Path) -> bool {
+    let Some(Ok(rel)) = dest.parent().map(|parent| parent.strip_prefix(&ctx.workdir)) else {
+        return true;
+    };
+    let mut at = ctx.workdir.clone();
+    let mut so_far = 0usize;
+    rel.components().all(|comp| {
+        at.push(comp);
+        so_far += comp.as_os_str().len() + usize::from(so_far > 0);
+        is_leading_dir(&at, so_far <= ctx.opts.base_dir.len())
+    })
 }
 
 /// git's `create_file()`: `O_CREAT|O_EXCL` with 0777 or 0666 so the umask applies.

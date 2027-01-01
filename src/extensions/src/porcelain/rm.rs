@@ -1060,6 +1060,13 @@ pub(super) fn ie_modified(
         }
     } else if data_changed && entry.stat.size != 0 {
         return Ok(true);
+    } else if repo
+        .workdir()
+        .is_some_and(|top| super::check_ignore::has_symlink_leading_path(top, path.as_bstr()))
+    {
+        // `refresh_cache_ent()` leaves an entry behind a symlinked directory alone
+        // (read-cache.c:1392-1398), so its stale stat data still says "changed".
+        return Ok(true);
     }
     Ok(modified_check_fs(repo, entry, path, st, filter))
 }

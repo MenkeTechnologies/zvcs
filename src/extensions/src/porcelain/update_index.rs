@@ -2253,6 +2253,25 @@ pub(crate) fn file_directory_conflicts(
         .collect()
 }
 
+/// `check_file_directory_conflict()` under `ADD_CACHE_OK_TO_REPLACE`
+/// (read-cache.c:1225-1265), which `add_to_index()` always passes: drop the stage-0 entries
+/// below each of `added` (`has_file_name()`) and the ones naming a leading directory of it
+/// (`has_dir_name()`), so no path is left as both a file and a directory.
+pub(crate) fn remove_file_directory_conflicts<'a>(
+    index: &mut gix::index::File,
+    added: impl Iterator<Item = &'a BString>,
+) {
+    fn leading_dirs(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+        path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| &path[..at])
+    }
+    let added: std::collections::HashSet<&[u8]> = added.map(|p| p.as_slice()).collect();
+    let parents: std::collections::HashSet<&[u8]> = added.iter().flat_map(|p| leading_dirs(p)).collect();
+    index.remove_entries(|_, path, entry| {
+        entry.stage() == Stage::Unconflicted
+            && (parents.contains(path.as_bytes()) || leading_dirs(path).any(|dir| added.contains(dir)))
+    });
+}
+
 /// Whether the tracked file `candidate` is a strict directory prefix of `path`
 /// (i.e. `path` would have to live *inside* a file).
 fn is_ancestor_entry(candidate: &BStr, path: &BStr) -> bool {
@@ -2496,6 +2515,8 @@ fn refresh(
         return Err(crate::fatal::need_work_tree());
     }
     let mut first = true;
+    let workdir = ctx.repo.workdir().map(std::path::Path::to_owned);
+    let mut symlinked = super::check_ignore::SymlinkLeadingPath::default();
 
     let mut i = 0;
     while i < ctx.index.entries().len() {
@@ -2574,7 +2595,14 @@ fn refresh(
             Some(a) => a,
             None => return Err(crate::fatal::need_work_tree()),
         };
-        let meta = match gix::index::fs::Metadata::from_path_no_follow(&abs) {
+        // `if (has_symlink_leading_path(ce->name, ce_namelen(ce)))` comes ahead of the
+        // `lstat()` and answers `ENOENT` (read-cache.c:1392-1398): what is seen through a
+        // symlinked directory is some other file, and never renews this entry's stat data.
+        let lstat = match workdir.as_deref() {
+            Some(top) if symlinked.is_in(top, path.as_bstr()) => Err(std::io::ErrorKind::NotFound.into()),
+            _ => gix::index::fs::Metadata::from_path_no_follow(&abs),
+        };
+        let meta = match lstat {
             Ok(m) => m,
             Err(e) => {
                 if flags.ignore_missing && e.kind() == std::io::ErrorKind::NotFound {

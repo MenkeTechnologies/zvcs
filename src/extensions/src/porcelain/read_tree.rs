@@ -2602,6 +2602,7 @@ fn check_updates(
                     }
                 }
             }
+            _ if repo.workdir().is_some_and(|workdir| crate::worktree::has_no_real_parent(workdir, path.as_bstr())) => continue,
             _ => {
                 let _ = std::fs::remove_file(&full);
             }

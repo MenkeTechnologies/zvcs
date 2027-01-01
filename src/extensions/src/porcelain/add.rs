@@ -929,9 +929,6 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                 }
                 continue;
             }
-            if e.mode == Mode::COMMIT {
-                continue;
-            }
             let path = e.path_in(backing).to_owned();
             if deletion_lookup.contains(&path) {
                 lines.push(((false, path.clone()), format!("remove '{path}'")));
@@ -1208,9 +1205,13 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
         if already_tracked
             && !renormalize
             && !racily_clean.contains(&path)
-            && tracked
-                .get(&path)
-                .is_some_and(|(recorded, _, _)| recorded.matches(&stat_now, stat_match))
+            && tracked.get(&path).is_some_and(|(recorded, _, recorded_mode)| {
+                // `ce_match_stat_basic()` compares type and executable bit ahead of the
+                // stat data (read-cache.c:311-352); a `chmod` shows in no other field that
+                // `core.trustCtime=false`, or a `ctime` within the same second, leaves.
+                super::update_index::mode_for_added_path(mode_rules, &index, path.as_bstr(), &md) == *recorded_mode
+                    && recorded.matches(&stat_now, stat_match)
+            })
         {
             continue;
         }
@@ -1307,7 +1308,8 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
     // stages nothing, matching git. `--refresh` returns before the write below, so
     // it still only refreshes stat and never records a pointer move.
     for (path, id, stat) in moved_gitlinks(&repo, &index, &staged_set, |p| {
-        !add_resolved && pathspec.is_included(p, Some(false))
+        // `renormalize_tracked_files()` does "not touch non blobs" (builtin/add.c:89-90).
+        !add_resolved && !renormalize && pathspec.is_included(p, Some(false))
     }) {
         staged.push(Staged { path, id, mode: Mode::COMMIT, stat, was_tracked: true, deferred: false });
     }
@@ -1336,6 +1338,8 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
     // `--refresh` (`goto finish`, builtin/add.c:516-519) and `--renormalize`
     // (`renormalize_tracked_files()` runs *instead of* it, builtin/add.c:587-588)
     // never reach `add_files_to_cache()` at all, so neither reaches this pass.
+    let workdir = repo.workdir().expect("checked on entry");
+    let mut symlinked = super::check_ignore::SymlinkLeadingPath::default();
     if !refresh && !renormalize && !add_resolved {
         let backing = index.path_backing();
         for e in index.entries() {
@@ -1372,6 +1376,29 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
             let Ok(md) = gix::index::fs::Metadata::from_path_no_follow(&abs) else {
                 continue;
             };
+            // Nor is a file that is only there behind a symlinked directory
+            // (`check_removed()`, diff-lib.c:56-57): that is another file altogether.
+            if symlinked.is_in(workdir, path.as_bstr()) {
+                continue;
+            }
+            if md.is_dir() {
+                // A repository checked out where the blob was is the one directory
+                // `check_removed()` lets through (diff-lib.c:58-76): `add_to_index()`
+                // records its HEAD as a gitlink (read-cache.c:744-747, 795).
+                let Some(head) = super::worktree_filespec::gitlink_head(workdir, path.as_bstr()) else {
+                    continue;
+                };
+                indexed_any = true;
+                staged.push(Staged {
+                    path,
+                    id: head,
+                    mode: Mode::COMMIT,
+                    stat: Stat::from_fs(&md)?,
+                    was_tracked: true,
+                    deferred: false,
+                });
+                continue;
+            }
             if !(md.is_file() || md.is_symlink()) {
                 continue;
             }
@@ -1457,10 +1484,8 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                 if staged_set.contains(&owned) || outside_sparse(&owned) || !pathspec.is_included(path, Some(false)) {
                     continue;
                 }
-                let gone = match repo.workdir_path(path) {
-                    Some(p) => std::fs::symlink_metadata(p).is_err(),
-                    None => true,
-                };
+                let gone =
+                    super::worktree_filespec::is_removed(workdir, path, e.mode == Mode::COMMIT);
                 if gone && removal {
                     deletions.push(owned);
                 } else if gone {
@@ -1469,8 +1494,10 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
                 }
                 continue;
             }
-            if !removal || e.mode == Mode::COMMIT {
-                continue; // leave submodule gitlinks alone
+            // `--refresh` and `--renormalize` stage no removal: neither calls
+            // `add_files_to_cache()` (builtin/add.c:670-677).
+            if !removal || refresh || renormalize {
+                continue;
             }
             // `PS_IGNORE_SKIP_WORKTREE`: an entry the sparse-checkout definition keeps
             // out of the worktree is absent by design, never a deletion.
@@ -1491,11 +1518,7 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
             if !pathspec.is_included(path, Some(false)) {
                 continue;
             }
-            let gone = match repo.workdir_path(path) {
-                Some(p) => std::fs::symlink_metadata(p).is_err(),
-                None => true,
-            };
-            if gone {
+            if super::worktree_filespec::is_removed(workdir, path, e.mode == Mode::COMMIT) {
                 deletions.push(owned);
             }
         }
@@ -1921,6 +1944,7 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
             .chain(deletions.iter().cloned())
             .collect();
         index.remove_entries(|_, path, _| remove.contains(&path.to_owned()));
+        super::update_index::remove_file_directory_conflicts(&mut index, ita.iter().map(|s| &s.path));
         for s in &ita {
             index.dangerously_push_entry(
                 Stat::default(),
@@ -2009,6 +2033,7 @@ pub fn add(args: &[String]) -> Result<ExitCode> {
         .chain(deletions.iter().cloned())
         .collect();
     index.remove_entries(|_, path, _| remove.contains(&path.to_owned()));
+    super::update_index::remove_file_directory_conflicts(&mut index, staged.iter().map(|s| &s.path));
     for s in &staged {
         // `add_to_index()` records the stat through `fill_stat_cache_info()`, which marks the entry
         // `CE_VALID` under `core.ignoreStat`.
@@ -2595,6 +2620,9 @@ pub(crate) fn moved_gitlinks(
         // its `.git` gitfile, so this works whether or not the gitlink is also
         // declared in .gitmodules (git add does not require it to be).
         let Some(abs) = repo.workdir_path(path) else { continue };
+        if repo.workdir().is_some_and(|top| super::check_ignore::has_symlink_leading_path(top, path)) {
+            continue; // `check_removed()` calls it deleted (diff-lib.c:56-57)
+        }
         let Some(new_id) = gix::open(&abs)
             .ok()
             .and_then(|sr| sr.head_id().ok().map(|h| h.detach()))
@@ -2713,14 +2741,23 @@ fn die_path_inside_submodule(
     typed: &[String],
     resolved: &[String],
 ) -> Option<ExitCode> {
+    let message = path_inside_submodule(index, typed.iter().zip(resolved).map(|(t, r)| (t.as_str(), r.as_bytes())))?;
+    eprintln!("fatal: {message}");
+    Some(ExitCode::from(128))
+}
+
+/// What [`die_path_inside_submodule`] dies with, for `(original, match)` pairs.
+pub(super) fn path_inside_submodule<'a>(
+    index: &gix::index::State,
+    specs: impl Iterator<Item = (&'a str, &'a [u8])> + Clone,
+) -> Option<String> {
     let backing = index.path_backing();
     for entry in index.entries() {
         if entry.mode != Mode::COMMIT {
             continue;
         }
         let name = entry.path_in(backing);
-        for (original, matched) in typed.iter().zip(resolved) {
-            let matched = matched.as_bytes();
+        for (original, matched) in specs.clone() {
             if matched.len() <= name.len()
                 || matched.get(name.len()) != Some(&b'/')
                 || matched[..name.len()] != name[..]
@@ -2728,8 +2765,7 @@ fn die_path_inside_submodule(
             {
                 continue;
             }
-            eprintln!("fatal: Pathspec '{original}' is in submodule '{name}'");
-            return Some(ExitCode::from(128));
+            return Some(format!("Pathspec '{original}' is in submodule '{name}'"));
         }
     }
     None
@@ -2764,6 +2800,12 @@ pub(super) fn resolve_pathspecs(
         let spec = pathspecs[i].clone();
         match prefixed_pathspec(&spec, &prefix, repo) {
             Ok(relative) => {
+                // `PATHSPEC_SYMLINK_LEADING_PATH` (builtin/add.c:544, pathspec.c:660-662).
+                if let Some(workdir) = repo.workdir() {
+                    if super::check_ignore::has_symlink_leading_path(workdir, relative.as_str().into()) {
+                        crate::git_fatal!("pathspec '{}' is beyond a symbolic link", original[i]);
+                    }
+                }
                 // An absolute pathspec is the one case the matcher cannot take as
                 // typed — gitoxide reads it as a path outside the worktree and
                 // refuses. Its repo-relative form cannot be handed over bare

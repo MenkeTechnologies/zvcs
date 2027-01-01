@@ -402,6 +402,10 @@ pub fn init(args: &[String]) -> Result<ExitCode> {
     // only then looks at `--object-format` / `--ref-format`. So
     // `git init --object-format=bogus sub` leaves `sub/` behind on its way out.
     if let Some(dir) = directory.as_deref() {
+        // `chdir("")` and then `mkdir("")` both fail with `ENOENT` (builtin/init-db.c:132-155).
+        if dir.is_empty() {
+            return Ok(fatal("cannot mkdir : No such file or directory"));
+        }
         if !target.is_dir() {
             if let Err(e) = std::fs::create_dir_all(&target) {
                 // git's `die_errno(_("cannot mkdir %s"), argv[0])`, whose reason

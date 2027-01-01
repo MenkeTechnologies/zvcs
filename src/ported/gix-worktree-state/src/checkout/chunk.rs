@@ -92,6 +92,7 @@ pub struct Options {
     pub destination_is_initially_empty: bool,
     pub overwrite_existing: bool,
     pub keep_going: bool,
+    pub keep_going_on_write_error: bool,
     pub filter_process_delay: gix_filter::driver::apply::Delay,
 }
 
@@ -102,6 +103,7 @@ impl From<&checkout::Options> for Options {
             destination_is_initially_empty: opts.destination_is_initially_empty,
             overwrite_existing: opts.overwrite_existing,
             keep_going: opts.keep_going,
+            keep_going_on_write_error: opts.keep_going_on_write_error,
             filter_process_delay: opts.filter_process_delay,
         }
     }
@@ -340,7 +342,8 @@ where
                 },
                 other => other,
             };
-            handle_error(err, entry_path, files, errors, options.keep_going).map(|()| {
+            let keep_going = options.keep_going || matches!(err, checkout::Error::Write { .. });
+            handle_error(err, entry_path, files, errors, keep_going).map(|()| {
                 entry_done(on_entry);
                 entry::Outcome::Written { bytes: 0 }
             })

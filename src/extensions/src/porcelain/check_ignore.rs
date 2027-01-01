@@ -409,6 +409,23 @@ pub fn check_ignore(args: &[String]) -> Result<ExitCode> {
         items.push((orig.as_bstr(), fromtop, path, rel, match_has_slash));
     }
 
+    // `die_path_inside_submodule(the_repository->index, &pathspec)` (builtin/check-ignore.c:98),
+    // over the whole batch before any of it is looked up.
+    let matches: Vec<(String, BString)> = items
+        .iter()
+        .map(|(orig, _, _, rel, match_has_slash)| {
+            let mut matched = rel.clone();
+            if *match_has_slash {
+                matched.push(b'/');
+            }
+            (orig.to_string(), matched)
+        })
+        .collect();
+    let inside = super::add::path_inside_submodule(&index, matches.iter().map(|(o, m)| (o.as_str(), m.as_slice())));
+    if let Some(message) = inside {
+        return Ok(flush_then_fatal(&out, &message));
+    }
+
     for (orig, fromtop, path, rel, match_has_slash) in &items {
         let (orig, fromtop) = (*orig, *fromtop);
 
@@ -563,6 +580,29 @@ pub(crate) fn has_symlink_leading_path(root_abs: &Path, path: &BStr) -> bool {
         start = end + 1;
     }
     false
+}
+
+/// [`has_symlink_leading_path`] for a walk over index entries, remembering the answer for
+/// the directory it was last asked about. Entries are sorted, so a directory's files come in
+/// one run: this is the part of `symlinks.c`'s `lstat_cache()` such a walk profits from.
+#[derive(Default)]
+pub(crate) struct SymlinkLeadingPath {
+    last: Option<(Vec<u8>, bool)>,
+}
+
+impl SymlinkLeadingPath {
+    pub(crate) fn is_in(&mut self, root_abs: &Path, path: &BStr) -> bool {
+        let Some(slash) = path.rfind_byte(b'/') else {
+            return false;
+        };
+        let dir = &path[..slash];
+        if let Some((_, answer)) = self.last.as_ref().filter(|(last, _)| last.as_slice() == dir) {
+            return *answer;
+        }
+        let answer = has_symlink_leading_path(root_abs, path);
+        self.last = Some((dir.to_vec(), answer));
+        answer
+    }
 }
 
 /// `prep_exclude()`'s "abort if the directory is excluded" (`dir.c:1726-1742`),

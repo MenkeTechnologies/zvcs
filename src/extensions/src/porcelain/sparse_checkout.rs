@@ -2367,6 +2367,10 @@ fn apply_reloaded(repo: &gix::Repository, sparsity: &Sparsity, load_warnings: &s
     }
 
     for path in &to_remove {
+        // `unlink_entry()` leaves a path behind a symbolic link alone (entry.c:602-603).
+        if crate::worktree::has_no_real_parent(&workdir, path.as_bstr()) {
+            continue;
+        }
         let Some(full) = repo.workdir_path(path.as_bstr()) else {
             continue;
         };
@@ -2408,7 +2412,7 @@ fn apply_reloaded(repo: &gix::Repository, sparsity: &Sparsity, load_warnings: &s
     // have removed is already gone.
     eprint!("{load_warnings}");
     if let Sparsity::Cone(cone) = sparsity {
-        clean_tracked_sparse_directories(&workdir, &index, cone);
+        clean_tracked_sparse_directories(repo, &workdir, &index, cone)?;
     }
 
     Ok(())
@@ -2434,13 +2438,27 @@ fn apply_reloaded(repo: &gix::Repository, sparsity: &Sparsity, load_warnings: &s
 /// Non-cone pattern lists never get here (:129-131) — `convert_to_sparse` needs
 /// cone patterns — which is why `disable`, whose `/*` list is deliberately
 /// non-cone, cleans nothing.
-fn clean_tracked_sparse_directories(workdir: &Path, index: &gix::index::File, cone: &Cone) {
+///
+/// `DIR_SHOW_IGNORED_TOO` collects an ignored path in `dir->ignored`, not in the entries
+/// `dir.nr` counts (dir.h:211-222), so a directory left with nothing but ignored files is
+/// removed along with them.
+fn clean_tracked_sparse_directories(
+    repo: &gix::Repository,
+    workdir: &Path,
+    index: &gix::index::File,
+    cone: &Cone,
+) -> Result<()> {
+    let mut excludes = repo.excludes(
+        index,
+        None,
+        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+    )?;
     for dir in sparse_dirs(index, cone) {
         let full = workdir.join(dir.trim_end_matches('/'));
         if !full.exists() {
             continue;
         }
-        if dir_holds_a_file(&full) {
+        if holds_untracked(&mut excludes, &full, dir.trim_end_matches('/').into()) {
             eprintln!(
                 "warning: directory '{dir}' contains untracked files, but is not in the sparse-checkout cone"
             );
@@ -2448,22 +2466,35 @@ fn clean_tracked_sparse_directories(workdir: &Path, index: &gix::index::File, co
             eprintln!("warning: failed to remove directory '{dir}'");
         }
     }
+    Ok(())
 }
 
-/// Whether anything `fill_directory` would count sits under `full`. Empty
-/// directories are not entries, so a tree of them still counts as removable.
-fn dir_holds_a_file(full: &Path) -> bool {
+/// Whether `fill_directory()` would count anything in `dir.nr` under `rela`, at `full`: an
+/// untracked path that is not ignored. Empty directories are not entries, so a tree of them
+/// still counts as removable; a nested repository is one as a whole.
+fn holds_untracked(excludes: &mut gix::AttributeStack<'_>, full: &Path, rela: &gix::bstr::BStr) -> bool {
+    if excludes.at_entry(rela, Some(Mode::DIR)).is_ok_and(|p| p.is_excluded()) {
+        return false;
+    }
     let Ok(entries) = std::fs::read_dir(full) else {
         return true;
     };
     for entry in entries.flatten() {
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => {
-                if dir_holds_a_file(&entry.path()) {
-                    return true;
-                }
-            }
-            _ => return true,
+        let name = gix::path::into_bstr(PathBuf::from(entry.file_name())).into_owned();
+        if name == ".git" {
+            return true;
+        }
+        let mut child = rela.to_owned();
+        child.push(b'/');
+        child.extend_from_slice(&name);
+        let found = match entry.file_type() {
+            Ok(t) if t.is_dir() => holds_untracked(excludes, &entry.path(), child.as_bstr()),
+            _ => !excludes
+                .at_entry(child.as_bstr(), Some(Mode::FILE))
+                .is_ok_and(|p| p.is_excluded()),
+        };
+        if found {
+            return true;
         }
     }
     false

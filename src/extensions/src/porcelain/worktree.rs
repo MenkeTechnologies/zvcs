@@ -3117,15 +3117,15 @@ fn add(args: &[String]) -> Result<ExitCode> {
             num_entries: Some(0),
             children: Vec::new(),
         }));
-        gix::index::File::from_state(empty, admin.join("index")).write_to(
-            std::fs::File::create(admin.join("index"))?,
-            crate::config::index_write_options(&repo),
-        )?;
+
         // The `reset --hard` over the unborn `HEAD` moves no ref, and ends in
         // `remove_branch_state()` (builtin/reset.c:542-543) all the same.
         let wt_repo = gix::open_opts(&admin, repo.open_options().clone())?;
         let reset_child = add_child_setup(&repo, &admin, path_arg, true);
-        crate::setup::as_child(&admin, reset_child, || super::reset::remove_branch_state(&wt_repo, false))?;
+        crate::setup::as_child(&admin, reset_child, || {
+            write_reset_index(&wt_repo, empty)?;
+            super::reset::remove_branch_state(&wt_repo, false)
+        })?;
         if lock_it {
             let reason = lock_reason.unwrap_or_else(|| "added with --lock".to_string());
             write_file(&admin.join("locked"), &reason)?;
@@ -3138,27 +3138,22 @@ fn add(args: &[String]) -> Result<ExitCode> {
     // dereferences to already names the same commit, so the branch update is a no-op while the
     // symref's own log-only entry is still appended. A detached `HEAD` updates itself to the value
     // it already holds and logs nothing.
-    match &wt_repo {
-        Some(_) => {
-            if checkout {
-                // The reset is a child process (builtin/worktree.c:400), so it reads the
-                // `config.worktree` `copy_filtered_worktree_config()` just wrote; the repository
-                // opened for the `HEAD` write predates that copy.
-                let wt_repo = gix::open_opts(&admin, repo.open_options().clone())?;
-                let reset_child = add_child_setup(&repo, &admin, path_arg, true);
-                crate::setup::as_child(&admin, reset_child, || reset_ref_updates(&wt_repo, start.oid()))?;
-            }
-        }
-        None => {
-            // The creation of `HEAD` is logged first; the reset's own `HEAD` line is the
-            // transaction's, appended below.
-            write_worktree_reflog(&repo, &admin, start.oid())?;
-            if checkout {
-                let wt_repo = gix::open_opts(&admin, repo.open_options().clone())?;
-                let reset_child = add_child_setup(&repo, &admin, path_arg, true);
-                crate::setup::as_child(&admin, reset_child, || reset_ref_updates(&wt_repo, start.oid()))?;
-            }
-        }
+    if wt_repo.is_none() {
+        // The creation of `HEAD` is logged first; the reset's own `HEAD` line is the
+        // transaction's, appended below.
+        write_worktree_reflog(&repo, &admin, start.oid())?;
+    }
+    if checkout {
+        // The reset is a child process (builtin/worktree.c:400), so it reads the
+        // `config.worktree` `copy_filtered_worktree_config()` just wrote; the repository
+        // opened for the `HEAD` write predates that copy. It writes the work tree and the
+        // index ahead of the refs (builtin/reset.c:489-541).
+        let wt_repo = gix::open_opts(&admin, repo.open_options().clone())?;
+        let reset_child = add_child_setup(&repo, &admin, path_arg, true);
+        crate::setup::as_child(&admin, reset_child, || {
+            checkout_into(&repo, &wt_repo, &path, start.oid(), sparse)?;
+            reset_ref_updates(&wt_repo, start.oid())
+        })?;
     }
 
     // `add_worktree()` writes `initializing` into `locked` for the duration of the setup and
@@ -3169,9 +3164,6 @@ fn add(args: &[String]) -> Result<ExitCode> {
         write_file(&admin.join("locked"), &reason)?;
     }
 
-    if checkout {
-        checkout_into(&repo, &admin, &path, start.oid(), sparse)?;
-    }
 
     // The `HEAD is now at …` line comes from the checkout itself, so
     // `--no-checkout` has nothing to report.
@@ -4201,11 +4193,13 @@ fn write_worktree_reflog(repo: &gix::Repository, admin: &Path, oid: ObjectId) ->
     let text = format!("{} {} {sig}\n", zero.to_hex(), oid.to_hex());
     // `log_ref_setup()` (refs/files-backend.c) resolves an unset `core.logAllRefUpdates` to
     // `LOG_REFS_NORMAL` in a non-bare repository, which logs `HEAD`
-    // (`should_autocreate_reflog()`, refs.c:1064-1078); only an explicit `false` leaves the new
-    // worktree without `logs/HEAD`.
+    // (`should_autocreate_reflog()`, refs.c:1064-1078); an explicit `false`, or no setting in a
+    // command run without a work tree, leaves the new `HEAD` unlogged.
     let config = repo.config_snapshot();
-    let never = config.string("core.logAllRefUpdates").is_some_and(|v| !v.eq_ignore_ascii_case(b"always"))
-        && config.boolean("core.logAllRefUpdates") == Some(false);
+    let never = match config.string("core.logAllRefUpdates") {
+        Some(v) => !v.eq_ignore_ascii_case(b"always") && config.boolean("core.logAllRefUpdates") == Some(false),
+        None => repo.workdir().is_none(),
+    };
     if never {
         return Ok(());
     }
@@ -4316,9 +4310,24 @@ fn copy_filtered_worktree_config(repo: &gix::Repository, admin: &Path) {
     }
 }
 
+/// The index write of the `reset --hard` that fills a new worktree (builtin/worktree.c:397-407),
+/// `post-index-change` hook and all. There is no index to read before it, which
+/// `tweak_split_index()` splits all the same under `core.splitIndex` (read-cache.c:1945-1960).
+fn write_reset_index(wt_repo: &gix::Repository, state: gix::index::State) -> Result<()> {
+    use gix::index::file::split::Request;
+    let mut index = gix::index::File::from_state(state, wt_repo.index_path());
+    let request = match crate::config::split_index(wt_repo) {
+        Some(true) => Request::NewShared,
+        _ => Request::Keep,
+    };
+    crate::index_racy::mark_updated_workdir();
+    crate::index_racy::write_split(wt_repo, &mut index, crate::config::index_write_options(wt_repo), request)?;
+    Ok(())
+}
+
 fn checkout_into(
     repo: &gix::Repository,
-    admin: &Path,
+    wt_repo: &gix::Repository,
     path: &Path,
     oid: ObjectId,
     sparse: bool,
@@ -4339,9 +4348,8 @@ fn checkout_into(
     // (dir.c:798-936).
     let patterns = match sparse {
         true => {
-            let wt_repo = gix::open_opts(admin, repo.open_options().clone())?;
             let cone = wt_repo.config_snapshot().boolean("core.sparseCheckoutCone").unwrap_or(false);
-            super::sparse_checkout::UnpackPatterns::load_with_warnings(&wt_repo, cone)
+            super::sparse_checkout::UnpackPatterns::load_with_warnings(wt_repo, cone)
         }
         false => None,
     };
@@ -4375,7 +4383,6 @@ fn checkout_into(
     // the index is dated by stays racily clean (`is_racy_timestamp()`, read-cache.c:355-373),
     // so a later `ie_match_stat()` compares its content — through the attribute lookup that
     // loads the sparse patterns (attr.c:821) — as it does after stock git's checkout.
-    let write_options = crate::config::index_write_options(repo);
     let opts = repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
     let odb = repo.objects.clone().into_arc()?;
     crate::worktree::checkout_subset(
@@ -4387,8 +4394,7 @@ fn checkout_into(
         &std::sync::atomic::AtomicBool::default(),
         opts,
     )?;
-    index.write_to(std::fs::File::create(admin.join("index"))?, write_options)?;
-    Ok(())
+    write_reset_index(wt_repo, index.into())
 }
 
 // ---------------------------------------------------------------------------

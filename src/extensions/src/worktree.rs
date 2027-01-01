@@ -108,15 +108,15 @@ pub fn checkout_subset_with_attributes<Find>(
     bytes: &dyn gix::features::progress::Count,
     should_interrupt: &AtomicBool,
     options: gix::worktree::state::checkout::Options,
-) -> Result<(), gix::worktree::state::checkout::Error>
+) -> Result<Vec<gix::worktree::state::checkout::ErrorRecord>, gix::worktree::state::checkout::Error>
 where
     Find: gix::objs::Find + Send + Clone,
 {
     if index.entries().is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let carried = carry_attribute_files(index, attr_source);
-    let res = checkout_subset(index, dir, objects, files, bytes, should_interrupt, options);
+    let res = checkout_subset_errors(index, dir, objects, files, bytes, should_interrupt, options);
     if !carried.is_empty() {
         index.remove_entries(|_, path, _| carried.iter().any(|p| p[..] == path[..]));
     }
@@ -201,8 +201,47 @@ pub fn checkout_subset<Find>(
 where
     Find: gix::objs::Find + Send + Clone,
 {
+    checkout_subset_errors(index, dir, objects, files, bytes, should_interrupt, options).map(|_| ())
+}
+
+/// Print what `checkout_entry()` says about each entry it could not write, and answer its
+/// `errs`: `error: unable to create file <path>: <strerror>` (entry.c:384),
+/// `error: unable to unlink old '<path>': <strerror>` (entry.c:578) or
+/// `error: unable to create symlink <path>: <strerror>` (entry.c:331).
+pub fn report_write_errors(errors: &[gix::worktree::state::checkout::ErrorRecord]) -> bool {
+    use gix::worktree::state::checkout::{Error, WriteStep};
+    for record in errors {
+        let message = match record.error.downcast_ref::<Error>() {
+            Some(Error::Write { source, step, path }) => {
+                let path = match step {
+                    WriteStep::UnlinkOld => format!("'{path}'"),
+                    WriteStep::CreateFile | WriteStep::CreateSymlink => path.to_string(),
+                };
+                format!("{} {path}: {}", step.describe(), crate::external::strerror(source))
+            }
+            _ => record.error.to_string(),
+        };
+        crate::fatal::write_report("error: ", &message);
+    }
+    !errors.is_empty()
+}
+
+/// [`checkout_subset`], answering the entries `Options::keep_going_on_write_error` let it go
+/// on after, in index order. None of them is marked up to date.
+pub fn checkout_subset_errors<Find>(
+    index: &mut gix::index::State,
+    dir: impl Into<PathBuf>,
+    objects: Find,
+    files: &dyn gix::features::progress::Count,
+    bytes: &dyn gix::features::progress::Count,
+    should_interrupt: &AtomicBool,
+    options: gix::worktree::state::checkout::Options,
+) -> Result<Vec<gix::worktree::state::checkout::ErrorRecord>, gix::worktree::state::checkout::Error>
+where
+    Find: gix::objs::Find + Send + Clone,
+{
     if index.entries().is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let dir = dir.into();
 
@@ -237,7 +276,7 @@ where
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                let fresh = is_up_to_date(entry, backing, &dir, options.stat_options);
+                let fresh = is_up_to_date(entry, backing, &dir, options.stat_options, index.timestamp().unix_seconds());
                 if fresh && !entry.flags.contains(gix::index::entry::Flags::SKIP_WORKTREE) {
                     up_to_date += 1;
                 }
@@ -261,11 +300,9 @@ where
         crate::unpack_sparse::check_updates_writes();
     }
     if stale.len() == index.entries().len() {
-        let res = gix::worktree::state::checkout(index, dir, objects, files, bytes, should_interrupt, options);
-        if res.is_ok() {
-            mark_written_uptodate(index.entries_mut());
-        }
-        return res.map(|_| ());
+        let errors = written_errors(gix::worktree::state::checkout(index, dir, objects, files, bytes, should_interrupt, options)?);
+        mark_written_uptodate(index, &errors);
+        return Ok(errors);
     }
 
     // Narrow the state to the entries that still need writing, check those out, then put
@@ -275,19 +312,29 @@ where
     let mut all = index.swap_entries(Vec::new());
     if stale.is_empty() {
         index.swap_entries(all);
-        return Ok(());
+        return Ok(Vec::new());
     }
     index.swap_entries(stale.iter().map(|&i| all[i].clone()).collect());
-    let res = gix::worktree::state::checkout(index, dir, objects, files, bytes, should_interrupt, options);
-    let mut written = index.swap_entries(Vec::new());
-    if res.is_ok() {
-        mark_written_uptodate(&mut written);
+    let res = gix::worktree::state::checkout(index, dir, objects, files, bytes, should_interrupt, options).map(written_errors);
+    if let Ok(errors) = &res {
+        mark_written_uptodate(index, errors);
     }
+    let written = index.swap_entries(Vec::new());
     for (slot, entry) in stale.into_iter().zip(written) {
         all[slot] = entry;
     }
     index.swap_entries(all);
-    res.map(|_| ())
+    res
+}
+
+/// The entries a checkout could not write, in the order `check_updates()` and
+/// `checkout_worktree()` reach them, whichever thread came upon each.
+fn written_errors(
+    outcome: gix::worktree::state::checkout::Outcome,
+) -> Vec<gix::worktree::state::checkout::ErrorRecord> {
+    let mut errors = outcome.errors;
+    errors.sort_by(|a, b| a.path.cmp(&b.path));
+    errors
 }
 
 /// Put what a checkout of `written` recorded back onto `index`: the stat of each file it
@@ -334,12 +381,18 @@ pub fn carry_written_stat(written: &gix::index::State, index: &mut gix::index::S
 /// an entry that is `!ce_uptodate(ce)`, both in `do_write_index()`'s smudge and in
 /// `prepare_to_write_split_index()`. An entry the checkout skipped — `SKIP_WORKTREE` — was
 /// not written and is not marked.
-fn mark_written_uptodate(entries: &mut [gix::index::Entry]) {
+fn mark_written_uptodate(
+    index: &mut gix::index::State,
+    failed: &[gix::worktree::state::checkout::ErrorRecord],
+) {
     use gix::index::entry::{Flags, Mode};
     // `fill_stat_cache_info()` sets `CE_VALID` before it looks at the file type (read-cache.c:197),
     // so under `core.ignoreStat` every entry written carries it, symlinks included.
     let valid = crate::default_config::assume_unchanged();
-    for entry in entries {
+    for (entry, path) in index.entries_mut_with_paths() {
+        if failed.iter().any(|record| record.path == path) {
+            continue;
+        }
         if valid
             && !entry.flags.contains(Flags::SKIP_WORKTREE)
             && matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE | Mode::SYMLINK)
@@ -366,15 +419,17 @@ fn mark_written_uptodate(entries: &mut [gix::index::Entry]) {
 ///    `ce_modified_check_fs()` — the branch it takes for a racily-clean entry, whose stat
 ///    cannot be trusted on its own.
 ///
-/// The content check is unconditional here rather than only for racy entries, which is the
-/// stricter of the two readings: it can only cause a file to be written that git would have
-/// left alone, never the reverse. It hashes the file raw, so a path whose blob went through
-/// a clean filter compares unequal and is rewritten — the same conservative direction.
+/// The content is read only when the stat cannot answer alone: for an entry racy against
+/// `indexed_at`, and for an index that has no timestamp, where nothing says which entries
+/// are. It hashes the file raw, so there a path whose blob went through a clean filter
+/// compares unequal and is rewritten, which can only write a file git would have left alone.
+/// A non-racy match is taken at its word (read-cache.c:431-436), filter or not.
 fn is_up_to_date(
     entry: &gix::index::Entry,
     backing: &gix::index::PathStorageRef,
     dir: &std::path::Path,
     stat_options: gix::index::entry::stat::Options,
+    indexed_at: i64,
 ) -> bool {
     use gix::index::entry::Mode;
     // A `SKIP_WORKTREE` entry is never written — `chunk::process()` (gix-worktree-state)
@@ -423,6 +478,9 @@ fn is_up_to_date(
     };
     if !entry.stat.matches(&disk, stat_options) {
         return false;
+    }
+    if indexed_at != 0 && indexed_at > i64::from(entry.stat.mtime.secs) {
+        return true;
     }
     let content = if md.is_symlink() {
         let Ok(target) = std::fs::read_link(&full) else {
@@ -500,6 +558,18 @@ impl UpdatingFiles {
     }
 }
 
+/// `check_leading_path(name, len, 1) >= 0` (symlinks.c:220-256), on which `unlink_entry()`
+/// returns without removing anything (entry.c:602-603): a leading directory of `path` is
+/// missing, or is something other than a real directory. Going on would unlink through a
+/// symbolic link and take a file the entry does not name.
+pub fn has_no_real_parent(workdir: &std::path::Path, path: &gix::bstr::BStr) -> bool {
+    use gix::bstr::ByteSlice;
+    path.find_iter(b"/").any(|at| {
+        let dir = workdir.join(gix::path::from_bstr(path[..at].as_bstr()).as_ref());
+        !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+    })
+}
+
 pub fn prune_empty_dirs(workdir: &std::path::Path, full: &std::path::Path) {
     let original: Option<&std::path::Path> = original_cwd();
     let mut cur = full.parent();
@@ -562,7 +632,7 @@ pub fn up_to_date_paths(
     index
         .entries()
         .iter()
-        .filter(|entry| is_up_to_date(entry, backing, dir, stat_options))
+        .filter(|entry| is_up_to_date(entry, backing, dir, stat_options, index.timestamp().unix_seconds()))
         .map(|entry| entry.path_in(backing).to_owned())
         .collect()
 }

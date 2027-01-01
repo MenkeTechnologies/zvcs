@@ -448,9 +448,22 @@ fn verify_two_way_core(
         true => None,
         false => Some(SkipWorktreeUptodate::new(repo, index, sparse_patterns(repo))?),
     };
+    // The status pass calls an entry below a symbolic link removed (`check_removed()`), while
+    // `verify_uptodate_1()` asks a bare `lstat()`, which finds the file the link leads to.
+    let behind_link = |path: &BString| {
+        repo.workdir()
+            .is_some_and(|dir| crate::porcelain::check_ignore::has_symlink_leading_path(dir, path.as_bstr()))
+    };
     let uptodate = |path: &BString, mode: Mode| {
         if let (Some(entry), Some(check)) = (skipped.get(path), &skip_check) {
             return !check.rejects(repo, entry, path.as_bstr());
+        }
+        if mode != Mode::COMMIT && behind_link(path) {
+            let found = crate::porcelain::read_tree::StatCtx::new(repo, index)
+                .ok()
+                .zip(index.entry_by_path(path.as_bstr()))
+                .map(|(stat, entry)| stat.probe(repo, entry, path.as_bstr()));
+            return found != Some(crate::porcelain::read_tree::Probe::Changed);
         }
         if mode != Mode::COMMIT {
             if let Some(uptodate) = checkout_compare.and_then(|compare| compare.uptodate(repo, path)) {

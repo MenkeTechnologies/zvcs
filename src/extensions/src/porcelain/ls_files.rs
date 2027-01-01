@@ -1787,11 +1787,14 @@ fn entry_worktree_change(
     // `direct` (an `--with-tree` overlay entry) forces the per-entry lstat+hash
     // path below; otherwise a non-conflicted entry is resolved from the cached
     // index-status buckets.
-    if !direct && !state.conflicted.contains(path) {
-        let deleted = state.removed.contains(path);
-        return (deleted, deleted || state.modified.contains(path));
+    let removed = state.removed.contains(path);
+    if !direct && !removed && !state.conflicted.contains(path) {
+        return (false, state.modified.contains(path));
     }
 
+    // "Removed" is `check_removed()`'s word, which a directory in the file's place and a
+    // path reached through a symbolic link earn too. `show_files()` asks a bare `lstat()`
+    // (builtin/ls-files.c:467-483) and finds something there.
     let Some(workdir) = repo.workdir() else {
         return (false, false);
     };
@@ -1800,6 +1803,9 @@ fn entry_worktree_change(
     let Ok(meta) = std::fs::symlink_metadata(&full) else {
         return (true, true);
     };
+    if meta.is_dir() {
+        return (false, entry.mode != gix::index::entry::Mode::COMMIT);
+    }
     // A symlink's "content" in git terms is its target, not the linked file.
     let content: Vec<u8> = if meta.is_symlink() {
         match std::fs::read_link(&full) {

@@ -1572,7 +1572,8 @@ pub(crate) fn run_post_checkout(
         None,
     )
     .unwrap_or(true);
-    if ok {
+    let writeout_error = changed && WRITEOUT_ERROR.load(std::sync::atomic::Ordering::Relaxed);
+    if ok && !writeout_error {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -2568,6 +2569,7 @@ fn restore_conflict_stage(
         0
     };
 
+    let mut write_errs = false;
     if !keep.is_empty() {
         // Build a stage-0 view holding exactly the chosen entries and check it out;
         // the real index is never rewritten, so conflicts survive.
@@ -2583,7 +2585,7 @@ fn restore_conflict_stage(
         // `checkout_paths()` writes through `state.istate = the_repository->index`
         // (builtin/checkout.c:412), so the attributes come from the full index.
         checkout_worktree_convert_attrs(repo, &index, &subset);
-        checkout_subset(repo, &mut subset, &index, &should_interrupt, &crate::worktree::UpdatingFiles::off())?;
+        write_errs = checkout_interleaved(repo, &mut subset, &[], &HashSet::new(), &index, &should_interrupt)?.1;
     }
 
     if had_error {
@@ -2596,7 +2598,8 @@ fn restore_conflict_stage(
         );
     }
     let head = head_commit_id(repo);
-    Ok(run_post_checkout(repo, head, head, false))
+    let code = run_post_checkout(repo, head, head, false);
+    Ok(if write_errs { ExitCode::from(255) } else { code })
 }
 
 // --- DWIM (`--guess`) ------------------------------------------------------
@@ -3103,14 +3106,13 @@ fn restore_from_index(
     sparse_dirs.truncate_at_abort(repo, &mut subset, &mut Vec::new());
     checkout_worktree_convert_attrs(repo, &index, &subset);
     drop_uptodate(repo, &mut subset, &index, &|_, _| false)?;
-    checkout_subset(repo, &mut subset, &index, &should_interrupt, &crate::worktree::UpdatingFiles::off())?;
-    let sparse_errs = sparse_dirs.checkout_worktree(repo)?;
+    let (fresh, write_errs) = checkout_interleaved(repo, &mut subset, &[], &HashSet::new(), &index, &should_interrupt)?;
+    let sparse_errs = sparse_dirs.checkout_worktree(repo)? | write_errs;
 
     // Refresh stat info in the real index for the restored paths so a later
     // status stays cheap; content ids are unchanged. An unmerged path has no
     // stage-0 entry to refresh and its worktree file is a conflicted merge, so
     // it is left out.
-    let fresh = stats_by_path(&subset);
     // The pathspec form never runs `unpack_trees()`: `checkout_paths()` rewrites the entries it
     // takes from the source tree through `add_index_entry()`, and each of those invalidates the
     // path in the cache-tree. `update_some()` (builtin/checkout.c:219-229) leaves an entry alone
@@ -3375,8 +3377,10 @@ fn restore_from_tree(
     checkout_worktree_convert_attrs(repo, &index, &subset);
     sparse_dirs.truncate_at_abort(repo, &mut subset, &mut to_remove);
     drop_uptodate(repo, &mut subset, &index, &replaced_by_tree)?;
-    let fresh = checkout_interleaved(repo, &mut subset, &to_remove, &index, &should_interrupt)?;
-    let sparse_errs = sparse_dirs.checkout_worktree(repo)?;
+    let removed_gitlinks = gitlinks_among(&index, &to_remove);
+    let (fresh, write_errs) =
+        checkout_interleaved(repo, &mut subset, &to_remove, &removed_gitlinks, &index, &should_interrupt)?;
+    let sparse_errs = sparse_dirs.checkout_worktree(repo)? | write_errs;
 
     // Fold the tree's blobs (with fresh checkout stats) into the real index.
     let mut pushed = false;
@@ -3388,6 +3392,9 @@ fn restore_from_tree(
     index.remove_entries(|_, path, entry| {
         entry.stage() != gix::index::entry::Stage::Unconflicted && matched_set.contains(&path.to_owned())
     });
+    // The same flag drops an entry a new path turns into a directory, and the entries below
+    // one it turns into a file.
+    super::update_index::remove_file_directory_conflicts(&mut index, matched.iter());
     // `update_some()` (builtin/checkout.c:219-229) replaces an entry only when its mode or id
     // differs, and `add_index_entry()` invalidates the cache-tree along that path; an entry the
     // tree already agrees with is left in place and invalidates nothing.
@@ -3973,6 +3980,10 @@ fn reset_preserves_ignored() -> bool {
 /// `--[no-]recurse-submodules`, else `submodule.recurse`. Every other caller of the
 /// unpack paths below — `rebase` checking out its branch — leaves it off.
 static RECURSE_SUBMODULES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `merge_working_tree()`'s `writeout_error` (builtin/checkout.c:755, :781), which
+/// `switch_branches()` turns into exit status 1 (:1280).
+static WRITEOUT_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Record this `checkout`/`switch` invocation's `should_update_submodules()`.
 pub(super) fn set_recurse_submodules(on: bool) {
@@ -4569,10 +4580,14 @@ pub(super) fn reset_worktree_to_tree(repo: &gix::Repository, new_tree: ObjectId)
 
     // `oneway_merge()` builds `o->result` out of the tree alone, so the index
     // `check_updates()` reads attributes from is the new tree's (unpack-trees.c:399).
-    checkout_subset(repo, &mut subset, &new_index, &should_interrupt, &updating)?;
+    let mut errs = checkout_subset(repo, &mut subset, &new_index, &should_interrupt, &updating)?;
     if let Some(subs) = subs.as_mut() {
         let wrote_gitmodules = subset.entry_by_path(".gitmodules".into()).is_some();
-        subs.checkout_gitlinks(&gitlinks, wrote_gitmodules)?;
+        errs |= subs.checkout_gitlinks(&gitlinks, wrote_gitmodules)?;
+    }
+    // `reset_tree()`'s `case -2: *writeout_error = 1;` (builtin/checkout.c:780-789).
+    if errs {
+        WRITEOUT_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     updating.stop();
 
@@ -4648,14 +4663,17 @@ pub(super) fn show_local_changes(rev: &str, quiet: bool) -> Result<()> {
 }
 
 /// Check out the entries currently held in `index` into the worktree, overwriting
-/// existing files (filters, mode and symlink handling applied by gitoxide).
+/// existing files (filters, mode and symlink handling applied by gitoxide). An entry
+/// that cannot be written is reported and the rest still go out, as the
+/// `errs |= checkout_entry(...)` loops do (unpack-trees.c:483-498,
+/// builtin/checkout.c:465-491); returns that `errs`.
 fn checkout_subset(
     repo: &gix::Repository,
     index: &mut gix::index::File,
     attr_source: &gix::index::State,
     should_interrupt: &AtomicBool,
     updating: &crate::worktree::UpdatingFiles,
-) -> Result<()> {
+) -> Result<bool> {
     let workdir = repo
         .workdir()
         .ok_or_else(|| anyhow!("bare repository has no worktree to update"))?
@@ -4677,12 +4695,13 @@ fn checkout_subset(
         .checkout_options(gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree)?;
     opts.destination_is_initially_empty = false;
     opts.overwrite_existing = true;
+    opts.keep_going_on_write_error = true;
     opts.on_entry = updating.hook();
     let odb = repo.objects.clone().into_arc()?;
     // `state->istate` is the whole index, never the paths being written, so the
     // attribute files of `attr_source` ride along — see
     // [`crate::worktree::checkout_subset_with_attributes`].
-    crate::worktree::checkout_subset_with_attributes(
+    let errors = crate::worktree::checkout_subset_with_attributes(
         index,
         attr_source,
         workdir.as_path(),
@@ -4692,7 +4711,7 @@ fn checkout_subset(
         should_interrupt,
         opts,
     )?;
-    Ok(())
+    Ok(crate::worktree::report_write_errors(&errors))
 }
 
 /// `checkout_worktree()`'s loop over the matched entries (builtin/checkout.c:465-491):
@@ -4702,17 +4721,53 @@ fn checkout_subset(
 ///
 /// A removal is `unlink_entry()`, whose `schedule_dir_for_removal()` lets
 /// `remove_scheduled_dirs()` take a directory the removal emptied.
+///
+/// Under `--recurse-submodules` a gitlink that `.gitmodules` names is moved to its commit
+/// (`checkout_entry_ca()`, entry.c:517-535) and a removed one is moved to nothing
+/// (`unlink_entry()`, entry.c:595-608). The second value is `errs`.
+///
+/// `removed_gitlinks` names the paths of `remove` that were gitlinks.
 pub(super) fn checkout_interleaved(
     repo: &gix::Repository,
     subset: &mut gix::index::File,
     remove: &[BString],
+    removed_gitlinks: &HashSet<BString>,
     attr_source: &gix::index::State,
     should_interrupt: &AtomicBool,
-) -> Result<HashMap<BString, (ObjectId, Mode, Stat)>> {
+) -> Result<(HashMap<BString, (ObjectId, Mode, Stat)>, bool)> {
     let off = crate::worktree::UpdatingFiles::off();
+    let mut subs = submodule_recursion(repo)?;
+    let gitlinks = match &subs {
+        Some(subs) => {
+            let backing = subset.path_backing();
+            subs.gitlinks(subset, subset.entries().iter().map(|e| e.path_in(backing)))
+        }
+        None => Vec::new(),
+    };
+    // A moved submodule's entry keeps the stat data it had: `checkout_entry_ca()` returns
+    // ahead of `write_entry()`'s `update_ce_after_write()`.
+    let moved: Vec<(BString, (ObjectId, Mode, Stat))> = gitlinks
+        .iter()
+        .map(|g| {
+            let stat = attr_source
+                .entry_by_path(g.path.as_bstr())
+                .filter(|e| e.id == g.id && e.mode == Mode::COMMIT)
+                .map_or_else(Stat::default, |e| e.stat);
+            (g.path.clone(), (g.id, Mode::COMMIT, stat))
+        })
+        .collect();
+    if !gitlinks.is_empty() {
+        subset.remove_entries(|_, _, e| e.mode == Mode::COMMIT);
+    }
+    let mut errs = false;
     if remove.is_empty() {
-        checkout_subset(repo, subset, attr_source, should_interrupt, &off)?;
-        return Ok(stats_by_path(subset));
+        errs |= checkout_subset(repo, subset, attr_source, should_interrupt, &off)?;
+        if let Some(subs) = subs.as_mut() {
+            errs |= subs.checkout_gitlinks(&gitlinks, false)?;
+        }
+        let mut fresh = stats_by_path(subset);
+        fresh.extend(moved);
+        return Ok((fresh, errs));
     }
     let writes: Vec<BString> = {
         let backing = subset.path_backing();
@@ -4728,7 +4783,7 @@ pub(super) fn checkout_interleaved(
         let keep: HashSet<&BString> = batch.iter().collect();
         let mut part = subset.clone();
         part.remove_entries(|_, path, _| !keep.contains(&path.to_owned()));
-        checkout_subset(repo, &mut part, attr_source, should_interrupt, &off)?;
+        errs |= checkout_subset(repo, &mut part, attr_source, should_interrupt, &off)?;
         fresh.extend(stats_by_path(&part));
         Ok(())
     };
@@ -4737,10 +4792,27 @@ pub(super) fn checkout_interleaved(
         let end = next_write + writes[next_write..].partition_point(|w| w < path);
         write_batch(&writes[next_write..end], &mut fresh)?;
         next_write = end;
-        unlink_entry(repo, BStr::new(path), attr_source.entry_by_path(BStr::new(path)).map(|e| e.mode));
+        let mode = removed_gitlinks.contains(path).then_some(Mode::COMMIT);
+        unlink_entry_recursing(repo, BStr::new(path), mode, subs.as_ref())?;
     }
     write_batch(&writes[next_write..], &mut fresh)?;
-    Ok(fresh)
+    if let Some(subs) = subs.as_mut() {
+        errs |= subs.checkout_gitlinks(&gitlinks, false)?;
+    }
+    fresh.extend(moved);
+    Ok((fresh, errs))
+}
+
+/// Those of `paths` that `index` holds as gitlinks.
+pub(super) fn gitlinks_among<'a>(
+    index: &gix::index::State,
+    paths: impl IntoIterator<Item = &'a BString>,
+) -> HashSet<BString> {
+    paths
+        .into_iter()
+        .filter(|path| index.entry_by_path(path.as_bstr()).is_some_and(|e| e.mode == Mode::COMMIT))
+        .cloned()
+        .collect()
 }
 
 /// `unlink_entry()`'s removal (entry.c:200-203, unpack-trees.c:350-374): `remove_or_warn()`
@@ -4767,6 +4839,9 @@ pub(super) fn unlink_entry_recursing(
     };
     if let (Some(subs), Some(Mode::COMMIT)) = (subs, mode) {
         subs.unlink_entry(path)?;
+    }
+    if repo.workdir().is_some_and(|workdir| crate::worktree::has_no_real_parent(workdir, path)) {
+        return Ok(());
     }
     let (op, removed) = if mode == Some(Mode::COMMIT) {
         ("rmdir", std::fs::remove_dir(&full))

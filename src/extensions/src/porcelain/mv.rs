@@ -27,6 +27,7 @@
 //! becomes skip-worktree, its file unlinked or, when dirty, kept and named.
 
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -105,6 +106,9 @@ struct Plan {
     /// parallel to `remaps`: set for an entry `--sparse` moves in the index
     /// alone because it is skip-worktree and not on disk (builtin/mv.c:340-351).
     sparse_remaps: Vec<bool>,
+    /// `submodule_gitfiles[argc + j]` for each gitlink of a directory source's
+    /// expansion, by its old path.
+    submodules: HashMap<String, Option<PathBuf>>,
 }
 
 pub fn mv(args: &[String]) -> Result<ExitCode> {
@@ -478,6 +482,13 @@ pub fn mv(args: &[String]) -> Result<ExitCode> {
                     }
                     return fatal(format!("destination exists, source={old}, destination={new}"));
                 }
+            } else if std::fs::symlink_metadata(workdir.join(&old)).is_ok_and(|m| m.is_dir()) {
+                // `dir_check` (builtin/mv.c:364-377): an expanded entry that is a directory
+                // on disk is a submodule moving along, past the sparse gate.
+                match submodule_gitfile_path(&index, &workdir, &old)? {
+                    Ok(gitfile) => plan.submodules.insert(old.clone(), gitfile),
+                    Err(message) => return fatal(message),
+                };
             } else if !ignore_sparse {
                 let mut skip_sparse = false;
                 for end in [&old, &new] {
@@ -666,6 +677,15 @@ pub fn mv(args: &[String]) -> Result<ExitCode> {
                 println!("Renaming {old} to {new}");
             }
             if !dry_run {
+                // builtin/mv.c:595-602, for a submodule the directory took along.
+                if let Some(gitfile) = plan.submodules.get(old) {
+                    if update_path_in_gitmodules(&workdir, old, new)? {
+                        gitmodules_modified = true;
+                    }
+                    if let Some(git_dir) = gitfile {
+                        super::submodule_move::connect_work_tree_and_git_dir(&workdir.join(new), git_dir, true)?;
+                    }
+                }
                 let sparse = plan.sparse_remaps.get(at).copied().unwrap_or(false);
                 if let Err(message) = sparse_moves.move_entry(&mut index, old, new, sparse) {
                     return fatal(message);
@@ -996,6 +1016,7 @@ fn plan_source(
                     index_only: false,
                     skip_worktree_dir: false,
                     sparse_remaps: Vec::new(),
+                    submodules: HashMap::new(),
                 }));
             }
             if is_tracked(index, &dst_rel) && !force {
@@ -1012,6 +1033,7 @@ fn plan_source(
                 index_only: true,
                 skip_worktree_dir: false,
                 sparse_remaps: Vec::new(),
+                submodules: HashMap::new(),
             }));
         }
     };
@@ -1042,21 +1064,11 @@ fn plan_source(
         // this is a submodule move rather than a subtree remap. git refuses to
         // touch `.gitmodules` while it has unstaged edits, since it is about to
         // rewrite and restage it.
-        if let Some(mode) = tracked_mode(index, &src_rel) {
-            if mode != Mode::COMMIT {
-                return Ok(Planned::Die(format!(
-                    "Directory {src_rel} is in index and no submodule?"
-                )));
-            }
-            if gitmodules_has_unstaged_changes(index, workdir)? {
-                return Ok(Planned::Die(
-                    "Please stage your changes to .gitmodules or stash them to proceed".into(),
-                ));
-            }
-            // `read_gitfile()`: `Some(path)` for a `.git` file (a separate git
-            // dir that has to be repointed), `None` for an embedded `.git`
-            // directory (git's `SUBMODULE_WITH_GITDIR`).
-            submodule = Some(read_gitfile(&src_abs.join(".git")));
+        if is_tracked(index, &src_rel) {
+            submodule = match submodule_gitfile_path(index, workdir, &src_rel)? {
+                Ok(gitfile) => Some(gitfile),
+                Err(message) => return Ok(Planned::Die(message)),
+            };
             return Ok(Planned::Move(Plan {
                 src_abs,
                 dst_abs,
@@ -1068,6 +1080,7 @@ fn plan_source(
                 index_only: false,
                 skip_worktree_dir: false,
                 sparse_remaps: Vec::new(),
+                submodules: HashMap::new(),
             }));
         }
         // Directory: remap every stage-0 entry beneath `src_rel/`.
@@ -1310,6 +1323,7 @@ fn plan_source(
         index_only: false,
         skip_worktree_dir,
         sparse_remaps: Vec::new(),
+        submodules: HashMap::new(),
     }))
 }
 
@@ -1351,20 +1365,6 @@ fn tracked_mode(index: &gix::index::File, rel: &str) -> Option<Mode> {
         .map(|e| e.mode)
 }
 
-/// `read_gitfile()`: the git directory a `gitdir: <path>` file points at, made
-/// absolute against the file's own directory. `None` when `path` is not a
-/// gitfile — an embedded `.git` directory, or nothing at all.
-fn read_gitfile(path: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let target = text.strip_prefix("gitdir: ")?.trim_end_matches(['\n', '\r']);
-    let target = Path::new(target);
-    let joined = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        path.parent()?.join(target)
-    };
-    Some(joined.canonicalize().unwrap_or(joined))
-}
 
 /// `is_staging_gitmodules_ok()`: true when the worktree `.gitmodules` differs
 /// from the blob the index records, which is when git refuses to rewrite it.
@@ -1378,6 +1378,26 @@ fn gitmodules_has_unstaged_changes(index: &gix::index::File, workdir: &Path) -> 
     };
     let id = gix::objs::compute_hash(entry.id.kind(), gix::objs::Kind::Blob, &content)?;
     Ok(id != entry.id)
+}
+
+/// `submodule_gitfile_path()` (builtin/mv.c:104-121) for the index entry at `src`: the
+/// git directory its `.git` *file* names, or `None` — git's `SUBMODULE_WITH_GITDIR` —
+/// for an embedded `.git` directory and for a submodule that has none. The inner `Err`
+/// is what git dies with: an entry that is no gitlink, `.gitmodules` edits that the
+/// rewrite would stage along, or a gitfile `read_gitfile()` refuses (setup.c:960-1010).
+fn submodule_gitfile_path(
+    index: &gix::index::File,
+    workdir: &Path,
+    src: &str,
+) -> Result<std::result::Result<Option<PathBuf>, String>> {
+    if tracked_mode(index, src) != Some(Mode::COMMIT) {
+        return Ok(Err(format!("Directory {src} is in index and no submodule?")));
+    }
+    if gitmodules_has_unstaged_changes(index, workdir)? {
+        return Ok(Err("Please stage your changes to .gitmodules or stash them to proceed".into()));
+    }
+    Ok(super::rev_parse::read_gitfile_gently(&workdir.join(src).join(".git"))
+        .map_err(|err| super::rev_parse::gitfile_error_message(Path::new(&format!("{src}/.git")), err)))
 }
 
 /// `update_path_in_gitmodules()`: point the `submodule.<name>.path` of whichever

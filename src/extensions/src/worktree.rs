@@ -389,6 +389,11 @@ fn is_up_to_date(
         return false;
     }
     let path = entry.path_in(backing);
+    // `check_path()` answers "not there" for a path that crosses a symlink (entry.c:429-440):
+    // the checkout replaces the link with a directory, so a file seen through it does not count.
+    if crate::porcelain::check_ignore::has_symlink_leading_path(dir, path) {
+        return false;
+    }
     let Ok(rela) = gix::path::try_from_bstr(path) else {
         return false;
     };

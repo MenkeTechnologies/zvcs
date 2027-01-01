@@ -1747,6 +1747,7 @@ fn update_index_if_able_after(
     let cache_changed = changed
         || refreshed.dirty
         || (index.had_link() && crate::config::split_index(repo) == Some(false))
+        || index.split_index_ordered()
         || index.untracked_changed();
     // What the caller's in-core flag is left as: `refresh_cache_ent()` replaces only an
     // entry whose stat data it renewed, and a racily clean entry it verified is marked
@@ -1755,6 +1756,7 @@ fn update_index_if_able_after(
         || index.entries().len() != before.len()
         || index.entries().iter().zip(&before).any(|(e, stat)| e.stat != *stat)
         || (index.had_link() && crate::config::split_index(repo) == Some(false))
+        || index.split_index_ordered()
         || index.untracked_changed();
     if !(cache_changed || has_racy_timestamp(&index)) {
         return Ok(left_changed);

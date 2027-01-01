@@ -1436,7 +1436,8 @@ fn merge_with_strategies(
     // `create_autostash_ref()` and `save_state()` (builtin/merge.c:1759-1778)
     // bracket the whole loop, not each attempt: one snapshot is what every
     // `restore_state()` below rewinds to.
-    let stash = begin_autostash(repo, opts)?;
+    let mut changed = false;
+    let stash = begin_autostash(repo, opts, &mut changed)?;
     // A clean `--autostash` reaches `has_uncommitted_changes()`, whose
     // `run_diff_index()` dies in `unpack_trees()` (sequencer.c:4742-4743).
     if stash.is_none() && opts.autostash {
@@ -1453,8 +1454,8 @@ fn merge_with_strategies(
     // `save_state()` opens with a refresh of its own in the merge process, written back
     // when it moved stat data or an entry is racily clean (builtin/merge.c:350-354), so a
     // racily clean entry hashed under an unparsable `core.bigFileThreshold` dies here, in
-    // the parent, before any `stash create` child runs.
-    super::status::refresh_and_update_index_if_able(repo, false)?;
+    // the parent, before any `stash create` child runs. `cache_changed` outlives the write.
+    changed = super::status::refresh_and_update_index_if_able(repo, changed)?;
     // Without `--autostash`, `save_state()`'s `stash create` child dies in
     // `check_changes_tracked_files()` (builtin/stash.c:1264), and the parent
     // follows with `die(_("stash failed"))` (builtin/merge.c:365-366).
@@ -1483,13 +1484,15 @@ fn merge_with_strategies(
         if i > 0 {
             println!("Rewinding the tree to pristine...");
             restore_state(ctx.local_id, snapshot)?;
+            // `restore_state()` ends in `discard_index()` (builtin/merge.c:423-425).
+            changed = false;
         }
         if picks.len() != 1 {
             println!("Trying merge strategy {}...", pick.name);
         }
         // "Remember which strategy left the state in the working tree."
         wt = i;
-        match try_merge_strategy(repo, pick, ctx, opts)? {
+        match try_merge_strategy(repo, pick, ctx, opts, changed)? {
             Attempt::Done { code, autostash_applied } => {
                 end_autostash(repo, stash, autostash_applied)?;
                 return Ok(code);
@@ -1561,7 +1564,7 @@ fn merge_with_strategies(
         // paths out of the index the way `append_conflicts_hint()` does. It can
         // only land where the scoring run did — anything else means the rewind
         // did not restore the state the score was taken from.
-        match try_merge_strategy(repo, &picks[best], ctx, opts)? {
+        match try_merge_strategy(repo, &picks[best], ctx, opts, false)? {
             Attempt::Conflicts(_) => {}
             _ => unreachable!("the best strategy conflicted once and cannot now do otherwise"),
         }
@@ -1585,12 +1588,13 @@ fn try_merge_strategy(
     pick: &Pick,
     ctx: &MergeCtx<'_>,
     opts: &Opts,
+    changed: bool,
 ) -> Result<Attempt> {
     // `repo_refresh_and_write_index(…) < 0 → die(_("Unable to write index."))`
     // (builtin/merge.c:795-798), ahead of the dispatch: every back-end below
     // decides what it may overwrite from the index's `stat` data, and the two
     // that run as separate programs read that data back off the file.
-    let refreshed = refresh_and_write_index(repo)?;
+    let refreshed = refresh_and_write_index(repo, changed)?;
     if pick.kind.is_ort() {
         // `if (remoteheads->next) { error(…); return 2; }` (builtin/merge.c:809-812)
         if ctx.targets.len() > 1 {
@@ -2493,7 +2497,7 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
     // MERGE_AUTOSTASH if it stops). `cmd_merge` creates it per branch, not up front:
     // the fast-forward path prints `Updating <a>..<b>` first, the strategy loop creates
     // it just before the first attempt, and the up-to-date path never gets there at all.
-    let old_index = repo.index_or_load_from_head()?.into_owned();
+    let mut old_index = repo.index_or_load_from_head()?.into_owned();
     let head_tree = repo.find_object(local_id)?.peel_to_tree()?.id;
     let target_tree = repo.find_object(target_id)?.peel_to_tree()?.id;
 
@@ -2538,7 +2542,7 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
         if let Some(code) = unpack_trees_excludes_die(&repo) {
             return Ok(code);
         }
-        refresh_and_write_index(&repo)?;
+        refresh_and_write_index(&repo, false)?;
         // "Must first ensure that index matches HEAD before attempting a trivial
         // merge." — `repo_index_has_changes()` (builtin/merge.c:1712-1719). Its
         // refusal is `error:` alone: no `Merge with strategy … failed.` line,
@@ -2605,7 +2609,11 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
                 target_id.attach(&repo).shorten()?
             );
         }
-        let stash = begin_autostash(&repo, opts)?;
+        let stash = begin_autostash(&repo, opts, &mut false)?;
+        // The stash is followed by `discard_index()` and `repo_read_index()` (sequencer.c:4780-4782).
+        if stash.is_some() {
+            old_index = crate::index_open::or_empty(&repo)?;
+        }
         // `checkout_fast_forward()`'s `unpack_trees()` (merge.c) — or, under a
         // clean `--autostash`, `create_autostash_ref()` before it.
         if stash.is_none() {
@@ -2658,7 +2666,12 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
             target_id.attach(&repo).shorten()?
         );
     }
-    let stash = begin_autostash(&repo, opts)?;
+    let stash = begin_autostash(&repo, opts, &mut false)?;
+    // The stash is followed by `discard_index()` and `repo_read_index()` (sequencer.c:4780-4782):
+    // the fast-forward starts from the reset index, not from the staged entries just stashed.
+    if stash.is_some() {
+        old_index = crate::index_open::or_empty(&repo)?;
+    }
     // `checkout_fast_forward()`'s `unpack_trees()` (merge.c) — or, under a
     // clean `--autostash`, `create_autostash_ref()` before it.
     if stash.is_none() {
@@ -2791,7 +2804,7 @@ fn exit_status(code: ExitCode) -> u8 {
 /// `SKIP_IF_UNCHANGED` is the write flag: an index the refresh did not move is
 /// not rewritten. git's non-negative returns are both "carry on" — only a
 /// failed write is `< 0` — so a reported path does not stop the merge.
-fn refresh_and_write_index(repo: &gix::Repository) -> Result<Option<gix::index::File>> {
+fn refresh_and_write_index(repo: &gix::Repository, changed: bool) -> Result<Option<gix::index::File>> {
     if repo.workdir().is_none() {
         return Ok(None);
     }
@@ -2803,7 +2816,14 @@ fn refresh_and_write_index(repo: &gix::Repository) -> Result<Option<gix::index::
         None,
         None,
     )?;
-    if outcome.dirty {
+    // `write_locked_index(SKIP_IF_UNCHANGED)` asks `cache_changed` alone (read-cache.c:3332-3336),
+    // not `has_racy_timestamp()`: entries the refresh replaced, what the caller's in-core index
+    // already carried, and `tweak_split_index()`'s contribution on the read.
+    let cache_changed = changed
+        || outcome.entries_changed
+        || index.split_index_ordered()
+        || (index.had_link() && crate::config::split_index(repo) == Some(false));
+    if cache_changed {
         crate::index_racy::write(repo, &mut index)?;
     }
     Ok(Some(index))
@@ -2855,7 +2875,7 @@ fn merge_trivial(
 ) -> Result<ExitCode> {
     // `repo_refresh_and_write_index(…)` (builtin/merge.c:994-997) before
     // `write_tree_trivial()` turns the index into the merge commit's tree.
-    refresh_and_write_index(repo)?;
+    refresh_and_write_index(repo, false)?;
     let index = repo.open_index()?;
     let result_tree = index_tree(repo, &index)?;
     // A bare `printf` with no verbosity check, so `-q` keeps it too.
@@ -5040,17 +5060,21 @@ const MERGE_AUTOSTASH: &str = "MERGE_AUTOSTASH";
 /// a dirty worktree, snapshot the local changes into a stash-like commit, reset
 /// the tracked tree to `HEAD`, and remember the commit under `MERGE_AUTOSTASH`.
 /// A clean worktree stashes nothing, exactly as git's own dirty-check decides.
-fn begin_autostash(repo: &gix::Repository, opts: &Opts) -> Result<Option<ObjectId>> {
+///
+/// `changed` is the in-core index's `cache_changed`, which the refresh may set and only the
+/// `discard_index()` after a stash (sequencer.c:4780) clears.
+fn begin_autostash(repo: &gix::Repository, opts: &Opts, changed: &mut bool) -> Result<Option<ObjectId>> {
     if !opts.autostash {
         return Ok(None);
     }
     // `create_autostash_internal()` opens with a refresh written back when it moved stat
     // data or an entry is racily clean (sequencer.c:4736-4740), dirty tree or not.
-    super::status::refresh_and_update_index_if_able(repo, false)?;
+    *changed = super::status::refresh_and_update_index_if_able(repo, *changed)?;
     if !repo.is_dirty()? {
         return Ok(None);
     }
     let id = crate::porcelain::stash::create_autostash(repo)?;
+    *changed = false;
     repo.edit_reference(RefEdit {
         change: Change::Update {
             log: LogChange {

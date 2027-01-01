@@ -580,6 +580,18 @@ pub fn update_index(args: &[String]) -> Result<ExitCode> {
         filters: None,
         filters_quiet: None,
     };
+    // `repo_read_index()` (builtin/update-index.c:1110) ends in `post_read_index_from()`'s
+    // `tweak_split_index()` whether or not there was a file to read (read-cache.c:2382-2385,
+    // :1946-1960): `core.splitIndex=true` runs `add_split_index()` on an index that is not
+    // split, which sets `SPLIT_INDEX_ORDERED` (split-index.c:452-457), and `false` runs
+    // `remove_split_index()` on one that is, which sets `SOMETHING_CHANGED` (:460-495).
+    // Either leaves `cache_changed` set, so the index is written (:1309).
+    if ctx.index.split_index_ordered() {
+        ctx.dirty = true;
+    } else if ctx.index.had_link() && crate::config::split_index(&ctx.repo) == Some(false) {
+        ctx.dirty = true;
+        ctx.something_changed = true;
+    }
 
     match run(&mut ctx, args)? {
         Outcome::Die => Ok(ExitCode::from(128)),
@@ -1141,7 +1153,7 @@ fn run(ctx: &mut Ctx, args: &[String]) -> Result<Outcome> {
         // was split: un-splitting one that never was changes nothing, and git does
         // not rewrite it. It is what sets `SOMETHING_CHANGED` (split-index.c:491),
         // so this is one of the three ways an index comes out whole.
-        Some(false) if ctx.index.had_link() => {
+        Some(false) if ctx.index.has_split_index() => {
             ctx.dirty = true;
             ctx.something_changed = true;
         }
@@ -1947,6 +1959,13 @@ fn add_one_path(
         eprintln!("error: {path}: cannot add to the index - missing --add option?");
         return Ok(Err(Die));
     }
+    // `fill_stat_cache_info()` (read-cache.c:200-203): a regular file just hashed is up to date,
+    // so the write neither smudges the entry nor moves it into the split half.
+    if meta.is_file() {
+        if let Some(idx) = ctx.index.entry_index_by_path_and_stage(path.as_bstr(), Stage::Unconflicted) {
+            ctx.index.entries_mut()[idx].flags.insert(Flags::UPTODATE);
+        }
+    }
     Ok(Ok(()))
 }
 
@@ -2123,7 +2142,7 @@ fn add_index_entry(
     {
         let unchanged = {
             let e = &mut ctx.index.entries_mut()[idx];
-            let same = e.id == id && e.mode == mode && e.stat == stat && e.flags == want_flags;
+            let same = e.id == id && e.mode == mode && e.stat == stat && e.flags - Flags::UPTODATE == want_flags;
             e.id = id;
             e.mode = mode;
             e.stat = stat;

@@ -944,10 +944,9 @@ fn push(repo: &gix::Repository, opts: &PushOpts) -> Result<ExitCode> {
 
     // `do_create_stash()` refreshes and writes the index a second time (builtin/stash.c:1524),
     // then records `i_tree` through one `write_index_as_tree()` (:1561), which
-    // [`build_stash_commit`] runs over the index it reads back; a second one wrote an index
+    // [`build_stash_commit`] runs over the index it holds; a second one wrote an index
     // whose cache-tree stays invalid — an intent-to-add entry's (cache-tree.c:473-481, :517) — twice.
     refresh_and_write_index(repo)?;
-    crate::held_index::discard();
 
     let StashBuild { w_commit, stash_msg, i_tree_id, affected, untracked_paths, patch, .. } =
         build_stash_commit(repo, opts.message.as_deref(), opts)?;
@@ -1615,10 +1614,17 @@ fn build_stash_commit(
     // marked invalid where stock had recorded the tree.
     // A missing index file reads as an empty index (`repo_read_index()`), and the same
     // `write_index_as_tree()` then writes the empty one out, so every later reader finds it.
-    let index = match repo.open_index() {
-        Ok(index) => Some(index),
-        Err(_) if !repo.index_path().exists() => Some(gix::index::File::clone(&*repo.index_or_empty()?)),
-        Err(_) => None,
+    // The index it works on is `the_repository->index` as `repo_refresh_and_write_index()` left
+    // it (builtin/stash.c:1523-1528, :1561), `CE_UPTODATE` marks included, so the write does not
+    // move a racily clean entry the refresh verified into the split half
+    // (split-index.c:283-294); the caller holds it.
+    let index = match crate::held_index::take() {
+        Some(index) => Some(index),
+        None => match repo.open_index() {
+            Ok(index) => Some(index),
+            Err(_) if !repo.index_path().exists() => Some(gix::index::File::clone(&*repo.index_or_empty()?)),
+            Err(_) => None,
+        },
     };
     // The root it records is `info->i_tree`. `cache_tree_update()` writes only the nodes
     // it had to rebuild (cache-tree.c:497-503), so a root the cache-tree already held —
@@ -2244,8 +2250,14 @@ pub(crate) fn create_snapshot(repo: &gix::Repository) -> Result<Option<ObjectId>
         return Ok(None);
     }
     // The `stash create` child's own `die()` reaches stderr, and the parent follows it with
-    // `die(_("stash failed"))` (builtin/merge.c:365-366).
+    // `die(_("stash failed"))` (builtin/merge.c:365-366). The child reads the index off disk,
+    // so nothing the merge process holds reaches it.
+    crate::held_index::discard();
+    // `do_create_stash()` refreshes and writes the index before building anything
+    // (builtin/stash.c:1523-1528), a write of its own after `save_state()`'s.
+    refresh_and_write_index(repo)?;
     let built = child_stash_create(build_stash_commit(repo, None, &PushOpts::with_message(None)), "stash failed")?;
+    crate::held_index::discard();
     // Not `--patch`, so `do_create_stash()` always reached its `commit_tree()` for `W`.
     Ok(built.w_commit)
 }
@@ -2372,8 +2384,7 @@ fn create_stash(repo: &gix::Repository, args: &[String]) -> Result<Option<ExitCo
         return Ok(Some(code));
     }
     // `i_tree` comes from one `write_index_as_tree()` (builtin/stash.c:1561), which
-    // [`build_stash_commit`] runs.
-    crate::held_index::discard();
+    // [`build_stash_commit`] runs over the index the refresh above holds.
     // `strbuf_join_argv()` over the remaining words; an empty result is the
     // no-message case, so `git stash create ''` prints the same `WIP on …` commit
     // a bare `git stash create` does.
@@ -3898,6 +3909,16 @@ fn restore_stash_commit(
             // reset below rewrites it, and in a split index that write settles its own
             // split half and shared index.
             crate::index_racy::write(repo, &mut applied.index)?;
+            // `reset_tree()` refreshes that same in-core index before it unpacks
+            // (builtin/stash.c:343-345), and `oneway_merge()` carries each `CE_UPTODATE` mark the
+            // refresh made into the result (unpack-trees.c:3036-3049).
+            super::update_index::refresh_index(
+                repo,
+                &mut applied.index,
+                super::update_index::RefreshFlags { quiet: true, ..Default::default() },
+                None,
+                None,
+            )?;
             let fresh = stats_by_path(&applied.index);
             // `reset_tree(&index_tree, 0, 0)` (builtin/stash.c:741) — `unpack_trees()`
             // with `oneway_merge` over the index the merge just wrote, whose entries'
@@ -4002,9 +4023,11 @@ pub fn create_autostash_msg(repo: &gix::Repository, message: &str) -> Result<Obj
     // `checkout -m` listing every such file as modified.
     if !repo.index_or_empty()?.entries().iter().any(|e| e.stage_raw() != 0) {
         refresh_and_write_index(repo)?;
+    } else {
+        crate::held_index::discard();
     }
-    // [`build_stash_commit`] runs `do_create_stash()`'s one `write_index_as_tree()`.
-    crate::held_index::discard();
+    // [`build_stash_commit`] runs `do_create_stash()`'s one `write_index_as_tree()` over the
+    // index the refresh above holds.
     let StashBuild { w_commit, head_tree_id, affected, .. } = child_stash_create(
         build_stash_commit(repo, Some(message), &PushOpts::with_message(None)),
         "Cannot autostash",
@@ -4017,16 +4040,16 @@ pub fn create_autostash_msg(repo: &gix::Repository, message: &str) -> Result<Obj
     let fresh = sync_worktree(repo, head_tree_id, &affected, &head_map, &should_interrupt, false)?;
     let old_index = repo.open_index()?;
     // `create_autostash()` is `git stash create` followed by `reset_head(RESET_HEAD_HARD)`
-    // in-process (sequencer.c) — no `add`/`apply` child, so there is no path to invalidate
-    // beyond the ones whose entry actually moved. That reset is an `unpack_trees()`
-    // (reset.c:120-204), so its index is `updated_workdir` (unpack-trees.c:2096).
+    // in-process (sequencer.c:4778). That reset is a one-way `unpack_trees()` followed by
+    // `prime_cache_tree()` (reset.c:165-202), so its index is `updated_workdir`
+    // (unpack-trees.c:2096) and its cache-tree valid throughout.
     crate::index_racy::mark_updated_workdir();
     write_target_index(
         repo,
         head_tree_id,
         &old_index,
         &fresh,
-        CacheTree::LikeMixedReset { touched: HashSet::new() },
+        CacheTree::LikeUnpackTrees,
     )?;
     // `reset_head()` leaves its result as the in-core index (reset.c), so whatever an earlier
     // refresh was holding — `checkout -m`'s first `merge_working_tree()`, which still lists the
@@ -4499,20 +4522,6 @@ enum CacheTree<'a> {
     /// is an exact expansion of a tree the repository has, is all of them. This is
     /// `stash apply --index` restoring the stashed index state.
     LikeUnpackTrees,
-    /// The reset `do_push_stash` performs by running `git reset` itself, which is a `--mixed`
-    /// reset and therefore invalidates per changed path without repairing anything
-    /// (builtin/reset.c:494 → `read_from_tree()`). This is `stash push` and the autostash
-    /// snapshot, and stock's index after them still shows the root invalid.
-    ///
-    /// `touched` is the paths git names to a *child command* rather than reaching by
-    /// comparing entries. A pathspec push runs `git add -u -- <ps>` and then
-    /// `git apply --index -R` over the diff of what it just staged (builtin/stash.c:1779-1815):
-    /// both stage through `add_index_entry()`, both invalidate (read-cache.c:1273-1274), and
-    /// the second undoes the first — so the entries come back to exactly what they were while
-    /// the cache-tree stays invalidated along those paths. Comparing the before and after
-    /// index cannot see that, which is why the set is passed in. Empty where git runs no such
-    /// child: `--patch` and `-S --keep-index` skip the reset entirely (builtin/stash.c:1877-1889).
-    LikeMixedReset { touched: HashSet<BString> },
     /// `unstage_changes_unless_new()` (builtin/stash.c:528-641), which is where a
     /// `stash apply`/`pop` **without** a restored index ends — and the only tail of
     /// `do_apply_stash()` that is not a `read-tree`.
@@ -4614,19 +4623,23 @@ fn write_target_index(
     // it can prove and nothing more.
     match cache_tree {
         CacheTree::LikeUnpackTrees => {
+            // `oneway_merge()` adds the source entry the tree agrees with, flags and all but its
+            // stage (`add_entry(o, old, update, CE_STAGEMASK)`, unpack-trees.c:3036-3049), and
+            // `merged_entry()` copies an equal one over its fresh entry (`copy_cache_entry()`,
+            // :2608-2609): a `CE_UPTODATE` mark survives either way.
+            let backing = new_index.path_backing().to_owned();
+            for e in new_index.entries_mut() {
+                let verified = old_map.get(&e.path_in(&backing).to_owned()).is_some_and(|(id, mode, _, flags)| {
+                    *id == e.id && *mode == e.mode && flags.contains(gix::index::entry::Flags::UPTODATE)
+                });
+                if verified {
+                    e.flags.insert(gix::index::entry::Flags::UPTODATE);
+                }
+            }
             // `merged_entry()`'s fresh entries carry no `ce->index` (unpack-trees.c:2567).
             new_index.unshare_entries_built_from_trees(old_index);
             super::write_tree::carry_untracked_cache(old_index, &mut new_index);
             super::write_tree::rebuild_cache_tree(repo, &mut new_index);
-        }
-        CacheTree::LikeMixedReset { touched } => {
-            super::write_tree::carry_cache_tree_invalidating_changes(repo, old_index, &mut new_index);
-            // The paths a child command staged and then unstaged again: the entry is back to
-            // where it started, so the comparison above has nothing to report, but git's two
-            // `add_index_entry()` calls both invalidated the path on the way through.
-            for path in &touched {
-                new_index.invalidate_path_in_tree(path.as_ref());
-            }
         }
         // The merge's repaired extension, with every entry `add_index_entry()` put back
         // knocked out along its whole path. Comparing the two indexes finds exactly the

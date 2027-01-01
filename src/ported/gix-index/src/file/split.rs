@@ -180,7 +180,7 @@ impl File {
             let lock = self.write_reconciled_into_lock(held, options, commit)?;
             return Ok((None, lock));
         }
-        if self.state.split_index().is_none() && request != Request::NewShared {
+        if self.state.split_index().is_none() && !self.state.split_index_ordered && request != Request::NewShared {
             let lock = self.write_reconciled_into_lock(held, options, commit)?;
             return Ok((None, lock));
         }
@@ -189,7 +189,9 @@ impl File {
         // (read-cache.c:3348): too much of the index living outside the shared half is
         // the point at which git folds it all back in and starts a new one.
         let new_shared = request == Request::NewShared
+            || self.state.split_index_ordered
             || too_many_not_shared_entries(self, max_percent_split_change);
+        self.state.split_index_ordered = new_shared;
 
         let shared_id = if new_shared {
             // The shared half is `si->base`, an `index_state` of its own whose `sparse_index`

@@ -654,7 +654,7 @@ pub fn is_sparse_index_allowed(repo: &gix::Repository, index: &gix::index::State
         return false;
     }
     // "The sparse index is not (yet) integrated with a split index."
-    if index.split_index().is_some() || index.had_link() {
+    if index.has_split_index() {
         return false;
     }
     // `r->settings.sparse_index`: `index.sparse`, off by default (repo-settings.c:63).

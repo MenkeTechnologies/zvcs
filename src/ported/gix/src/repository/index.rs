@@ -70,6 +70,7 @@ impl crate::Repository {
         let mut index = index;
         self.tweak_untracked_cache(&mut index);
         run_post_read_index_hook(self, &mut index, false);
+        self.tweak_split_index(&mut index);
 
         Ok(index)
     }
@@ -283,11 +284,13 @@ impl crate::Repository {
 
     /// The index git's `do_read_index()` produces when `.git/index` does not exist: empty,
     /// and — because `read_index_from()` runs `post_read_index_from()` whatever the read found
-    /// (read-cache.c:2365-2371) — already tweaked by `core.untrackedCache`.
+    /// (read-cache.c:2365-2371) — already tweaked by `core.untrackedCache` and
+    /// `core.splitIndex`.
     pub fn missing_index(&self) -> gix_index::File {
         let mut index = gix_index::File::from_state(gix_index::State::new(self.object_hash()), self.index_path());
         self.tweak_untracked_cache(&mut index);
         run_post_read_index_hook(self, &mut index, true);
+        self.tweak_split_index(&mut index);
         index
     }
 
@@ -339,6 +342,15 @@ impl crate::Repository {
             Some(false) => index.remove_untracked_cache(),
             Some(true) => self.add_untracked_cache(index),
             None => {}
+        }
+    }
+
+    /// The `core.splitIndex=true` half of `tweak_split_index()` (read-cache.c:1946-1960), which
+    /// `post_read_index_from()` runs on every index git reads. The `false` half is a decision the
+    /// write can make on its own, so it is left to the writer.
+    fn tweak_split_index(&self, index: &mut gix_index::State) {
+        if self.config_snapshot().boolean("core.splitIndex") == Some(true) {
+            index.add_split_index();
         }
     }
 }

@@ -2701,9 +2701,49 @@ fn nr_checkouts<'a>(
         .filter(|(path, entry)| {
             // `check_path()` failing (the file is gone) is not the `!changed`
             // early return — git falls through and writes, so it counts.
-            ctx.probe(repo, entry, BStr::new(path.as_slice())) != super::read_tree::Probe::Uptodate
+            !checkout_entry_skips(repo, ctx, entry, BStr::new(path.as_slice()))
         })
         .count()
+}
+
+/// Whether `checkout_entry()` returns before writing `entry` (entry.c:513-540): `check_path()`
+/// reaches the file without crossing a symlink (entry.c:429-440) and `ie_match_stat()` finds it
+/// unchanged.
+fn checkout_entry_skips(
+    repo: &gix::Repository,
+    ctx: &super::read_tree::StatCtx,
+    entry: &gix::index::Entry,
+    path: &BStr,
+) -> bool {
+    ctx.probe(repo, entry, path) == super::read_tree::Probe::Uptodate
+        && !repo.workdir().is_some_and(|top| super::check_ignore::has_symlink_leading_path(top, path))
+}
+
+/// Take out of `subset`, the entries `checkout_worktree()` is about to write, each one
+/// `checkout_entry()` leaves alone because its file matches the entry `index` holds
+/// (entry.c:513-540). The file keeps its mtime and the entry its stat data.
+///
+/// Only an entry `update_some()` left in place has stat data to match; one the source tree
+/// changed is a `make_empty_cache_entry()` (builtin/checkout.c:206-232) and is always written.
+/// `replaced` names the entries the tree replaced although the blob and mode agree.
+pub(super) fn drop_uptodate(
+    repo: &gix::Repository,
+    subset: &mut gix::index::File,
+    index: &gix::index::File,
+    replaced: &dyn Fn(&BString, &gix::index::Entry) -> bool,
+) -> Result<()> {
+    let ctx = super::read_tree::StatCtx::new(repo, index)?;
+    subset.remove_entries(|_, path, e| {
+        // A gitlink's directory is not decided by a stat; `checkout_subset()` deals with it.
+        e.mode != Mode::COMMIT
+            && index.entry_by_path_and_stage(path, gix::index::entry::Stage::Unconflicted).is_some_and(|old| {
+                old.id == e.id
+                    && old.mode == e.mode
+                    && !replaced(&path.to_owned(), old)
+                    && checkout_entry_skips(repo, &ctx, old, path)
+            })
+    });
+    Ok(())
 }
 
 /// The entries `read_tree_some()` leaves in the index for a `<tree-ish>` path
@@ -3062,6 +3102,7 @@ fn restore_from_index(
     // `state.istate = the_repository->index` (builtin/checkout.c:412).
     sparse_dirs.truncate_at_abort(repo, &mut subset, &mut Vec::new());
     checkout_worktree_convert_attrs(repo, &index, &subset);
+    drop_uptodate(repo, &mut subset, &index, &|_, _| false)?;
     checkout_subset(repo, &mut subset, &index, &should_interrupt, &crate::worktree::UpdatingFiles::off())?;
     let sparse_errs = sparse_dirs.checkout_worktree(repo)?;
 
@@ -3095,7 +3136,7 @@ fn restore_from_index(
                 e.id = *id;
                 e.mode = *mode;
                 e.stat = *stat;
-                e.flags.insert(crate::default_config::stat_cache_flags());
+                e.flags.insert(crate::default_config::written_entry_flags(*mode));
             }
         }
     }
@@ -3333,6 +3374,7 @@ fn restore_from_tree(
     die_on_bad_attr_source_for_writes(repo, &index, &subset)?;
     checkout_worktree_convert_attrs(repo, &index, &subset);
     sparse_dirs.truncate_at_abort(repo, &mut subset, &mut to_remove);
+    drop_uptodate(repo, &mut subset, &index, &replaced_by_tree)?;
     let fresh = checkout_interleaved(repo, &mut subset, &to_remove, &index, &should_interrupt)?;
     let sparse_errs = sparse_dirs.checkout_worktree(repo)?;
 
@@ -3378,7 +3420,7 @@ fn restore_from_tree(
                     // `CE_INTENT_TO_ADD` and `CE_VALID` go with it. `CE_EXTENDED` is derived
                     // from `CE_EXTENDED_FLAGS` on every write (`do_write_index()`,
                     // read-cache.c:2851-2856), so it goes too.
-                    e.flags = crate::default_config::stat_cache_flags();
+                    e.flags = crate::default_config::written_entry_flags(*mode);
                 } else {
                     // The entry `update_some()` left in place keeps its flags, `CE_SKIP_WORKTREE`
                     // included: `checkout_entry()` refreshes stat data without touching
@@ -3386,7 +3428,7 @@ fn restore_from_tree(
                     // stores the bit. The `H` a later `ls-files -t` shows is the reader's
                     // `clear_skip_worktree_from_present_files()` (sparse-index.c:680-691), in
                     // memory only.
-                    e.flags.insert(crate::default_config::stat_cache_flags());
+                    e.flags.insert(crate::default_config::written_entry_flags(*mode));
                 }
                 e.id = *id;
                 e.mode = *mode;
@@ -3396,7 +3438,7 @@ fn restore_from_tree(
                 index.dangerously_push_entry(
                     *stat,
                     *id,
-                    crate::default_config::stat_cache_flags(),
+                    crate::default_config::written_entry_flags(*mode),
                     *mode,
                     BStr::new(path),
                 );
@@ -4336,6 +4378,11 @@ pub(super) fn reset_worktree_to_tree(repo: &gix::Repository, new_tree: ObjectId)
     }
 
     let mut new_index = repo.index_from_tree(&new_tree)?;
+    // `o->internal.result.split_index = o->src_index->split_index` (unpack-trees.c:1944-1957):
+    // the result stands on the shared half of the index it replaces, except for the entries
+    // `merged_entry()` took from the tree, which carry no `ce->index` (:2608-2609).
+    new_index.inherit_split_index(&old);
+    new_index.unshare_entries_built_from_trees(&old);
 
     // `merged_entry()` and `deleted_entry()` run `verify_uptodate()` on the entry they
     // replace even under `o->reset`, which only lets an entry without `CE_SKIP_WORKTREE`
@@ -4540,10 +4587,8 @@ pub(super) fn reset_worktree_to_tree(repo: &gix::Repository, new_tree: ObjectId)
                 subset_stats.get(&path).filter(|(oid, mode, _)| *oid == e.id && *mode == e.mode)
             {
                 e.stat = *stat;
-                // `fill_stat_cache_info()` (read-cache.c:197): `core.ignoreStat` marks what it records.
-                if crate::default_config::assume_unchanged() {
-                    e.flags.insert(Flags::ASSUME_VALID);
-                }
+                // `fill_stat_cache_info()` (read-cache.c:193-204) marks what it records.
+                e.flags.insert(crate::default_config::written_entry_flags(e.mode));
             } else if let Some((oid, mode, stat, _)) = old_map.get(&path) {
                 if *oid == e.id && *mode == e.mode {
                     e.stat = *stat;

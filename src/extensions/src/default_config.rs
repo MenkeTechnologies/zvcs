@@ -121,6 +121,17 @@ pub(crate) fn stat_cache_flags() -> gix::index::entry::Flags {
     }
 }
 
+/// The flags `update_ce_after_write()` (entry.c:270-280) leaves on an entry a checkout wrote:
+/// [`stat_cache_flags`], and `ce_mark_uptodate()` on a regular file (read-cache.c:200-203).
+pub(crate) fn written_entry_flags(mode: gix::index::entry::Mode) -> gix::index::entry::Flags {
+    use gix::index::entry::{Flags, Mode};
+    let uptodate = match mode {
+        Mode::FILE | Mode::FILE_EXECUTABLE => Flags::UPTODATE,
+        _ => Flags::empty(),
+    };
+    stat_cache_flags() | uptodate
+}
+
 /// C's `fsync_object_files >= 0`: set by the first `core.fsyncObjectFiles` read.
 static FSYNC_OBJECT_FILES_SEEN: AtomicBool = AtomicBool::new(false);
 

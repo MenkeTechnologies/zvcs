@@ -729,11 +729,28 @@ impl State {
     pub fn set_split_index(&mut self, si: Option<crate::SplitIndex>) {
         self.split_index = si;
     }
+    /// git's `add_split_index()` (split-index.c:452-458): an index that is not split is to be
+    /// written as one, over a shared half the write makes.
+    pub fn add_split_index(&mut self) {
+        if !self.has_split_index() {
+            self.split_index_ordered = true;
+        }
+    }
+    /// Whether git's `istate->split_index` is set: the state was read as a split index, was
+    /// written as one, or [`add_split_index()`](Self::add_split_index()) ordered one.
+    pub fn has_split_index(&self) -> bool {
+        self.split_index.is_some() || self.link_at_decode_time || self.split_index_ordered
+    }
+    /// git's `cache_changed & SPLIT_INDEX_ORDERED`: the next write makes a new shared index.
+    pub fn split_index_ordered(&self) -> bool {
+        self.split_index_ordered
+    }
     /// Take the shared half away, git's `remove_split_index()` (split-index.c:465-493):
     /// the next write is a whole index and drops the `link` extension.
     pub fn remove_split_index(&mut self) -> Option<crate::SplitIndex> {
         self.link = None;
         self.link_at_decode_time = false;
+        self.split_index_ordered = false;
         self.split_index.take()
     }
     /// Adopt `src`'s timestamp and shared half, git's carry-over in `unpack_trees()`
@@ -764,6 +781,7 @@ impl State {
         }
         self.split_index = src.split_index.clone();
         self.link_at_decode_time = src.link_at_decode_time;
+        self.split_index_ordered = src.split_index_ordered;
     }
     /// Detach from the shared half every entry `unpack_trees()` built fresh rather than
     /// carried over from `src`, the index it read — call after
@@ -805,6 +823,26 @@ impl State {
             if kept {
                 continue;
             }
+            if let Some(pos) = si.position_of(path, stage) {
+                si.base[pos].removed = true;
+            }
+        }
+    }
+    /// Detach `path` from the shared half, as `remove_file_from_index()` followed by
+    /// `add_index_entry()` of a fresh entry leaves it: the new entry's `ce->index` is 0, so
+    /// the next split write deletes the base entry and appends the new one whole
+    /// (split-index.c:255-272, :361-364). An entry replaced in place keeps its position
+    /// (`replace_index_entry_in_base()`, split-index.c:437-450) and must not come through here.
+    pub fn unshare_path(&mut self, path: &BStr) {
+        let Some(si) = self.split_index.as_mut() else {
+            return;
+        };
+        for stage in [
+            entry::Stage::Unconflicted,
+            entry::Stage::Base,
+            entry::Stage::Ours,
+            entry::Stage::Theirs,
+        ] {
             if let Some(pos) = si.position_of(path, stage) {
                 si.base[pos].removed = true;
             }

@@ -2224,6 +2224,9 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
             // `drop_set` is exactly the set of paths that went through one of those two calls.
             for path in &drop_set {
                 index.invalidate_path_in_tree(path.as_ref());
+                // `write_out_one_result()` removes the old entry in phase zero and adds a new
+                // one in phase one (apply.c:4718-4725), so none keeps its shared position.
+                index.unshare_path(path.as_ref());
             }
             index_touched = true;
         }

@@ -641,7 +641,7 @@ pub(crate) mod bugreport;
 mod bundle;
 pub(crate) mod cat_file;
 mod check_attr;
-mod check_ignore;
+pub(crate) mod check_ignore;
 mod check_mailmap;
 pub(crate) mod check_ref_format;
 mod checkout;

@@ -755,25 +755,14 @@ fn shared_index_expire_date(repo: &gix::Repository, bad_expiry: &mut Option<Opti
     Ok(crate::date::approxidate(&expire))
 }
 
-/// `tweak_split_index()` (read-cache.c:1932-1946), which git runs on every index it reads:
-/// `core.splitIndex=false` calls `remove_split_index()` and so sets `SOMETHING_CHANGED`,
-/// and `core.splitIndex=true` calls `add_split_index()`, which sets `SPLIT_INDEX_ORDERED`
-/// only when the index is not split already.
+/// The `core.splitIndex=false` half of `tweak_split_index()` (read-cache.c:1946-1960), which git
+/// runs on every index it reads: `remove_split_index()` drops the shared half and sets
+/// `SOMETHING_CHANGED`, so the write is a whole index. The `true` half is the read's
+/// (`Repository::open_index()`), because a command that never reads the old index — plain
+/// `read-tree <tree>` (builtin/read-tree.c:201) — writes a whole one even then.
 ///
-/// A request the caller made itself outranks both — it describes a change that has already
+/// A request the caller made itself outranks the setting: it describes a change that has already
 /// happened, and git's own order puts `cache_changed & ~EXTMASK` first.
-///
-/// ### Only the `false` half is here
-///
-/// git runs this from `post_read_index_from()`, so it applies to an index that was *read*
-/// and to no other. Applied at the write instead, the `true` half would split indexes git
-/// leaves whole: a plain `read-tree <tree>` never reads the old index at all
-/// (builtin/read-tree.c:201 reads it only `if (opts.reset || opts.merge || opts.prefix)`),
-/// so `add_split_index()` never runs for it and stock writes one whole file even under
-/// `core.splitIndex=true`. Moving the whole tweak to where it belongs needs the read side
-/// to carry `SPLIT_INDEX_ORDERED` from `add_split_index()` through to the write, which
-/// this port has no room for on `State` yet; the `false` half needs no such carrier,
-/// because dropping the shared half is a decision the write can make on its own.
 fn tweak_split_index(
     repo: &gix::Repository,
     request: gix::index::file::split::Request,

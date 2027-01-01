@@ -1889,7 +1889,7 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
     // `goto cleanup_autostash` — restore the snapshot before an early exit.
     let cleanup_autostash = |repo: &gix::Repository| -> Result<()> {
         if let Some(oid) = autostash_oid {
-            crate::porcelain::stash::apply_autostash(repo, oid, flags & NO_QUIET == 0)?;
+            crate::porcelain::stash::apply_autostash(repo, oid, false)?;
         }
         Ok(())
     };
@@ -2594,6 +2594,14 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
             if flags & VERBOSE != 0 { "\n" } else { "\r" }
         );
     }
+    if !apply_backend && !exact_replay {
+        // The sequencer runs over the empty list all the same: `complete_action()`'s
+        // `require_clean_work_tree()` and `pick_commits()`'s `read_and_refresh_cache()` each
+        // write the index `checkout_onto()` left changed in core (sequencer.c:6774-6781,
+        // :5134, :2612-2630).
+        super::status::refresh_and_update_index_if_able(&repo, true)?;
+        super::status::refresh_and_update_index_if_able(&repo, true)?;
+    }
 
     // ... then re-points the branch and re-attaches HEAD to it. On a detached
     // HEAD there is no branch, and git writes no `rebase (finish)` entry.
@@ -2659,7 +2667,7 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
         finish_rebase_refs(&repo);
     }
     if let Some(oid) = autostash_oid {
-        crate::porcelain::stash::apply_autostash(&repo, oid, flags & NO_QUIET == 0)?;
+        crate::porcelain::stash::apply_autostash(&repo, oid, false)?;
     }
     super::maintenance::run_auto_maintenance(&repo, flags & NO_QUIET == 0)?;
     // The apply backend's fast-forward finishes silently; only the sequencer
@@ -3986,6 +3994,11 @@ fn restore_worktree_to_tree(
         .ok_or_else(|| anyhow!("bare repository has no worktree to restore"))?
         .to_owned();
     let mut new_index = repo.index_from_tree(&tree)?;
+    // `o->internal.result.split_index = o->src_index->split_index` (unpack-trees.c:1944-1957):
+    // the result stands on the shared half of the index it replaces, except for the entries
+    // `merged_entry()` took from the tree, which carry no `ce->index` (:2608-2609).
+    new_index.inherit_split_index(old);
+    new_index.unshare_entries_built_from_trees(old);
     // `reset_head()` with `RESET_HEAD_HARD` (reset.c) unpacks with `oneway_merge`
     // and `o.reset`, whose `same(old, a)` arm (unpack-trees.c:3036-3048) re-adds
     // the old entry, stat and all: a file whose stat still matches is not
@@ -4517,7 +4530,7 @@ fn rebase_apply_resume(repo: &gix::Repository, action: ModeOption) -> Result<Exi
             // `finish_rebase()`'s `apply_autostash(state_dir_path("autostash", opts))`: the
             // replay is done, so the snapshot goes back on top of the rebased tree.
             if let Some(oid) = autostash {
-                super::stash::apply_autostash(repo, oid, st.quiet)?;
+                super::stash::apply_autostash(repo, oid, false)?;
             }
             super::maintenance::run_auto_maintenance(repo, st.quiet)?;
             Ok(ExitCode::SUCCESS)
@@ -7006,6 +7019,7 @@ impl<'r> Sequencer<'r> {
             make_patch(repo, &dir, &repo.find_commit(id)?)?;
         }
         if let Some(oid) = self.autostash {
+            // `apply_save_autostash_oid()` reports and stores whatever `-q` says (sequencer.c:4841-4861).
             let _ = std::fs::write(dir.join("autostash"), format!("{oid}\n"));
         }
         self.term_clear_line();
@@ -7881,7 +7895,7 @@ impl<'r> Sequencer<'r> {
         // `git rebase main` finishes on the sequencer, `AUTO_MERGE` still names
         // that tree, while the same rebase under `--apply` leaves none.
         if let Some(oid) = self.autostash {
-            crate::porcelain::stash::apply_autostash(repo, oid, self.st.quiet)?;
+            crate::porcelain::stash::apply_autostash(repo, oid, false)?;
         }
         super::maintenance::run_auto_maintenance(repo, self.st.quiet)?;
         if !self.st.quiet {
@@ -8379,6 +8393,11 @@ fn update_clean_worktree(
     // Full target index (all new-tree entries) — what is finally written; a
     // reduced copy of only the changed entries is what is checked out.
     let mut new_index = repo.index_from_tree(&new_tree_id)?;
+    // `o->internal.result.split_index = o->src_index->split_index` (unpack-trees.c:1944-1957):
+    // the result stands on the shared half of the index it replaces, except for the entries
+    // `merged_entry()` took from the tree, which carry no `ce->index` (:2608-2609).
+    new_index.inherit_split_index(old);
+    new_index.unshare_entries_built_from_trees(old);
     let mut subset = repo.index_from_tree(&new_tree_id)?;
     subset.remove_entries(|_, path, entry| match old_map.get(&path.to_owned()) {
         // Present before with identical content and mode → unchanged, drop it.
@@ -8459,10 +8478,8 @@ fn update_clean_worktree(
                 subset_stats.get(&path).filter(|(id, mode, _)| *id == e.id && *mode == e.mode)
             {
                 e.stat = *stat;
-                // `fill_stat_cache_info()` (read-cache.c:197): `core.ignoreStat` marks what it records.
-                if crate::default_config::assume_unchanged() {
-                    e.flags.insert(gix::index::entry::Flags::ASSUME_VALID);
-                }
+                // `fill_stat_cache_info()` (read-cache.c:193-204) marks what it records.
+                e.flags.insert(crate::default_config::written_entry_flags(e.mode));
             } else if let Some((oid, mode, stat)) = old_map.get(&path) {
                 if *oid == e.id && *mode == e.mode {
                     e.stat = *stat;

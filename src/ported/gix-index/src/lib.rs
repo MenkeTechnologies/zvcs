@@ -196,6 +196,12 @@ pub struct State {
     /// i.e. was a split index. `link` itself is dissolved into the entries at
     /// decode time, so this is the only thing left saying it was ever there.
     link_at_decode_time: bool,
+    /// git's `SPLIT_INDEX_ORDERED` bit of `istate->cache_changed`: set by `add_split_index()` on an
+    /// index that was not split (split-index.c:452-458) and by a write that found too many entries
+    /// outside the shared half (read-cache.c:3362-3363). Nothing clears `cache_changed`, so every
+    /// later write of the state makes another shared index, and an `unpack_trees()` over it
+    /// carries the bit to its result (unpack-trees.c:1953-1955).
+    split_index_ordered: bool,
     /// git's `istate->split_index` after `merge_base_index()`: the shared half this
     /// state stands on, kept so the state can be written back as a split index.
     ///

@@ -1416,6 +1416,7 @@ pub fn restore(args: &[String]) -> Result<ExitCode> {
         super::checkout::die_on_bad_attr_source_for_writes(&repo, &cur, &subset)?;
         super::checkout::checkout_worktree_convert_attrs(&repo, &cur, &subset);
         sparse_dirs.truncate_at_abort(&repo, &mut subset, &mut remove);
+        super::checkout::drop_uptodate(&repo, &mut subset, &cur, &|path, _| sparse_dirs.is_fresh(path))?;
         let written =
             super::checkout::checkout_interleaved(&repo, &mut subset, &remove, &cur, &should_interrupt)?;
         fresh_stats.extend(written.into_iter().map(|(path, (_, _, stat))| (path, stat)));
@@ -1472,7 +1473,7 @@ pub fn restore(args: &[String]) -> Result<ExitCode> {
                 }
                 if let Some(stat) = fresh_stats.get(&p.to_owned()) {
                     e.stat = *stat;
-                    e.flags.insert(crate::default_config::stat_cache_flags());
+                    e.flags.insert(crate::default_config::written_entry_flags(e.mode));
                     // `CE_SKIP_WORKTREE` stays on an entry `--ignore-skip-worktree-bits` wrote
                     // out: `checkout_worktree()` hands it to `checkout_entry()`
                     // (builtin/checkout.c:465-470), which refreshes stat data without touching

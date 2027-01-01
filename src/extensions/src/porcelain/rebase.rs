@@ -8030,6 +8030,8 @@ fn stopped_patch(
     };
 
     let mut paths: Vec<String> = Vec::new();
+    // Each path with a blob side, and whether both sides are regular files.
+    let mut populated: Vec<(&BString, bool)> = Vec::new();
     for name in before.keys().chain(after.keys()).collect::<HashSet<_>>() {
         let (old, new) = (before.get(name), after.get(name));
         if old == new {
@@ -8041,6 +8043,10 @@ fn stopped_patch(
         if is_tree(old) || is_tree(new) {
             continue;
         }
+        let sides = || [old, new].into_iter().map(|side| side.map_or(0, |(mode, _)| mode & 0o170000));
+        if sides().any(|fmt| fmt != 0 && fmt != 0o160000) {
+            populated.push((name, sides().all(|fmt| fmt == 0o100000)));
+        }
         // `:(literal,top)` so a name carrying glob characters limits to itself
         // and is read from the root, the way git's `NULL` prefix reads it.
         paths.push(format!(":(literal,top){}", name.to_str_lossy()));
@@ -8051,7 +8057,27 @@ fn stopped_patch(
     paths.sort();
 
     let opts = super::diff::PatchOpts { ctx: 3, ..Default::default() };
-    let mut out = super::diff::commit_patches(repo, &[(commit.id().detach(), parent)], &opts, &paths, false)?;
+    let mut checks = super::diff::AttrChecks::new(repo);
+    let jobs = [(commit.id().detach(), parent)];
+    let mut out = super::diff::commit_patches_with(repo, &mut checks, &jobs, &opts, &paths, false)?;
+    // `diff_populate_filespec()` of each side but a gitlink asks `reuse_worktree_file()`, the
+    // sequencer having read the index, and its `would_convert_to_git()` looks the path up in
+    // `convert_attrs()`'s one check (diff.c:4389-4410, :4505-4506). A merge whose index write
+    // compared a racily clean entry has read that check's `.gitattributes` already; otherwise it
+    // is read, and its refused lines reported, here. Two regular files whose driver says
+    // they are binary are reported as differing without being read (diff.c:3700-3701, :3947-3949).
+    populated.sort();
+    for (path, regular) in populated {
+        if regular && checks.drivers()?.textconv().binary_attr(path.as_bstr())? == Some(true) {
+            continue;
+        }
+        crate::unpack_sparse::convert_attrs(
+            repo,
+            path.as_bstr(),
+            crate::unpack_sparse::Istate::Current,
+            crate::unpack_sparse::Direction::Checkin,
+        );
+    }
     Ok(out.pop().unwrap_or_default())
 }
 

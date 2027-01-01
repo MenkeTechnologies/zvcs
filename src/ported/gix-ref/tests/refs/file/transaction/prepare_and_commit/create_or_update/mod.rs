@@ -8,7 +8,7 @@ use gix_ref::{
     Target,
     file::{
         ReferenceExt,
-        transaction::{self, PackedRefs},
+        transaction::{self, ErrorKind, PackedRefs},
     },
     store::WriteReflog,
     transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog},
@@ -18,7 +18,7 @@ use crate::{
     file::{
         EmptyCommit, store_with_packed_refs, store_writable,
         transaction::prepare_and_commit::{
-            committer, create_at, create_symbolic_at, delete_at, empty_store, log_line, reflog_lines,
+            assert_refused, committer, create_at, create_symbolic_at, delete_at, empty_store, log_line, reflog_lines,
         },
     },
     hex_to_id,
@@ -49,10 +49,10 @@ fn intermediate_directories_are_removed_on_rollback() -> crate::Result {
             drop(transaction);
         }
 
-        assert!(!dir.path().join("refs/heads").exists());
+        assert!(!dir.path().join("refs/heads/a").exists());
         assert!(
-            !dir.path().join("refs").exists(),
-            "we go all in right now and also remove the refs directory. 'git' might not do that, but it's not a problem either"
+            dir.path().join("refs/heads").exists(),
+            "the directory of a kind of reference stays, see try_remove_empty_parents() (refs/files-backend.c:1341-1347)"
         );
     }
     Ok(())
@@ -111,12 +111,11 @@ fn reference_with_equally_named_empty_or_non_empty_directory_already_in_place_ca
 fn reference_with_old_value_must_exist_when_creating_it() -> crate::Result {
     let (_keep, store) = empty_store()?;
 
-    let new_target = Target::Object(crate::fixture_hash_kind().null());
     let res = store.transaction().prepare(
         Some(RefEdit {
             change: Change::Update {
                 log: LogChange::default(),
-                new: new_target.clone(),
+                new: Target::Object(crate::fixture_hash_kind().null()),
                 expected: PreviousValue::MustExist,
             },
             name: "HEAD".try_into()?,
@@ -126,21 +125,18 @@ fn reference_with_old_value_must_exist_when_creating_it() -> crate::Result {
         Fail::Immediately,
     );
 
-    match res {
-        Err(transaction::prepare::Error::MustExist { full_name, expected }) => {
-            assert_eq!(full_name, "HEAD");
-            assert_eq!(expected, new_target);
-        }
-        _ => unreachable!("unexpected result"),
-    }
+    assert_refused(
+        res,
+        ErrorKind::NonexistentRef,
+        "cannot lock ref 'HEAD': unable to resolve reference 'HEAD'",
+    );
     Ok(())
 }
 
 #[test]
 fn reference_with_explicit_value_must_match_the_value_on_update() -> crate::Result {
     let (_keep, store) = store_writable("make_repo_for_reflog.sh")?;
-    let head = store.try_find_loose("HEAD")?.expect("head exists already");
-    let target = head.target;
+    assert!(store.try_find_loose("HEAD")?.is_some(), "head exists already");
 
     let res = store.transaction().prepare(
         Some(RefEdit {
@@ -157,13 +153,14 @@ fn reference_with_explicit_value_must_match_the_value_on_update() -> crate::Resu
         Fail::Immediately,
         Fail::Immediately,
     );
-    match res {
-        Err(transaction::prepare::Error::ReferenceOutOfDate { full_name, actual, .. }) => {
-            assert_eq!(full_name, "HEAD");
-            assert_eq!(actual, target);
-        }
-        _ => unreachable!("unexpected result"),
-    }
+    assert_refused(
+        res,
+        ErrorKind::IncorrectOldValue,
+        &format!(
+            "cannot lock ref 'HEAD': is at {} but expected 28ce6a8b26aa170e1de65536fe8abe1832bd3242",
+            hex_to_id("02a7a22d90d7c02fb494ed25551850b868e634f0")
+        ),
+    );
     Ok(())
 }
 
@@ -208,8 +205,7 @@ fn the_existing_must_match_constraint_allow_non_existing_references_to_be_create
 fn the_existing_must_match_constraint_requires_existing_references_to_have_the_given_value_to_cause_failure_on_mismatch()
 -> crate::Result {
     let (_keep, store) = store_writable("make_repo_for_reflog.sh")?;
-    let head = store.try_find_loose("HEAD")?.expect("head exists already");
-    let target = head.target;
+    assert!(store.try_find_loose("HEAD")?.is_some(), "head exists already");
 
     let res = store.transaction().prepare(
         Some(RefEdit {
@@ -226,32 +222,30 @@ fn the_existing_must_match_constraint_requires_existing_references_to_have_the_g
         Fail::Immediately,
         Fail::Immediately,
     );
-    match res {
-        Err(transaction::prepare::Error::ReferenceOutOfDate { full_name, actual, .. }) => {
-            assert_eq!(full_name, "HEAD");
-            assert_eq!(actual, target);
-        }
-        _ => unreachable!("unexpected result"),
-    }
+    assert_refused(
+        res,
+        ErrorKind::IncorrectOldValue,
+        &format!(
+            "cannot lock ref 'HEAD': is at {} but expected 28ce6a8b26aa170e1de65536fe8abe1832bd3242",
+            hex_to_id("02a7a22d90d7c02fb494ed25551850b868e634f0")
+        ),
+    );
     Ok(())
 }
 
 #[test]
 fn reference_with_must_not_exist_constraint_cannot_be_created_if_it_exists_already() -> crate::Result {
     let (_keep, store) = store_writable("make_repo_for_reflog.sh")?;
-    let head = store.try_find_loose("HEAD")?.expect("head exists already");
-    let target = head.target;
+    assert!(store.try_find_loose("HEAD")?.is_some(), "head exists already");
 
     let res = store
         .transaction()
         .prepare(Some(create_at("HEAD")), Fail::Immediately, Fail::Immediately);
-    match res {
-        Err(transaction::prepare::Error::MustNotExist { full_name, actual, .. }) => {
-            assert_eq!(full_name, "HEAD");
-            assert_eq!(actual, target);
-        }
-        _ => unreachable!("unexpected result"),
-    }
+    assert_refused(
+        res,
+        ErrorKind::CreateExists,
+        "cannot lock ref 'HEAD': reference already exists",
+    );
     Ok(())
 }
 

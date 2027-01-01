@@ -12,7 +12,7 @@
 //!
 //! Each case runs the same command through stock git and through this binary on
 //! identical fixtures and compares stdout, stderr and the exit code. Children
-//! spawned by the hook and the `foreach` body are stock git, named by absolute
+//! spawned by the hook, the alias and the `foreach` body are stock git, named by absolute
 //! path, so the comparison is about what the parent hands down.
 #![cfg(unix)]
 
@@ -136,12 +136,8 @@ fn the_merged_read_lists_the_command_line_once_in_order() {
     let args: Vec<&str> = line.iter().copied().chain(list).collect();
     compare(stock, &f, &env, &args);
     compare(stock, &f, &[], &["-c", "x.y=1", "-c", "x.y=2", "config", "--get-all", "--show-origin", "x.y"]);
-    compare(
-        stock,
-        &f,
-        &[],
-        &["-c", "x.y=b!ang", "-c", "alias.child=!git config --get-all x.y", "child"],
-    );
+    let alias = format!("alias.child=!{stock} config --get-all x.y");
+    compare(stock, &f, &[], &["-c", "x.y=b!ang", "-c", &alias, "child"]);
 }
 
 /// The multi-valued remote keys count one entry per `-c`.

@@ -76,13 +76,22 @@ fn packed_refs_lock_is_mandatory_for_multiple_ongoing_transactions_even_if_one_d
         ))
         .prepare([create_at(ref_name)], Fail::Immediately, Fail::Immediately)?;
 
-    let t2res = store
-        .transaction()
-        .prepare([delete_at(ref_name)], Fail::Immediately, Fail::Immediately);
+    let prepare_deletion = |name| {
+        store
+            .transaction()
+            .prepare([delete_at(name)], Fail::Immediately, Fail::Immediately)
+            .unwrap_err()
+            .to_string()
+    };
     assert_eq!(
-        &t2res.unwrap_err().to_string()[..54],
+        prepare_deletion("refs/b"),
         "The lock for the packed-ref file could not be obtained",
         "if packed-refs are about to be created, other transactions always acquire a packed-refs lock as to not miss anything"
+    );
+    assert_eq!(
+        prepare_deletion(ref_name),
+        "A lock could not be obtained for reference \"refs/a\"",
+        "the references are locked before packed-refs is (refs/files-backend.c:3019-3058)"
     );
     Ok(())
 }

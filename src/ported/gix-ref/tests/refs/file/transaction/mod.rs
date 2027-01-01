@@ -81,6 +81,26 @@ pub(crate) mod prepare_and_commit {
         }
     }
 
+    /// Assert that git's `message` of the given `kind` refused the transaction.
+    #[track_caller]
+    fn assert_refused<T>(
+        res: Result<T, file::transaction::prepare::Error>,
+        kind: file::transaction::ErrorKind,
+        message: &str,
+    ) {
+        match res {
+            Err(file::transaction::prepare::Error::Reftable {
+                kind: actual_kind,
+                message: actual_message,
+            }) => {
+                assert_eq!(actual_message, message);
+                assert_eq!(actual_kind, kind);
+            }
+            Err(err) => panic!("unexpected error: {err:?}"),
+            Ok(_) => panic!("the transaction should have been refused"),
+        }
+    }
+
     mod create_or_update;
 
     mod delete;

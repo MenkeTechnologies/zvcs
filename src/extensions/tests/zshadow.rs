@@ -13,10 +13,11 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_git");
 
 /// Run `git zshadow <args>` with `ZVCS_HOME` pointed at `home`, plus any extra
-/// environment the case needs.
+/// environment the case needs. `HOME` is a directory `home` is not below: the rc lines
+/// shorten a path under it, and the temporary directory may be in the real one.
 fn zshadow(home: &Path, args: &[&str], env: &[(&str, String)]) -> Output {
     let mut cmd = Command::new(BIN);
-    cmd.arg("zshadow").args(args).env("ZVCS_HOME", home);
+    cmd.arg("zshadow").args(args).env("ZVCS_HOME", home).env("HOME", home.join("user"));
     for (k, v) in env {
         cmd.env(k, v);
     }

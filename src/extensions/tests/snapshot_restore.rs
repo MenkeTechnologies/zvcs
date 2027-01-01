@@ -25,6 +25,12 @@ fn run(home: &Path, cwd: &Path, args: &[&str]) -> Output {
         .env("ZVCS_HOME", home)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        // The submodule checkouts have no identity of their own, and one made up from the
+        // host name is refused on a machine without a domain.
+        .env("GIT_AUTHOR_NAME", "A U Thor")
+        .env("GIT_AUTHOR_EMAIL", "author@example.com")
+        .env("GIT_COMMITTER_NAME", "C O Mitter")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
         .output()
         .unwrap()
 }

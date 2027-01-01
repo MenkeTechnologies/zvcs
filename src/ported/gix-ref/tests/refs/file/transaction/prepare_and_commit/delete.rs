@@ -1,13 +1,13 @@
 use crate::{
     file::{
         store_writable,
-        transaction::prepare_and_commit::{committer, empty_store},
+        transaction::prepare_and_commit::{assert_refused, committer, empty_store},
     },
     hex_to_id,
 };
 use gix_date::parse::TimeBuf;
 use gix_lock::acquire::Fail;
-use gix_ref::file::transaction::prepare::Error;
+use gix_ref::file::transaction::ErrorKind;
 use gix_ref::transaction::LogChange;
 use gix_ref::{
     FullName, Reference, Target,
@@ -54,13 +54,11 @@ fn delete_a_ref_which_is_gone_but_must_exist_fails() -> crate::Result {
         Fail::Immediately,
         Fail::Immediately,
     );
-    match res {
-        Ok(_) => unreachable!("must exist, but it doesn't actually exist"),
-        Err(err) => assert_eq!(
-            err.to_string(),
-            "The reference \"DOES_NOT_EXIST\" for deletion did not exist or could not be parsed"
-        ),
-    }
+    assert_refused(
+        res,
+        ErrorKind::NonexistentRef,
+        "cannot lock ref 'DOES_NOT_EXIST': unable to resolve reference 'DOES_NOT_EXIST'",
+    );
     Ok(())
 }
 
@@ -130,18 +128,11 @@ fn delete_ref_with_incorrect_previous_value_fails() -> crate::Result {
         Fail::Immediately,
     );
 
-    match res {
-        Err(err) => {
-            assert_eq!(
-                err.to_string(),
-                format!(
-                    "The reference \"refs/heads/main\" should have content ref: refs/heads/main, actual content was {}",
-                    hex_to_id("02a7a22d90d7c02fb494ed25551850b868e634f0")
-                )
-            );
-        }
-        Ok(_) => unreachable!("must be err"),
-    }
+    assert_refused(
+        res,
+        ErrorKind::ExpectedSymref,
+        "cannot lock ref 'HEAD': expected symref with target 'refs/heads/main': but is a regular ref",
+    );
     // everything stays as is
     let head = store.find_loose("HEAD")?;
     assert!(head.log_exists(&store));
@@ -256,16 +247,12 @@ fn rename_a_to_a_slash_b_in_one_transaction() -> crate::Result {
         )
         .unwrap_err();
 
-    match err {
-        Error::Io(err) => {
-            assert_eq!(
-                err.kind(),
-                std::io::ErrorKind::NotADirectory,
-                "For now this isn't supported in the same transaction, and path-prefix collisions are reported early."
-            );
-        }
-        err => unreachable!("unexpected error variant: {err:?}"),
-    }
+    // Not supported in the same transaction, as in git.
+    assert_refused(
+        Err::<(), _>(err),
+        ErrorKind::NameConflict,
+        "cannot lock ref 'refs/heads/old/new': 'refs/heads/old' exists; cannot create 'refs/heads/old/new'",
+    );
 
     let edits = store
         .transaction()
@@ -329,15 +316,11 @@ fn delete_broken_ref_that_must_exist_fails_as_it_is_no_valid_ref() -> crate::Res
         Fail::Immediately,
         Fail::Immediately,
     );
-    match res {
-        Err(err) => {
-            assert_eq!(
-                err.to_string(),
-                "The reference \"HEAD\" for deletion did not exist or could not be parsed"
-            );
-        }
-        Ok(_) => unreachable!("expected error"),
-    }
+    assert_refused(
+        res,
+        ErrorKind::Generic,
+        "cannot lock ref 'HEAD': unable to resolve reference 'HEAD': reference broken",
+    );
     Ok(())
 }
 

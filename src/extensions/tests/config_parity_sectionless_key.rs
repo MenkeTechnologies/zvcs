@@ -134,5 +134,10 @@ fn an_include_keeps_its_sectionless_entries_in_place() {
     // on stderr, printed whenever it loads, is not reproduced yet.
     let want = s.git(&["var", "-l"]);
     assert!(!want.stdout.lines().any(|line| line.starts_with("top")), "{want:?}");
-    assert_eq!(z.git(&["var", "-l"]).stdout, want.stdout);
+    // `GIT_ATTR_SYSTEM` is a path each build is installed with, so only its presence is compared.
+    let without_prefix = |listing: &str| -> Vec<String> {
+        let built_in = "GIT_ATTR_SYSTEM=";
+        listing.lines().map(|l| if l.starts_with(built_in) { built_in } else { l }.to_owned()).collect()
+    };
+    assert_eq!(without_prefix(&z.git(&["var", "-l"]).stdout), without_prefix(&want.stdout));
 }

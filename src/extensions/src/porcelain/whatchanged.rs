@@ -212,6 +212,7 @@ const FLAG_OPTS: &[&str] = &[
     "--compact-summary",
     "--no-compact-summary",
     "--summary",
+    "--ignore-submodules",
     "--name-only",
     "--name-status",
     "--abbrev",

@@ -214,17 +214,22 @@ pub(super) fn split_blame(
 }
 
 /// `filter_small()`: move every entry whose score is at most `score_min` out of `source`.
+///
+/// They go in front of whatever `small` has from `at` on, and `at` moves behind them, which is
+/// where the tail pointer git returns points to.
 pub(super) fn filter_small(
     blamed_blob: &[u8],
     starts: &[usize],
     small: &mut Vec<UnblamedHunk>,
+    at: &mut usize,
     source: Vec<UnblamedHunk>,
     score_min: u32,
 ) -> Vec<UnblamedHunk> {
     let mut kept = Vec::with_capacity(source.len());
     for hunk in source {
         if blame_entry_score(blamed_blob, starts, &hunk.range_in_blamed_file) <= score_min {
-            small.push(hunk);
+            small.insert(*at, hunk);
+            *at += 1;
         } else {
             kept.push(hunk);
         }
@@ -232,11 +237,44 @@ pub(super) fn filter_small(
     kept
 }
 
+/// Take what `suspect` is suspected for out of `hunks`, in the order of git's `origin->suspects`,
+/// which every insertion keeps sorted by the line in the *Source File* (`compare_blame_suspect()`,
+/// `blame.c:1132`).
+pub(super) fn take_suspects(hunks: &mut Vec<UnblamedHunk>, suspect: Suspect) -> Vec<UnblamedHunk> {
+    let (mut taken, rest): (Vec<_>, Vec<_>) =
+        std::mem::take(hunks).into_iter().partition(|hunk| hunk.has_suspect(&suspect));
+    *hunks = rest;
+    taken.sort_by_key(|hunk| start_in(hunk, suspect));
+    taken
+}
+
+/// `blame_entry::s_lno` of an entry `suspect` holds.
+fn start_in(hunk: &UnblamedHunk, suspect: Suspect) -> u32 {
+    hunk.get_range(&suspect).map_or(0, |range| range.start)
+}
+
+/// `blame_merge()` (`blame.c:1079`): `a` goes first where both start at the same line.
+pub(super) fn merge_suspects(a: Vec<UnblamedHunk>, b: Vec<UnblamedHunk>, suspect: Suspect) -> Vec<UnblamedHunk> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        let from_a = start_in(x, suspect) <= start_in(y, suspect);
+        out.extend(if from_a { a.next() } else { b.next() });
+    }
+    out.extend(a);
+    out.extend(b);
+    out
+}
+
 /// The `PICKAXE_BLAME_MOVE` block of git's `pass_blame()`: offer everything `suspect` is still
 /// suspected for to each parent once more, matched anywhere in the parent's blob.
+///
+/// What no parent takes stays in `unblamed`, or in `toosmall` if it is too trivial to be offered.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn find_moves_in_parents(
-    hunks_to_blame: Vec<UnblamedHunk>,
+    unblamed: &mut Vec<UnblamedHunk>,
+    toosmall: &mut Vec<UnblamedHunk>,
+    blamed: &mut Vec<UnblamedHunk>,
     suspect: Suspect,
     parents: &[ParentOrigin],
     move_score: u32,
@@ -248,19 +286,8 @@ pub(super) fn find_moves_in_parents(
     ignore_whitespace: bool,
     indent_heuristic: bool,
     stats: &mut Statistics,
-) -> Result<Vec<UnblamedHunk>, Error> {
-    let mut out = Vec::with_capacity(hunks_to_blame.len());
-    let mut unblamed = Vec::new();
-    for hunk in hunks_to_blame {
-        if hunk.has_suspect(&suspect) {
-            unblamed.push(hunk);
-        } else {
-            out.push(hunk);
-        }
-    }
-
-    let mut toosmall = Vec::new();
-    unblamed = filter_small(blamed_blob, starts, &mut toosmall, unblamed, move_score);
+) -> Result<(), Error> {
+    *unblamed = filter_small(blamed_blob, starts, toosmall, &mut 0, std::mem::take(unblamed), move_score);
 
     for (parent_origin, parent_blob_id) in parents {
         if unblamed.is_empty() {
@@ -273,9 +300,10 @@ pub(super) fn find_moves_in_parents(
         // Whatever a round hands to the parent leaves behind up to two smaller entries, and those
         // are offered to the same parent again until a round finds nothing.
         let mut leftover = Vec::new();
+        let mut at = 0;
         while !unblamed.is_empty() {
             let mut requeued = Vec::new();
-            for hunk in std::mem::take(&mut unblamed) {
+            for hunk in std::mem::take(unblamed) {
                 let best = find_copy_in_blob(
                     &hunk,
                     &parent_blob,
@@ -288,17 +316,14 @@ pub(super) fn find_moves_in_parents(
                 );
                 match best {
                     Some((split, score)) if move_score < score => {
-                        split_blame(hunk, suspect, *parent_origin, split, &mut out, &mut requeued)
+                        split_blame(hunk, suspect, *parent_origin, split, blamed, &mut requeued)
                     }
                     _ => leftover.push(hunk),
                 }
             }
-            unblamed = filter_small(blamed_blob, starts, &mut toosmall, requeued, move_score);
+            *unblamed = filter_small(blamed_blob, starts, toosmall, &mut at, requeued, move_score);
         }
-        unblamed = leftover;
+        *unblamed = leftover;
     }
-
-    out.append(&mut toosmall);
-    out.append(&mut unblamed);
-    Ok(out)
+    Ok(())
 }

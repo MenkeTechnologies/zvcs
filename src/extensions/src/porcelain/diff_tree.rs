@@ -1940,6 +1940,8 @@ fn needs_pairs(a: &str) -> bool {
     const EXACT: &[&str] = &[
         // patch and stat output
         "-p",
+        // which makes the exit status depend on the contents
+        "--ext-diff",
         "-u",
         "--patch",
         "--patch-with-raw",

@@ -2822,6 +2822,10 @@ fn flush<'r>(
     } else {
         Vec::new()
     };
+    if stats_wanted {
+        // `compute_diffstat()` assigns the flag (diff.c:7576).
+        *found_changes = !files.is_empty();
+    }
 
     // ---- stat block (numstat, then diffstat, then shortstat), no internal separators ----
     // `--numstat` records are NUL-terminated with an embedded NUL like the raw ones, so

@@ -800,8 +800,8 @@ impl Delta {
 /// to the `.gitmodules` value, and feeds whichever it found back through
 /// `handle_ignore_submodules_arg()`. A submodule with no `ignore` anywhere leaves
 /// the flags exactly as the command line and `diff.ignoreSubmodules` set them.
-#[derive(Default)]
-struct SubmoduleIgnore {
+#[derive(Clone, Default)]
+pub(crate) struct SubmoduleIgnore {
     /// `options->flags.ignore_submodules`, as `diff.ignoreSubmodules` and
     /// `--ignore-submodules[=<when>]` left it. Only `all` raises it.
     default_all: bool,
@@ -825,10 +825,54 @@ struct SubmoduleIgnore {
     ignore_untracked: bool,
     /// Each `.gitmodules` path whose submodule names an `ignore` value, and whether
     /// that value is `all`. A path absent here is a submodule that names none.
-    per_path: std::collections::HashMap<BString, bool>,
+    per_path: std::sync::OnceLock<std::collections::HashMap<BString, bool>>,
 }
 
 impl SubmoduleIgnore {
+    /// What `repo_diff_setup()` copies out of `default_diff_options`: the flags
+    /// `diff.ignoreSubmodules` left there (diff.c:448-451), which do *not* include
+    /// `override_submodule_config`.
+    pub(crate) fn from_config(repo: &gix::Repository) -> Self {
+        let mut ignore = Self::default();
+        if let Some(when) = repo.config_snapshot().string("diff.ignoreSubmodules") {
+            ignore.set(&when.to_str_lossy());
+        }
+        ignore
+    }
+
+    /// `handle_ignore_submodules_arg()` (submodule.c:429-451): every call lowers the three flags
+    /// before raising the one the word names. `false` for a word it does not know.
+    fn set(&mut self, when: &str) -> bool {
+        self.ignore_set = true;
+        self.default_all = when == "all";
+        self.ignore_dirty = when == "dirty";
+        self.ignore_untracked = when == "untracked";
+        matches!(when, "all" | "dirty" | "untracked" | "none")
+    }
+
+    /// `--ignore-submodules[=<when>]` (`diff_opt_ignore_submodules()`, diff.c:5773-5787), whose
+    /// bare form is `all`; the error is the `die()` of an unknown word.
+    pub(crate) fn set_option(&mut self, when: Option<&str>) -> std::result::Result<(), String> {
+        self.overridden = true;
+        let when = when.unwrap_or("all");
+        match self.set(when) {
+            true => Ok(()),
+            false => Err(format!("bad --ignore-submodules argument: {when}")),
+        }
+    }
+
+    /// Whether `diff_queue_addremove()` or `diff_queue_change()` (diff.c:7590, 7643-7645) refuses
+    /// the gitlink pair at `path`, reading `.gitmodules` for the first one asked about.
+    pub(crate) fn drops_gitlink(&self, repo: &gix::Repository, path: &gix::bstr::BStr) -> Result<bool> {
+        if !self.overridden && self.per_path.get().is_none() {
+            if let Some(message) = bad_gitmodules_line(repo) {
+                return Err(crate::fatal::die(message));
+            }
+            self.load_per_path(repo);
+        }
+        Ok(self.ignored(&path.to_owned()))
+    }
+
     /// Read `.gitmodules` once, the way `repo_read_gitmodules()` does lazily on the
     /// first gitlink. Skipped entirely under `override_submodule_config`, which is
     /// what keeps `git diff --ignore-submodules=none` from touching the file at all.
@@ -843,23 +887,9 @@ impl SubmoduleIgnore {
         if !deltas.iter().any(Self::queued_as_gitlink) {
             return None;
         }
-        // `config_from_gitmodules()` (submodule-config.c:784-808) hands the worktree
-        // `.gitmodules` to the ordinary config reader, named by
-        // `repo_worktree_path()` — an absolute path. A line the parser refuses is
-        // therefore `git_parse_source()`'s own
-        // `die("bad config line %d in file %s")`, raised in the middle of the diff.
-        if let Some(wd) = repo.workdir() {
-            let file = wd.join(".gitmodules");
-            if let Ok(bytes) = std::fs::read(&file) {
-                if let Some(line) = crate::config::first_bad_config_line(&bytes) {
-                    // `repo_worktree_path()` builds `repo->worktree` + `/.gitmodules`,
-                    // and `repo->worktree` is the resolved absolute path setup left
-                    // behind — not the relative `.` discovery walked from.
-                    let shown = std::fs::canonicalize(&file).unwrap_or(file);
-                    eprintln!("fatal: bad config line {line} in file {}", shown.display());
-                    return Some(ExitCode::from(128));
-                }
-            }
+        if let Some(message) = bad_gitmodules_line(repo) {
+            eprintln!("fatal: {message}");
+            return Some(ExitCode::from(128));
         }
         self.load_per_path(repo);
         None
@@ -873,10 +903,9 @@ impl SubmoduleIgnore {
     /// same setting for gitlinks that produced no pair at all, which is a set
     /// [`Self::load`]'s own gates (it runs only for a queued gitlink, and raises
     /// `.gitmodules`' parse failure) deliberately does not cover.
-    fn load_per_path(&mut self, repo: &gix::Repository) {
-        let Ok(Some(subs)) = repo.submodules() else {
-            return;
-        };
+    fn load_per_path(&self, repo: &gix::Repository) {
+        let mut per_path = std::collections::HashMap::new();
+        let subs = repo.submodules().ok().flatten().into_iter().flatten();
         let snap = repo.config_snapshot();
         for sub in subs {
             let Ok(path) = sub.path() else { continue };
@@ -888,15 +917,16 @@ impl SubmoduleIgnore {
                     _ => continue,
                 },
             };
-            self.per_path.insert(path.into(), ignore);
+            per_path.insert(path.into(), ignore);
         }
+        let _ = self.per_path.set(per_path);
     }
 
     fn ignored(&self, path: &BString) -> bool {
         if self.overridden {
             return self.default_all;
         }
-        self.per_path.get(path).copied().unwrap_or(self.default_all)
+        self.per_path.get().and_then(|m| m.get(path)).copied().unwrap_or(self.default_all)
     }
 
     /// How the index↔worktree walk judges a gitlink: the flag word
@@ -946,6 +976,19 @@ impl SubmoduleIgnore {
     fn drops(&self, d: &Delta) -> bool {
         Self::queued_as_gitlink(d) && self.ignored(&d.path)
     }
+}
+
+/// `config_from_gitmodules()` (submodule-config.c:784-808) hands the worktree `.gitmodules` to the
+/// ordinary config reader, named by `repo_worktree_path()` — an absolute path. A line the parser
+/// refuses is therefore `git_parse_source()`'s own `die("bad config line %d in file %s")`, raised
+/// in the middle of the diff.
+fn bad_gitmodules_line(repo: &gix::Repository) -> Option<String> {
+    let file = repo.workdir()?.join(".gitmodules");
+    let line = crate::config::first_bad_config_line(&std::fs::read(&file).ok()?)?;
+    // `repo_worktree_path()` builds `repo->worktree` + `/.gitmodules`, and `repo->worktree` is the
+    // resolved absolute path setup left behind — not the relative `.` discovery walked from.
+    let shown = std::fs::canonicalize(&file).unwrap_or(file);
+    Some(format!("bad config line {line} in file {}", shown.display()))
 }
 
 /// `external_diff()` (diff.c:5026): the program every pair goes to unless its own
@@ -2030,12 +2073,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
         // flag alone — so a `.gitmodules` `submodule.<name>.ignore` still wins
         // per path. An unparsable value is `crate::diff_config`'s fatal, before
         // this verb runs.
-        if let Some(v) = snap.string("diff.ignoreSubmodules") {
-            ignore_submodules.default_all = v.as_bstr() == "all";
-            ignore_submodules.ignore_dirty = v.as_bstr() == "dirty";
-            ignore_submodules.ignore_untracked = v.as_bstr() == "untracked";
-            ignore_submodules.ignore_set = true;
-        }
+        ignore_submodules = SubmoduleIgnore::from_config(&repo);
         // `diff.dirstat` (diff.c:521-532, inside `git_diff_basic_config()`): the
         // parsed parameters land in `default_diff_options`/`diff_dirstat_permille_
         // default`, which `repo_diff_setup()` copies into every fresh
@@ -2712,39 +2750,10 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             // `flags.override_submodule_config` so the per-submodule `.gitmodules`
             // setting is skipped entirely, and `handle_ignore_submodules_arg()`
             // (submodule.c:429-444) `die()`s on anything but the four known words.
-            "--ignore-submodules" => {
-                ignore_submodules.overridden = true;
-                ignore_submodules.default_all = true;
-                ignore_submodules.ignore_dirty = false;
-                ignore_submodules.ignore_untracked = false;
-                ignore_submodules.ignore_set = true;
-            }
-            s if s.starts_with("--ignore-submodules=") => {
-                ignore_submodules.overridden = true;
-                // Every call resets all three flags before setting the one the word
-                // names (submodule.c:432-435), so each spelling is an assignment
-                // rather than an accumulation.
-                ignore_submodules.ignore_dirty = false;
-                ignore_submodules.ignore_untracked = false;
-                ignore_submodules.ignore_set = true;
-                match &s["--ignore-submodules=".len()..] {
-                    "all" => ignore_submodules.default_all = true,
-                    "dirty" => {
-                        ignore_submodules.default_all = false;
-                        ignore_submodules.ignore_dirty = true;
-                    }
-                    // `untracked` only relaxes what counts as a *modification* of a
-                    // checked-out submodule; the gitlink pair itself stays in the
-                    // queue, as does `none`'s.
-                    "none" => ignore_submodules.default_all = false,
-                    "untracked" => {
-                        ignore_submodules.default_all = false;
-                        ignore_submodules.ignore_untracked = true;
-                    }
-                    v => {
-                        eprintln!("fatal: bad --ignore-submodules argument: {v}");
-                        return Ok(ExitCode::from(128));
-                    }
+            s if s == "--ignore-submodules" || s.starts_with("--ignore-submodules=") => {
+                if let Err(message) = ignore_submodules.set_option(s.strip_prefix("--ignore-submodules=")) {
+                    eprintln!("fatal: {message}");
+                    return Ok(ExitCode::from(128));
                 }
             }
             // `--submodule[=<format>]` (`diff_opt_submodule()`, diff.c:5916): the
@@ -4200,7 +4209,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // `diff_flush()` (diff.c:6828): `--quiet`/`-s` produce no output, but with
     // `diff_from_contents` and `--exit-code` git still runs the patch machinery with
     // its output redirected to `/dev/null` purely to learn the exit status.
-    let exit_needs_patch = quiet && want_exit_code && from_contents;
+    let exit_needs_patch = (quiet || fmt & F_NO_OUTPUT != 0) && want_exit_code && from_contents;
     // `diff_flush()` (diff.c:7210): under `diff_from_contents` the raw/name formats
     // run every pair through `diff_flush_patch_quietly()` first and skip the ones
     // that report no change, so they too need the patch machinery.
@@ -4569,6 +4578,60 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     if check && combined {
         return Ok(ExitCode::SUCCESS);
     }
+    // `run_diff_cmd()` reaches an external program only when one is
+    // configured somewhere: the environment, `diff.external`, or a driver a
+    // queued path's `diff` attribute names. With none of those the whole
+    // apparatus — a second gitattributes stack included — is never built.
+    let want_ext = allow_external
+        && (ext_program.is_some()
+            || deltas.iter().any(|d| {
+                d.drivers.one.as_ref().is_some_and(|x| x.settings.external.is_some())
+            }));
+    let ext_drivers = match want_ext {
+        true => Some(std::cell::RefCell::new(super::cat_file::Textconv::new(&repo)?)),
+        false => None,
+    };
+    let ext = ext_drivers
+        .as_ref()
+        .map(|d| ext_context(d, ext_program.clone()));
+    // `GIT_DIFF_PATH_TOTAL`: `q->nr`, the queue as `diff_flush()` received it.
+    let ext_total = deltas.len();
+    let ext_naming = super::diff_pairs::IndexNaming {
+        base_abbrev: r.abbrev,
+        full_index: r.full_index,
+        abbrev_explicit: abbrev_explicit.then_some(abbrev),
+    };
+    let null_id = repo.object_hash().null();
+    // `diff_flush_patch_quietly()` (diff.c:6545-6558) for the queue's pair `i`: `run_diff()` with
+    // nowhere to write, so an external program is asked through its exit status, if it can be.
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut pair_reported = |i: usize, delta: &Delta, an: &Analysis, whole: bool| -> Result<bool> {
+        let split = splits.get(i).and_then(|s| s.as_ref());
+        let asked = allow_external && ext.is_some();
+        let steps = match whole && !asked {
+            true => vec![(delta, an)],
+            false => patch_steps(delta, an, split),
+        };
+        let mut reported = false;
+        for (delta, an) in steps {
+            let program = match (&ext, delta.unmerged) {
+                (Some(ctx), false) => external_for_pair(delta, ctx.env.as_ref()).map(|pgm| (ctx, pgm)),
+                _ => None,
+            };
+            let Some((ctx, pgm)) = program else {
+                reported |= pair_reports_change(&mut scratch, &repo, delta, an, &r, submodule_format)?;
+                continue;
+            };
+            let pair = ext_pair(delta, an.old_id, an.new_id, null_id);
+            let run = super::diff_pairs::run_external_diff(&pgm, &repo, ctx, &pair, &ext_naming, ext_total, false)
+                .map_err(crate::fatal::die)?;
+            if let Some(message) = run.died {
+                return Err(crate::fatal::die(message));
+            }
+            reported |= run.found_changes;
+        }
+        Ok(reported)
+    };
     // `--quiet` is `flags.quick`, and `diff_setup_done()` acts on it *after* the
     // `--name-only`/`--name-status`/`--check`/`-s` conflict test: it assigns
     // `output_format = DIFF_FORMAT_NO_OUTPUT` outright (diff.c:5348-5353), so the
@@ -4583,22 +4646,20 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
         // same way: each is rendered quietly first, dropped when it reports nothing,
         // and the ones that survive set `o->found_changes`.
         let mut found_changes = false;
-        let mut scratch: Vec<u8> = Vec::new();
         let mut buf: Vec<u8> = Vec::new();
         let rules = check_rules.as_deref().unwrap_or_default();
         for (i, (delta, analysis)) in deltas.iter().zip(analyses.iter()).enumerate() {
             if from_contents {
-                if !pair_reports_change(
-                    &mut scratch,
-                    &repo,
-                    delta,
-                    analysis,
-                    &r,
-                    submodule_format,
-                )? {
-                    continue;
+                match pair_reported(i, delta, analysis, true) {
+                    Ok(true) => found_changes = true,
+                    Ok(false) => continue,
+                    // The pairs ahead of the one the program died on are out.
+                    Err(e) => {
+                        let mut stdout = std::io::stdout().lock();
+                        let _ = stdout.write_all(&apply_line_prefix(buf, &line_prefix)).and_then(|()| stdout.flush());
+                        return Err(e);
+                    }
                 }
-                found_changes = true;
             }
             let (rule, marker_size) = match rules.get(i) {
                 Some(Ok(found)) => *found,
@@ -4659,7 +4720,6 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     let mut found_changes = false;
     if !quiet && !deltas.is_empty() {
         if fmt & (F_RAW | F_NAME | F_NAME_STATUS) != 0 {
-            let mut scratch: Vec<u8> = Vec::new();
             for (i, delta) in deltas.iter().enumerate() {
                 // `diff_flush()` (diff.c:7210): with `diff_from_contents` the pair is
                 // rendered quietly first and dropped when it reports nothing, so a
@@ -4667,8 +4727,15 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
                 if names_need_patch {
                     // The quiet render of the pair [`first_unhashable`] found dies.
                     let Some(an) = analyses.get(i) else { break };
-                    if !pair_reports_change(&mut scratch, &repo, delta, an, &r, submodule_format)? {
-                        continue;
+                    match pair_reported(i, delta, an, true) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            let mut stdout = std::io::stdout().lock();
+                            let _ =
+                                stdout.write_all(&apply_line_prefix(out, &line_prefix)).and_then(|()| stdout.flush());
+                            return Err(e);
+                        }
                     }
                 }
                 if fmt & (F_RAW | F_NAME_STATUS) != 0 {
@@ -4817,30 +4884,6 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             // `--color-moved` is the only thing a split buffer would cost, and this
             // command rejects it outright.
             let sub_abbrev = crate::abbrev::configured_abbrev(&repo, repo.object_hash().len_in_hex());
-            // `run_diff_cmd()` reaches an external program only when one is
-            // configured somewhere: the environment, `diff.external`, or a driver a
-            // queued path's `diff` attribute names. With none of those the whole
-            // apparatus — a second gitattributes stack included — is never built.
-            let want_ext = allow_external
-                && (ext_program.is_some()
-                    || deltas.iter().any(|d| {
-                        d.drivers.one.as_ref().is_some_and(|x| x.settings.external.is_some())
-                    }));
-            let ext_drivers = match want_ext {
-                true => Some(std::cell::RefCell::new(super::cat_file::Textconv::new(&repo)?)),
-                false => None,
-            };
-            let ext = ext_drivers
-                .as_ref()
-                .map(|d| ext_context(d, ext_program.clone()));
-            // `GIT_DIFF_PATH_TOTAL`: `q->nr`, the queue as `diff_flush()` received it.
-            let ext_total = deltas.len();
-            let ext_naming = super::diff_pairs::IndexNaming {
-                base_abbrev: r.abbrev,
-                full_index: r.full_index,
-                abbrev_explicit: abbrev_explicit.then_some(abbrev),
-            };
-            let null_id = repo.object_hash().null();
             for (i, (queued, queued_an)) in deltas.iter().zip(&analyses).enumerate() {
                 // The submodule branch lives in `builtin_diff()`, downstream of
                 // `run_diff()`'s split, so each half is tested on its own: the
@@ -5005,21 +5048,21 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // into `/dev/null` under `diff_from_contents`, stopping at the first pair that
     // reports a change, because that is the only way to know the exit status.
     if exit_needs_patch {
-        let mut sink: Vec<u8> = Vec::new();
-        'pairs: for (i, (queued, queued_an)) in deltas.iter().zip(&analyses).enumerate() {
+        for (i, (queued, queued_an)) in deltas.iter().zip(&analyses).enumerate() {
             // `diff_flush_patch_quietly()` goes through `run_diff()` too, so a type
             // change is asked about as its two halves.
             for (delta, an) in patch_steps(queued, queued_an, splits.get(i).and_then(|s| s.as_ref()))
             {
                 // `builtin_diff()` asks for the rule into `/dev/null` as well.
-                if !delta.is_submodule_pair() || submodule_format == SubmoduleFormat::Short {
+                let program = allow_external && external_for_pair(delta, ext_program.as_ref()).is_some();
+                if !program && (!delta.is_submodule_pair() || submodule_format == SubmoduleFormat::Short) {
                     text_arm_ws_rule(ws_rules.get_or_insert_with(|| WsRules::new(&repo)), delta, an, &r)
                         .map_err(crate::fatal::die)?;
                 }
-                if pair_reports_change(&mut sink, &repo, delta, an, &r, submodule_format)? {
-                    found_changes = true;
-                    break 'pairs;
-                }
+            }
+            if pair_reported(i, queued, queued_an, false)? {
+                found_changes = true;
+                break;
             }
         }
     }
@@ -7261,6 +7304,14 @@ pub(crate) struct PatchOpts {
     pub allow_external: bool,
     /// `o->diff_path_counter`, which counts external programs across every commit shown.
     pub ext_path_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// `flags.exit_with_status` (`--exit-code`).
+    pub exit_with_status: bool,
+    /// The patches that raised `o->found_changes`, by commit and parent: a patch may be rendered
+    /// ahead of its record, and the flag belongs to the record. Filled under `exit_with_status`.
+    pub reported: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(ObjectId, Option<ObjectId>)>>>,
+    /// The gitlink pairs never queued: `diff.ignoreSubmodules`, `--ignore-submodules` and each
+    /// submodule's `ignore`. `None` queues them all.
+    pub submodules: Option<std::sync::Arc<SubmoduleIgnore>>,
     /// `--no-prefix`/`--src-prefix=`/`--dst-prefix=`.
     pub src_prefix: Vec<u8>,
     pub dst_prefix: Vec<u8>,
@@ -7361,6 +7412,9 @@ impl Default for PatchOpts {
             allow_textconv: true,
             allow_external: false,
             ext_path_counter: Default::default(),
+            exit_with_status: false,
+            reported: Default::default(),
+            submodules: None,
             src_prefix: b"a/".to_vec(),
             dst_prefix: b"b/".to_vec(),
             renames: None,
@@ -7753,6 +7807,15 @@ fn commit_deltas(
     for change in changes {
         collect_tree_change(change, &mut deltas)?;
     }
+    if opts.submodules.is_some() {
+        let mut kept = Vec::with_capacity(deltas.len());
+        for delta in deltas {
+            if !(SubmoduleIgnore::queued_as_gitlink(&delta) && opts.drops_gitlink(repo, &delta.path)?) {
+                kept.push(delta);
+            }
+        }
+        deltas = kept;
+    }
     // `diff_flush()` order: paths ascending. Tree diffs never produce unmerged
     // deltas, so the secondary key is inert here but kept for parity with `diff()`.
     // `-- <pathspec>`: git limits the patch to the paths it was asked about, the
@@ -8004,20 +8067,10 @@ fn commit_patch_with(
     let hash_kind = repo.object_hash();
     // `external_diff()` plus the per-path `diff.<name>.command` override, both inert
     // until `--ext-diff` raises `flags.allow_external`.
-    let ext_program = match opts.allow_external {
-        true => external_diff_program(repo)?,
-        false => None,
-    };
-    let want_ext = opts.allow_external
-        && (ext_program.is_some()
-            || deltas
-                .iter()
-                .any(|d| d.drivers.one.as_ref().is_some_and(|x| x.settings.external.is_some())));
-    let ext_drivers = match want_ext {
-        true => Some(std::cell::RefCell::new(super::cat_file::Textconv::new(repo)?)),
-        false => None,
-    };
+    let (ext_program, ext_drivers) = commit_ext_setup(repo, opts, &deltas)?;
     let ext = ext_drivers.as_ref().map(|d| ext_context(d, ext_program.clone()));
+    // `o->found_changes`, as this patch leaves it.
+    let mut found_changes = false;
     if let Some(ctx) = &ext {
         ctx.counter.set(opts.ext_path_counter.load(std::sync::atomic::Ordering::Relaxed));
     }
@@ -8045,9 +8098,10 @@ fn commit_patch_with(
         std::collections::HashMap::new();
     let want_driver_words = opts.extra.wants_driver_word_regex();
     for queued in &deltas {
-        // `run_diff()` (diff.c:5052) renders a type change as a deletion followed by
-        // a creation; every other pair is one section.
-        let halves = split_type_change(queued);
+        // `run_diff()` (diff.c:5021-5040) renders a type change as a deletion followed by
+        // a creation, unless a configured program takes the pair whole; every other pair
+        // is one section.
+        let halves = ext_program.is_none().then(|| split_type_change(queued)).flatten();
         let steps: Vec<&Delta> = match &halves {
             Some((del, add)) => vec![del, add],
             None => vec![queued],
@@ -8090,6 +8144,7 @@ fn commit_patch_with(
                 )
                 .map_err(crate::fatal::die)?;
                 opts.ext_path_counter.store(ctx.counter.get(), std::sync::atomic::Ordering::Relaxed);
+                found_changes |= run.found_changes;
                 out.extend_from_slice(&run.stdout);
                 if let Some(msg) = run.died {
                     // Everything the child printed before failing has already gone
@@ -8142,6 +8197,7 @@ fn commit_patch_with(
                 // line opens with `diff_line_prefix()` like the patch around it.
                 let lines = out.split_off(at);
                 out.extend_from_slice(&apply_line_prefix(lines, &opts.line_prefix));
+                found_changes = true;
                 continue;
             }
             // A worktree side never arises for a tree diff, so `workdir` is `None`. The pair is
@@ -8225,6 +8281,7 @@ fn commit_patch_with(
                 }
             };
             if plain.len() != before {
+                found_changes = true;
                 files.push(diff_color::FilePaint {
                     ws_rule: file_ws_rule,
                     blank_at_eof: an.blank_at_eof,
@@ -8254,7 +8311,117 @@ fn commit_patch_with(
         let pairs: Vec<_> = deltas.iter().filter_map(Delta::flush_pair).collect();
         super::filespec::flush_lookups(repo, false, &pairs, &[super::filespec::Pass::Patch], &held)
     });
+    if found_changes && opts.exit_with_status {
+        if let Ok(mut set) = opts.reported.lock() {
+            set.insert((commit_id, parent));
+        }
+    }
     Ok(out)
+}
+
+/// The external program configured for a history command's patch, and, when a pair of `deltas` may
+/// reach one, the attribute lookups its temporary files need.
+fn commit_ext_setup<'repo>(
+    repo: &'repo gix::Repository,
+    opts: &PatchOpts,
+    deltas: &[Delta],
+) -> Result<(Option<super::diff_pairs::ExternalDiff>, Option<std::cell::RefCell<super::cat_file::Textconv<'repo>>>)> {
+    if !opts.allow_external {
+        return Ok((None, None));
+    }
+    let program = external_diff_program(repo)?;
+    let wanted = program.is_some()
+        || deltas.iter().any(|d| d.drivers.one.as_ref().is_some_and(|x| x.settings.external.is_some()));
+    let drivers = match wanted {
+        true => Some(std::cell::RefCell::new(super::cat_file::Textconv::new(repo)?)),
+        false => None,
+    };
+    Ok((program, drivers))
+}
+
+/// What [`commit_pairs_reported`] found before a program died, if one did.
+pub(crate) struct Reported {
+    /// The repository-relative names of the pairs that report a change.
+    pub(crate) paths: std::collections::HashSet<Vec<u8>>,
+    pub(crate) died: Option<anyhow::Error>,
+}
+
+/// `diff_flush_patch_quietly()` (diff.c:6545-6558) over one commit's queue, which is how the raw,
+/// name and check formats choose their pairs and how `-s` learns its exit status under
+/// `diff_from_contents` (diff.c:7180-7197, 7243-7253). A pair an external program renders is the
+/// program's to judge; `reports` answers for the others.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_pairs_reported(
+    repo: &gix::Repository,
+    checks: &mut AttrChecks<'_>,
+    commit_id: ObjectId,
+    parent: Option<ObjectId>,
+    opts: &PatchOpts,
+    paths: &[String],
+    follow: bool,
+    // `-s` stops at the first change.
+    first_only: bool,
+    // `o->found_changes` ahead of this pass, which stops `-s` after one pair.
+    found: bool,
+    reports: &dyn Fn(&[u8]) -> bool,
+) -> Result<Reported> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut cache = repo.diff_resource_cache_for_tree_diff()?;
+    let mut specs = match paths.is_empty() {
+        true => None,
+        false => Some(super::log::PathspecMatcher::new(repo, paths)?),
+    };
+    let deltas =
+        commit_deltas(repo, &mut cache, checks.drivers()?, commit_id, parent, opts, specs.as_mut(), follow, true, None)?;
+    let (program, drivers) = commit_ext_setup(repo, opts, &deltas)?;
+    let ext = drivers.as_ref().map(|d| ext_context(d, program.clone()));
+    if let Some(ctx) = &ext {
+        ctx.counter.set(opts.ext_path_counter.load(Relaxed));
+    }
+    let r = patch_render(repo, opts);
+    let naming =
+        super::diff_pairs::IndexNaming { base_abbrev: r.abbrev, full_index: r.full_index, abbrev_explicit: None };
+    let null_id = repo.object_hash().null();
+    let prefix = opts.relative.as_deref().unwrap_or("");
+    let mut reported = Reported { paths: std::collections::HashSet::new(), died: None };
+    for queued in &deltas {
+        let path = [prefix.as_bytes(), queued.path.as_slice()].concat();
+        let halves = program.is_none().then(|| split_type_change(queued)).flatten();
+        let steps: Vec<&Delta> = match &halves {
+            Some((del, add)) => vec![del, add],
+            None => vec![queued],
+        };
+        let mut changed = false;
+        for delta in steps {
+            let Some((ctx, pgm)) =
+                ext.as_ref().and_then(|ctx| Some((ctx, external_for_pair(delta, ctx.env.as_ref())?)))
+            else {
+                changed |= reports(&path);
+                continue;
+            };
+            let old_id = delta.old.map_or(null_id, |(id, _)| id);
+            let new_id = match delta.new {
+                NewSide::Blob(id, _) => id,
+                _ => null_id,
+            };
+            let pair = ext_pair(delta, old_id, new_id, null_id);
+            let run = super::diff_pairs::run_external_diff(&pgm, repo, ctx, &pair, &naming, deltas.len(), false)
+                .map_err(crate::fatal::die)?;
+            opts.ext_path_counter.store(ctx.counter.get(), Relaxed);
+            if let Some(message) = run.died {
+                reported.died = Some(crate::fatal::die(message));
+                return Ok(reported);
+            }
+            changed |= run.found_changes;
+        }
+        if changed {
+            reported.paths.insert(path);
+        }
+        if first_only && (found || changed) {
+            break;
+        }
+    }
+    Ok(reported)
 }
 
 /// `git log -L` / `git show -L`'s per-commit patch: `line_log_queue_pairs()`'
@@ -9219,14 +9386,47 @@ fn analyze(
 }
 
 impl PatchOpts {
-    /// `flags.diff_from_contents` (diff.c:5261-5265).
+    /// `flags.diff_from_contents`: an option that hides changed lines (diff.c:5261-5265), or an
+    /// exit status an external program has a say in (diff.c:5338-5339).
     pub(crate) fn from_contents(&self) -> bool {
+        self.hides_lines() || self.asks_program()
+    }
+
+    /// The half of `diff_from_contents` that `-w` and its kin and `-I` raise.
+    pub(crate) fn hides_lines(&self) -> bool {
         self.ws != Whitespace::Keep || !self.ignore_lines.is_empty()
+    }
+
+    /// The half of `diff_from_contents` that `--exit-code` beside `--ext-diff` raises: "External
+    /// diffs could declare non-identical contents equal".
+    pub(crate) fn asks_program(&self) -> bool {
+        self.allow_external && self.exit_with_status
+    }
+
+    /// Whether `diff_flush_patch_quietly()` can reach an external program: it runs for every pair
+    /// under `diff_from_contents`, whichever option raised it.
+    pub(crate) fn program_judges(&self) -> bool {
+        self.allow_external && self.from_contents()
+    }
+
+    /// Whether the line counts of a pair decide if it reports a change.
+    pub(crate) fn counts_report(&self) -> bool {
+        self.hides_lines() || self.asks_program() && self.blank_lines
+    }
+
+    /// Whether rendering the patch of `commit` against `parent` raised `o->found_changes`.
+    pub(crate) fn patch_reported(&self, commit: ObjectId, parent: Option<ObjectId>) -> bool {
+        self.reported.lock().is_ok_and(|set| set.contains(&(commit, parent)))
+    }
+
+    /// Whether the queue never holds the pair at `path`, which has a gitlink on every side it has.
+    pub(crate) fn drops_gitlink(&self, repo: &gix::Repository, path: &[u8]) -> Result<bool> {
+        self.submodules.as_ref().map_or(Ok(false), |s| s.drops_gitlink(repo, path.as_bstr()))
     }
 
     /// Whether [`PatchOpts::changed_lines`] is the plain Myers count of the two blobs.
     pub(crate) fn plain_counts(&self) -> bool {
-        !self.from_contents()
+        !self.hides_lines()
             && !self.blank_lines
             && self.ctx != 0
             && matches!(self.algorithm, None | Some(gix::diff::blob::Algorithm::Myers))
@@ -13736,6 +13936,8 @@ pub(crate) fn commit_check(
     parent: Option<ObjectId>,
     opts: &PatchOpts,
     paths: &[String],
+    // Under `diff_from_contents`, the pairs that report a change, by repository-relative name.
+    listed: Option<&std::collections::HashSet<Vec<u8>>>,
 ) -> Result<bool> {
     let colors = &opts.colors;
     let mut cache = repo.diff_resource_cache_for_tree_diff()?;
@@ -13763,7 +13965,11 @@ pub(crate) fn commit_check(
     let lookups = crate::unpack_sparse::HeldLookups::new(repo);
     let ws_rules = checks.ws_rules();
     let mut found = false;
+    let prefix = opts.relative.as_deref().unwrap_or("").as_bytes();
     for queued in &deltas {
+        if listed.is_some_and(|set| !set.contains(&[prefix, queued.path.as_slice()].concat())) {
+            continue;
+        }
         // `run_checkdiff()` sits downstream of `run_diff()`'s type-change split, as
         // the patch path does.
         let halves = split_type_change(queued);

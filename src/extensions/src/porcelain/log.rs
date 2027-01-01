@@ -1226,6 +1226,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
     // The diff options the per-commit patch is rendered with; `-U3` and no whitespace
     // folding until a flag says otherwise.
     let mut patch_opts = super::diff::PatchOpts::default();
+    let mut submodules = super::diff::SubmoduleIgnore::from_config(&repo);
     // `diff_setup()` installs the configured prefixes ahead of every option, so
     // `--no-prefix`, `--src-prefix` and friends below simply overwrite them.
     (patch_opts.src_prefix, patch_opts.dst_prefix) =
@@ -2662,6 +2663,11 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         // `--submodule[=<format>]`. A bare `--submodule` is `DIFF_SUBMODULE_LOG`
         // (diff.c:6269, whose `PARSE_OPT_OPTARG` default is "log"); an unknown value
         // is `parse_submodule_params()`'s usage error (129).
+        } else if a == "--ignore-submodules" || a.starts_with("--ignore-submodules=") {
+            if let Err(message) = submodules.set_option(a.strip_prefix("--ignore-submodules=")) {
+                eprintln!("fatal: {message}");
+                return Ok(ExitCode::from(128));
+            }
         } else if a == "--submodule" {
             patch_opts.submodule_format = super::diff::SubmoduleFormat::Log;
         } else if let Some(v) = a.strip_prefix("--submodule=") {
@@ -2951,6 +2957,9 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
             patch = true;
         }
     }
+
+    patch_opts.exit_with_status = exit_code;
+    patch_opts.submodules = Some(std::sync::Arc::new(submodules));
 
     // git's `diff_setup_done` rejects using more than one of `--name-only`,
     // `--name-status`, `--check`, and `-s` (NO_OUTPUT) together. `--quiet` pre-sets
@@ -4125,11 +4134,12 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         && !reverse
         && !graph
         && order == Order::Default;
-    // A suppressed `whatchanged` record does not consume its `--max-count`, so the
+    // A suppressed `whatchanged` or `--diff-filter` record does not consume its `--max-count`, so the
     // walk cannot stop at `skip + max_count` commits there.
     let budget = (unfiltered
         && max_count.is_some()
         && !counts.max_count_oldest
+        && patch_opts.diff_filter.is_none()
         && flavor != Flavor::WhatChanged)
         .then(|| skip.saturating_add(max_count.unwrap_or(0)));
     // `-g`: `get_revision_1()` calls `next_reflog_entry()` in place of popping the
@@ -5800,10 +5810,13 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
     } else {
         // `cmd_log_walk()` restores a `--max-count` slot spent on a commit that printed
         // nothing (`if (!log_tree_commit(...)) rev->max_count++`), which only `whatchanged`
-        // can hit — `git log` always shows the header. The cap therefore moves to the
-        // render loop there, counting records actually printed.
+        // and `--diff-filter` can hit — `git log` otherwise always shows the header
+        // (`cmd_log_init_finish()`, builtin/log.c:329-333). The cap therefore moves to the
+        // render loop there, counting records actually printed. `--reverse` has collected
+        // the capped list before the first record (revision.c:4672-4684).
         match flavor {
             Flavor::WhatChanged => max_count,
+            _ if patch_opts.diff_filter.is_some() && !reverse => max_count,
             Flavor::Log | Flavor::Reflog | Flavor::Show => {
                 if let Some(limit) = max_count {
                     // `get_revision()` stops asking for entries once the cap is
@@ -6241,6 +6254,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
 
     // `whatchanged` counts what it actually printed against `--max-count`.
     let mut printed = 0usize;
+    let mut printed_last: Option<usize> = None;
     // `o->flags.has_changes` / `o->flags.check_failed`, the two bits
     // `diff_result_code()` (diff.c) turns into the exit status: `01` and `02`.
     let mut has_changes = false;
@@ -6364,7 +6378,8 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
     for (ri, (ni, diff_parent, from)) in records.iter().copied().enumerate() {
         // The diff side of the record; the header renders from `nodes[ni]`.
         let node = &diff_nodes[ni];
-        if print_limit.is_some_and(|n| printed >= n) {
+        // One slot buys a commit, whose merge may be several records.
+        if print_limit.is_some_and(|n| printed >= n) && printed_last != Some(ni) {
             break;
         }
         if let Some(bar) = break_bar.as_deref() {
@@ -6509,11 +6524,11 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         let mut msg_len = block.len() - usize::from(msg_term);
         // What git has written of this record when `diff_flush()` reads its first blob, for
         // [`log_flavored`]: `show_log()`, and the separator `log_tree_diff_flush()` writes after
-        // it for a format that is not `oneline` (log-tree.c:939-967). Under `--no-commit-id`
-        // there is neither. Only the stat formats, the patch and `--check` read blobs there;
+        // it for a format that is not `oneline` and a flush that prints (log-tree.c:939-967).
+        // Under `--no-commit-id` there is neither. Only the stat formats, the patch and `--check` read blobs there;
         // `--check` also asks `whitespace_rule()`, whose `die()` comes after the same output.
         *shown = None;
-        let reads_blobs = emit_patch || check || ((stat || numstat || shortstat) && !name_only && !name_status);
+        let reads_blobs = emit_patch || check || patch_opts.program_judges() || ((stat || numstat || shortstat) && !name_only && !name_status);
         // Under `-L` only the patch reads a blob here: the walk read the rest before
         // `show_log()`, and the patch asks `whitespace_rule()` once it has.
         if reads_blobs && !graph && (!line_level || emit_patch) && !probe_queue {
@@ -6523,7 +6538,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     head.push(rec_term);
                 }
                 head.extend_from_slice(&block);
-                if !matches!(pretty, Pretty::Oneline) && !empty_user_format {
+                if !matches!(pretty, Pretty::Oneline) && !empty_user_format && !no_output_bit {
                     let dashes =
                         stat && emit_patch && !mail_notes_shown_dashes(&repo, &notes_trees, &pretty, node.id)?;
                     head.extend_from_slice(if dashes { b"---\n" } else { b"\n" });
@@ -6794,7 +6809,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     &repo,
                     &commit,
                     diff_parent,
-                    count_formats || patch_opts.from_contents(),
+                    count_formats || patch_opts.counts_report(),
                     &patch_opts,
                     Some(follow_opts.as_ref().unwrap_or(&patch_opts)),
                     pre,
@@ -6886,7 +6901,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                             &repo,
                             &commit,
                             Some(*parent),
-                            count_formats || patch_opts.from_contents(),
+                            count_formats || patch_opts.counts_report(),
                             &patch_opts,
                             Some(&patch_opts),
                             limit.as_mut(),
@@ -6928,8 +6943,64 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 if show_conflict_headers && !remerge_headers.is_empty() {
                     queue_nonempty = true;
                 }
-                if patch_opts.from_contents() {
+                let combined_merge = node.parents.len() > 1
+                    && matches!(diff_merges, DiffMerges::Combined | DiffMerges::DenseCombined);
+                // The pairs of the queue the raw, name and check formats list, when an external
+                // program had a say in them, and what it died of.
+                let mut asked: Option<Vec<FileChange>> = None;
+                let mut asked_died: Option<anyhow::Error> = None;
+                if patch_opts.program_judges() && !combined_merge && !files.is_empty() {
+                    let lists = raw || name_only || name_status || check;
+                    if lists || no_output_bit {
+                        let follow_queue = follow_opts.as_ref();
+                        let paths: Vec<String> = match &node.follow_path {
+                            Some(path) => vec![path.to_string()],
+                            None if has_pickaxe => pickaxe_paths.clone(),
+                            None => diff_pathspecs.clone(),
+                        };
+                        let reported = super::diff::commit_pairs_reported(
+                            &repo,
+                            &mut check_attrs,
+                            node.id,
+                            diff_parent,
+                            follow_queue.unwrap_or(&patch_opts),
+                            &paths,
+                            follow_queue.is_some(),
+                            !lists,
+                            has_changes,
+                            &|path| {
+                                !patch_opts.counts_report()
+                                    || files.iter().find(|f| f.path == path).is_some_and(reports_change)
+                            },
+                        )?;
+                        has_changes |= !reported.paths.is_empty();
+                        asked_died = reported.died;
+                        if lists {
+                            asked = Some(files.iter().filter(|f| reported.paths.contains(&f.path)).cloned().collect());
+                        }
+                    }
+                }
+                if patch_opts.hides_lines() {
                     files.retain(reports_change);
+                    // `o->found_changes`, which no commit lowers again: the pairs the raw, name
+                    // and check formats list raise it, and so does the first one `-s` finds
+                    // (diff.c:6545-6558, 7180-7197, 7243-7253).
+                    if !patch_opts.program_judges()
+                        && !combined_merge
+                        && (raw || name_only || name_status || check || no_output_bit && exit_code)
+                    {
+                        has_changes |= !files.is_empty();
+                    }
+                }
+                // `compute_diffstat()` *assigns* it (diff.c:7576).
+                if patch_opts.from_contents()
+                    && !combined_merge
+                    && queue_nonempty
+                    && !name_only
+                    && !name_status
+                    && (stat || numstat || shortstat || dirstat_on && dirstat.by_line)
+                {
+                    has_changes = !files.is_empty();
                 }
                 // `o->flags.has_changes`, the `01` bit of `diff_result_code()`.
                 // `diff_tree_combined()` never sets it, so `--exit-code` on a merge
@@ -6963,18 +7034,12 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 // `--remerge-diff` — reach no `diffcore_std()` at all and leave the
                 // flag as the previous record set it, which is why the assignment
                 // sits inside the same gates the flush does.
-                if !check
-                    && !(node.parents.len() > 1
-                        && matches!(
-                            diff_merges,
-                            DiffMerges::Combined | DiffMerges::DenseCombined
-                        ))
-                {
-                    let changed = match patch_opts.from_contents() {
-                        true => !files.is_empty(),
-                        false => queue_nonempty,
-                    };
-                    has_changes = changed;
+                //
+                // Under `diff_from_contents`, `diff_flush()` ends by copying `found_changes`
+                // over it instead (diff.c:7264-7269), which is what the blocks above keep here
+                // and the patch adds to below.
+                if !combined_merge && !patch_opts.from_contents() {
+                    has_changes = queue_nonempty;
                 }
                 // A merge under a combined mode runs `diff_tree_combined()`
                 // (combine-diff.c:1600-1610) instead of `diff_flush()`, and the two
@@ -6997,8 +7062,9 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 // parent*, so they precede the raw block rather than follow it. And
                 // `needsep` answers to the format bits alone, which is why
                 // `--summary -p` on a merge with an empty summary still separates.
-                let combined_merge = node.parents.len() > 1
-                    && matches!(diff_merges, DiffMerges::Combined | DiffMerges::DenseCombined);
+                if let (Some(e), false) = (asked_died.take_if(|_| !raw && !name_only && !name_status), combined_merge) {
+                    return Err(super::diff::died_in_flush(e, Vec::new()));
+                }
                 if check {
                     // `diff_flush_checkdiff()` in place of every other format.
                     // `diff_tree_combined()` never looks at `DIFF_FORMAT_CHECKDIFF`
@@ -7014,6 +7080,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                             diff_parent,
                             &patch_opts,
                             &diff_pathspecs,
+                            patch_opts.from_contents().then(|| listed_names(asked.as_deref().unwrap_or(&files))).as_ref(),
                         )?;
                     }
                 } else if combined_merge {
@@ -7102,13 +7169,14 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     // writers, and the patch. Not `--summary`, not `--dirstat` —
                     // neither calls it, so both keep the repository-root name.
                     let rel = patch_opts.relative.as_deref().unwrap_or("");
+                    let listed = asked.as_deref().unwrap_or(&files);
                     if raw {
-                        emit_raw(&repo, &mut diff, &files, z, rel)?;
+                        emit_raw(&repo, &mut diff, listed, z, rel)?;
                         separator = true;
                     }
                     let (fsep, fend) = if z { (0u8, 0u8) } else { (b'\t', b'\n') };
                     if name_status {
-                        for f in &files {
+                        for f in listed {
                             diff.push(f.status);
                             // `diff_flush_name_status()`: a rename carries its similarity
                             // index and names both paths. Every name goes out through
@@ -7124,12 +7192,17 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                         }
                         separator = true;
                     } else if name_only {
-                        for f in &files {
+                        for f in listed {
                             diff.extend_from_slice(&name_field(shorten_path(&f.path, rel), z));
                             diff.push(fend);
                         }
                         separator = true;
-                    } else {
+                    }
+                    // The pairs ahead of the one the program died on are out.
+                    if let Some(e) = asked_died {
+                        return Err(super::diff::died_in_flush(e, super::diff::apply_line_prefix(diff, &line_prefix)));
+                    }
+                    if !name_status && !name_only {
                         // git stacks the count formats in a fixed order: numstat, then
                         // the full stat block, then a bare shortstat summary if stat did
                         // not already print one.
@@ -7308,6 +7381,9 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     // renders a merge's combined patch, which reads `-U<n>`.
                     (None, None) => patches.get(&repo, &diff_nodes, ni, patch_opts.ctx, &diff_pathspecs, &mut rename_warn)?,
                 };
+                if patch_opts.from_contents() {
+                    has_changes |= patch_opts.patch_reported(node.id, diff_parent);
+                }
                 // `additional_path_headers` (diff.c:3772-3777, 7050-7096): the
                 // conflict notices the re-merge recorded, spliced into the sections
                 // they belong to plus a header-only section for each path that has
@@ -7545,7 +7621,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 }
                 continue;
             }
-            printed += 1;
+            printed += usize::from(printed_last.replace(ni) != Some(ni));
         }
         // `diffcore_order()` reached a non-empty queue with an order file it
         // could not read: `diffcore_std()` runs before `show_log()`, so nothing of
@@ -7629,7 +7705,11 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
 
     // `diff_result_code()` (diff.c): `01` when `--exit-code` saw changes, `02` when
     // `--check` found a whitespace error.
-    let result_code = u8::from(exit_code && has_changes) | (u8::from(check_failed) << 1);
+    // `cmd_log_walk_no_free()` reports a failed check alone (builtin/log.c:443-447).
+    let result_code = match check_failed {
+        true => 2,
+        false => u8::from(exit_code && has_changes),
+    };
 
     if graph {
         // `format:` separates records with a newline; `tformat:` already
@@ -8652,7 +8732,10 @@ impl PatchWindow {
             return Ok(&[]);
         }
         if i < self.start || i >= self.start + self.slots.len() {
-            let end = (i + Self::SPAN).min(nodes.len());
+            // External programs run in the order of the records, which a count kept across them
+            // (`o->diff_path_counter`) and the programs' own output show.
+            let size = if self.patch_opts.allow_external { 1 } else { Self::SPAN };
+            let end = (i + size).min(nodes.len());
             let span = &nodes[i..end];
             // Only diffable commits become jobs; `at[k]` is the slot that job
             // `k`'s result belongs in, so the batch carries no wasted diffs.
@@ -14891,6 +14974,7 @@ pub(super) fn indent_message(
 // ---------------------------------------------------------------------------
 
 /// One changed path, with the line counts `--stat` needs.
+#[derive(Clone)]
 struct FileChange {
     path: Vec<u8>,
     status: u8,
@@ -15170,6 +15254,7 @@ fn collect_changes(
     {
         if let Some(mut files) = decode_changes(text) {
             let mut limit = limit;
+            drop_ignored_submodules(repo, detect.unwrap_or(xdl), &mut files)?;
             if let Some(m) = limit.as_deref_mut() {
                 files.retain(|f| m.matches(&f.path));
             }
@@ -15231,6 +15316,7 @@ fn collect_changes(
         });
     }
     let mut limit = limit;
+    drop_ignored_submodules(repo, detect.unwrap_or(xdl), &mut out)?;
     if let Some(m) = limit.as_deref_mut() {
         out.retain(|f| m.matches(&f.path));
     }
@@ -15249,6 +15335,30 @@ fn collect_changes(
     }
     order_changes(detect, &mut out);
     Ok(out)
+}
+
+/// Leave out the pairs `diff_queue_addremove()` and `diff_queue_change()` refuse: a gitlink on
+/// every side, of a submodule to be ignored (diff.c:7590, 7643-7645).
+fn drop_ignored_submodules(repo: &gix::Repository, opts: &super::diff::PatchOpts, files: &mut Vec<FileChange>) -> Result<()> {
+    let mut failed = None;
+    files.retain(|f| {
+        let mut sides = [f.old_side, f.new_side].into_iter().flatten().map(|(mode, _)| mode);
+        failed.is_some()
+            || !sides.all(|mode| mode == 0o160000)
+            || opts.drops_gitlink(repo, &f.path).map_or_else(
+                |e| {
+                    failed = Some(e);
+                    true
+                },
+                |dropped| !dropped,
+            )
+    });
+    failed.map_or(Ok(()), Err)
+}
+
+/// The names of the pairs a check looks at.
+fn listed_names(files: &[FileChange]) -> HashSet<Vec<u8>> {
+    files.iter().map(|f| f.path.clone()).collect()
 }
 
 /// `diffcore_order()` over a history command's change list, when `-O<file>` or

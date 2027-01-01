@@ -326,6 +326,8 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     let mut stat_widths = StatWidths::default();
     // The patch-shaping options, handed to the shared renderer.
     let mut patch_opts = super::diff::PatchOpts::default();
+    // `--ignore-submodules`, which overrides the configuration outright.
+    let mut submodules: Option<super::diff::SubmoduleIgnore> = None;
     let mut anchors: Vec<String> = Vec::new();
     let mut pending_anchor = false;
     // Which prefix slots the command line wrote. `diff_setup()` installs the
@@ -1011,6 +1013,12 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                     formats.patch = true;
                 // `--submodule[=<format>]`: a bare flag is `DIFF_SUBMODULE_LOG`
                 // (diff.c:6269), an unknown value a usage error (129).
+                } else if s == "--ignore-submodules" || s.starts_with("--ignore-submodules=") {
+                    let submodules = submodules.get_or_insert_with(Default::default);
+                    if let Err(message) = submodules.set_option(s.strip_prefix("--ignore-submodules=")) {
+                        eprintln!("fatal: {message}");
+                        return Ok(ExitCode::from(128));
+                    }
                 } else if s == "--submodule" {
                     patch_opts.submodule_format = super::diff::SubmoduleFormat::Log;
                 } else if let Some(v) = s.strip_prefix("--submodule=") {
@@ -1462,6 +1470,9 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     let hex_len = repo.object_hash().len_in_hex();
     let (src_prefix, dst_prefix) =
         super::diff::ui_config_prefixes(&repo.config_snapshot(), true);
+    patch_opts.exit_with_status = exit_code;
+    patch_opts.submodules =
+        Some(std::sync::Arc::new(submodules.unwrap_or_else(|| super::diff::SubmoduleIgnore::from_config(&repo))));
     if !src_prefix_given {
         patch_opts.src_prefix = src_prefix;
     }
@@ -2826,6 +2837,13 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 }
                 return Err(e);
             }
+            // `for (i = 0; i < rev.pending.nr && !ret; i++)`: each commit's own walk returns
+            // `diff_result_code()`, and the first one that is not zero ends the loop
+            // (builtin/log.c:704, 754).
+            let (changed, failed) = diff_status.get();
+            if is_commit && (failed || exit_code && changed) {
+                break;
+            }
         }
     }
 
@@ -2863,7 +2881,11 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     // fire: `DIFF_FORMAT_CHECKDIFF` is the only format under `--check`, and it
     // reports through `check_failed` alone.
     let (has_changes, check_failed) = diff_status.get();
-    let result_code = u8::from(exit_code && has_changes) | (u8::from(check_failed) << 1);
+    // `cmd_log_walk_no_free()` reports a failed check alone (builtin/log.c:443-447).
+    let result_code = match check_failed {
+        true => 2,
+        false => u8::from(exit_code && has_changes),
+    };
     // One `cmd_log_walk()` for the whole walk reports once, at the end; under
     // `no_walk` each pending commit's `diff_result_code()` reports right after it.
     let cuts = if needs_walk { Vec::new() } else { cuts };
@@ -4229,6 +4251,7 @@ fn show_commit_record(
     // A blob `diff_flush()` could not read: git dies there, with `show_log()` and the
     // separator written and the formats that read nothing ahead of it (diff.c:7166-7300).
     let mut flush_death: Option<anyhow::Error> = None;
+    let mut queue: Vec<FileChange> = Vec::new();
     let files: Vec<FileChange> = if line_log_pairs.is_some() {
         // `-L` renders `line_log_queue_pairs()`' pairs, not the commit's own change
         // set, so none of the collection below runs.
@@ -4258,7 +4281,7 @@ fn show_commit_record(
         // writes them, one by one, in `diff_flush()`.
         let content = pickaxe_path
             || selection == Selection::Check
-            || disp.patch.from_contents()
+            || disp.patch.counts_report()
             || matches!(
                 selection,
                 Selection::Blocks { numstat, stat, shortstat, dirstat, .. } if numstat || stat || shortstat || dirstat
@@ -4324,7 +4347,11 @@ fn show_commit_record(
             super::diff::retain_diff_filter(filter, &mut f, |c| (c.status, c.score));
         }
         queue_nonempty = !f.is_empty();
-        if disp.patch.from_contents() {
+        if disp.patch.program_judges() && !combined {
+            // The pairs `diff_flush()` starts from, which the program is asked about below.
+            queue = f.clone();
+        }
+        if disp.patch.hides_lines() {
             f.retain(reports_change);
         }
         f
@@ -4357,12 +4384,12 @@ fn show_commit_record(
     // exactly that reason: the final per-parent record diffed empty. Records git
     // never flushes leave the flag alone, which is why this sits under the same
     // gates the flush does.
-    if !combined && selection != Selection::Check {
-        let changed = match disp.patch.from_contents() {
-            true => !files.is_empty(),
-            false => queue_nonempty,
-        };
-        disp.status.set((changed, disp.status.get().1));
+    //
+    // Under `diff_from_contents`, `diff_flush()` ends by copying `found_changes` over it
+    // instead (diff.c:7264-7269), a flag no record lowers again and which the formats
+    // below raise.
+    if !combined && !disp.patch.from_contents() {
+        disp.status.set((queue_nonempty, disp.status.get().1));
     }
     // `diff_tree_combined()` calls `show_log()` before it has scanned a single path
     // (combine-diff.c:1506-1516), so a merge whose queue the pickaxe emptied still
@@ -4484,7 +4511,8 @@ fn show_commit_record(
         out.push(rec_term);
     }
 
-    if selection == Selection::Disabled {
+    // `-s` still has `diff_flush()` look for a change when the status depends on the contents.
+    if selection == Selection::Disabled && !(disp.exit_code && disp.patch.from_contents()) {
         return Ok(());
     }
 
@@ -4855,6 +4883,59 @@ fn show_commit_record(
         flush_death = Some(e);
     }
 
+    // `diff_flush()` under `diff_from_contents`: the raw, name and check formats list only the
+    // pairs that report a change, each of which raises `found_changes`, and `-s` looks for the
+    // first one (diff.c:7180-7197, 7243-7253); `compute_diffstat()` assigns the flag (:7576).
+    let mut asked: Option<Vec<FileChange>> = None;
+    let mut asked_died: Option<anyhow::Error> = None;
+    if disp.patch.from_contents() && !combined {
+        let lists = matches!(selection, Selection::Names { .. } | Selection::Check | Selection::Blocks { raw: true, .. });
+        let silent = selection == Selection::Disabled && disp.exit_code;
+        let (mut found, failed) = disp.status.get();
+        if (lists || silent) && disp.patch.program_judges() && !queue.is_empty() {
+            let paths: Vec<String> = match pickaxe_path {
+                true => files
+                    .iter()
+                    .flat_map(|f| std::iter::once(&f.path).chain(f.source.iter()))
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect(),
+                false => pathspecs.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect(),
+            };
+            let reported = super::diff::commit_pairs_reported(
+                repo,
+                &mut disp.attr_checks.borrow_mut(),
+                commit.id,
+                against,
+                &disp.patch,
+                &paths,
+                false,
+                !lists,
+                found,
+                &|path| {
+                    !disp.patch.counts_report() || queue.iter().find(|f| f.path == path).is_some_and(reports_change)
+                },
+            )?;
+            found |= !reported.paths.is_empty();
+            asked_died = reported.died;
+            if lists {
+                queue.retain(|f| reported.paths.contains(&f.path));
+                asked = Some(std::mem::take(&mut queue));
+            }
+        } else if lists || silent {
+            found |= !files.is_empty();
+        }
+        if let Selection::Blocks { numstat, stat, shortstat, dirstat, .. } = selection {
+            if numstat || stat || shortstat || dirstat && disp.dirstat.by_line {
+                found = !files.is_empty();
+            }
+        }
+        disp.status.set((found, failed));
+    }
+    let listed = asked.as_deref().unwrap_or(&files);
+    if let Some(e) = asked_died.take_if(|_| matches!(selection, Selection::Disabled | Selection::Check)) {
+        return Err(super::diff::died_in_flush(e, Vec::new()));
+    }
+
     match selection {
         Selection::Disabled => {}
         // `diff_flush_checkdiff()` in place of every other format. A combined merge
@@ -4865,7 +4946,8 @@ fn show_commit_record(
                 .iter()
                 .map(|p| String::from_utf8_lossy(p).into_owned())
                 .collect();
-            if super::diff::commit_check(repo, &mut disp.attr_checks.borrow_mut(), out, commit.id, against, &disp.patch, &specs)? {
+            let names = disp.patch.from_contents().then(|| listed.iter().map(|f| f.path.clone()).collect());
+            if super::diff::commit_check(repo, &mut disp.attr_checks.borrow_mut(), out, commit.id, against, &disp.patch, &specs, names.as_ref())? {
                 disp.status.set((disp.status.get().0, true));
             }
         }
@@ -4875,7 +4957,7 @@ fn show_commit_record(
             // newline-delimited reader could confuse.
             let sep = if disp.z { b'\0' } else { b'\t' };
             let end = if disp.z { b'\0' } else { b'\n' };
-            for f in &files {
+            for f in listed {
                 if status {
                     out.push(f.status);
                     // A rename names its similarity index and both paths.
@@ -4888,6 +4970,9 @@ fn show_commit_record(
                 }
                 out.extend_from_slice(&name_bytes(shorten_path(&f.path, &disp.relative), disp.z));
                 out.push(end);
+            }
+            if let Some(e) = asked_died.take() {
+                return Err(super::diff::died_in_flush(e, Vec::new()));
             }
         }
         Selection::Blocks {
@@ -4908,8 +4993,11 @@ fn show_commit_record(
             // `diff_flush()`'s fixed order: raw, numstat, stat, shortstat, summary,
             // then the patch.
             if raw {
-                emit_raw(repo, out, &files, disp.z, &disp.relative)?;
+                emit_raw(repo, out, listed, disp.z, &disp.relative)?;
                 wrote_block = true;
+            }
+            if let Some(e) = asked_died.take() {
+                return Err(super::diff::died_in_flush(e, Vec::new()));
             }
             if (numstat || stat || shortstat) && !files.is_empty() {
                 crate::userdiff::check_attr_source(repo)?;
@@ -5010,6 +5098,9 @@ fn show_commit_record(
                 })?
                 .pop()
                 .unwrap_or_default();
+                if disp.patch.from_contents() && disp.patch.patch_reported(commit.id, against) {
+                    disp.status.set((true, disp.status.get().1));
+                }
                 // `additional_headers()` (diff.c:3772-3777) and the synthetic pairs
                 // `create_filepairs_for_header_only_notifications()` injects
                 // (diff.c:7050-7096) — the two halves of how a remerge's conflict
@@ -5084,6 +5175,7 @@ fn line_log_change(repo: &gix::Repository, pair: &line_log::Pair) -> FileChange 
     }
 }
 
+#[derive(Clone)]
 struct FileChange {
     path: Vec<u8>,
     /// `A`, `D`, `M`, `T` or `R`, as used by `--raw`.
@@ -5194,6 +5286,7 @@ fn collect_changes(
             out.push(f);
         }
     }
+    drop_ignored_submodules(repo, opts, &mut out)?;
     *warn = detect_renames(repo, &mut out, opts, old_tree.as_ref(), specs)?;
     let mut judge = || apply_diff_drivers(checks.borrow_mut().drivers()?.textconv(), &mut out, opts, sizes);
     match content {
@@ -5206,6 +5299,25 @@ fn collect_changes(
         super::diff_files::order_queue(order, &mut out, |f| f.path.as_slice());
     }
     Ok(out)
+}
+
+/// Leave out the pairs `diff_queue_addremove()` and `diff_queue_change()` refuse: a gitlink on
+/// every side, of a submodule to be ignored (diff.c:7590, 7643-7645).
+fn drop_ignored_submodules(repo: &gix::Repository, opts: &super::diff::PatchOpts, files: &mut Vec<FileChange>) -> Result<()> {
+    let mut failed = None;
+    files.retain(|f| {
+        let mut sides = [f.old_mode, f.new_mode].into_iter().flatten();
+        failed.is_some()
+            || !sides.all(|mode| mode == 0o160000)
+            || opts.drops_gitlink(repo, &f.path).map_or_else(
+                |e| {
+                    failed = Some(e);
+                    true
+                },
+                |dropped| !dropped,
+            )
+    });
+    failed.map_or(Ok(()), Err)
 }
 
 /// `builtin_diffstat()`'s binary test (diff.c:4213-4223) is

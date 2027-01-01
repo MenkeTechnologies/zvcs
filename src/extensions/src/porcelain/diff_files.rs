@@ -691,6 +691,9 @@ struct Analysis {
     new_data: Vec<u8>,
     /// `found_changes` for this pair: what `diff_flush_patch_quietly()` returns.
     changed: bool,
+    /// Only the pair's external program calls it unchanged, so the raw, name and check formats
+    /// skip it and the others show it.
+    unlisted: bool,
 }
 
 impl Analysis {
@@ -707,6 +710,7 @@ impl Analysis {
             new_data: Vec::new(),
             // `run_diff()` prints "* Unmerged path" and sets found_changes.
             changed: true,
+            unlisted: false,
         }
     }
 }
@@ -2422,7 +2426,17 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
     // `diff_flush_patch_quietly()` runs for these formats alone (diff.c:7180-7192, :7243-7252).
     let probes = opts.fmt & (F_RAW | F_NAME | F_NAME_STATUS | F_CHECKDIFF | F_NO_OUTPUT) != 0;
     if let Some(ctx) = ext.as_ref().filter(|_| opts.diff_from_contents()) {
-        for (d, an) in deltas.iter().zip(analyses.iter_mut()).filter(|(d, _)| !d.unmerged) {
+        // `-s` stops at the first pair that reports a change.
+        let silent = opts.fmt & (F_RAW | F_NAME | F_NAME_STATUS | F_CHECKDIFF) == 0 && opts.fmt & F_NO_OUTPUT != 0;
+        let mut found = false;
+        for (d, an) in deltas.iter().zip(analyses.iter_mut()) {
+            if silent && found {
+                break;
+            }
+            found = d.unmerged || an.changed;
+            if d.unmerged {
+                continue;
+            }
             let pgm = super::diff_pairs::external_for_path(repo, ctx.drivers, d.src_disk().as_bstr(), ctx.env.as_ref())
                 .map_err(crate::fatal::die)?;
             let Some(pgm) = pgm else { continue };
@@ -2434,10 +2448,13 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
                 }
                 false => true,
             };
+            an.unlisted = !an.changed;
+            found = an.changed;
         }
     }
     if opts.diff_from_contents() {
-        let keep: Vec<bool> = analyses.iter().map(|a| a.changed).collect();
+        // A pair only its program calls unchanged stays queued for the formats that do not ask.
+        let keep: Vec<bool> = analyses.iter().map(|a| a.changed || a.unlisted).collect();
         retain_by(&mut deltas, &mut analyses, &keep);
         for (d, an) in deltas.iter_mut().zip(&analyses) {
             if d.unmerged {
@@ -2523,7 +2540,10 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
 
     if !deltas.is_empty() {
         if opts.fmt & (F_RAW | F_NAME | F_NAME_STATUS) != 0 {
-            out.extend_from_slice(&render_raw(repo, &deltas, &opts));
+            let listed: Vec<&Delta> =
+                deltas.iter().zip(&analyses).filter(|(_, an)| !an.unlisted).map(|(d, _)| d).collect();
+            out.extend_from_slice(&render_raw(repo, &listed, &opts));
+
             separator = true;
         }
         if opts.fmt & F_CHECKDIFF != 0 && !halted {
@@ -2532,7 +2552,7 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
             // A lookup that dies is `whitespace_rule()`'s `die()` (ws.c:107-109): the
             // pairs ahead of it are checked and printed, and nothing after it is.
             let mut pairs: Vec<CheckPair<'_>> = Vec::with_capacity(deltas.len());
-            for (d, an) in deltas.iter().zip(&analyses).take(fillable) {
+            for (d, an) in deltas.iter().zip(&analyses).take(fillable).filter(|(_, an)| !an.unlisted) {
                 // `run_checkdiff()` returns before either lookup for an unmerged pair;
                 // `attr_path` is the unstripped name (diff.c:5102-5107).
                 let (ws_rule, marker_size) = match d.unmerged {
@@ -2921,7 +2941,10 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
     let mut code = 0u8;
     let has_changes = !combined.is_empty()
         || if opts.diff_from_contents() {
-            analyses.iter().any(|a| a.changed)
+            // `--summary` and a `--dirstat` that does not count lines look at no content, so
+            // `found_changes` stays clear (diff.c:7199-7240).
+            (counts || opts.fmt & (F_RAW | F_NAME | F_NAME_STATUS | F_CHECKDIFF | F_NO_OUTPUT | F_PATCH) != 0)
+                && analyses.iter().any(|a| a.changed)
         } else {
             !deltas.is_empty()
         };
@@ -4444,6 +4467,7 @@ fn analyze(
                 old_data,
                 new_data,
                 changed: old_mode == 0 || new_mode == 0 || mode_changed || src_id != dst_id,
+                unlisted: false,
             })
         }
         Operation::ExternalCommand { .. } => Ok(Analysis {
@@ -4457,6 +4481,7 @@ fn analyze(
             old_data,
             new_data,
             changed: true,
+            unlisted: false,
         }),
         Operation::InternalDiff { algorithm: _ } if rewrite => {
             // `emit_rewrite_diff()` (diff.c:1874) over the converted text when a
@@ -4485,6 +4510,7 @@ fn analyze(
                 new_data,
                 // `emit_rewrite_diff()`'s caller sets `o->found_changes = 1`.
                 changed: true,
+                unlisted: false,
             })
         }
         Operation::InternalDiff { algorithm: _ } => {
@@ -4519,6 +4545,7 @@ fn analyze(
                 old_data,
                 new_data,
                 changed: added != 0 || deleted != 0 || mode_changed,
+                unlisted: false,
             })
         }
     }
@@ -4654,6 +4681,7 @@ fn analyze_images(
         old_data,
         new_data,
         changed: added != 0 || deleted != 0 || mode_changed,
+        unlisted: false,
     }
 }
 
@@ -4688,7 +4716,7 @@ fn byte_lines(data: &[u8]) -> Vec<&[u8]> {
 // ---------------------------------------------------------------------------
 
 /// Render the raw, name-only or name-status listing into git's exact bytes.
-fn render_raw(repo: &gix::Repository, deltas: &[Delta], opts: &Opts) -> Vec<u8> {
+fn render_raw(repo: &gix::Repository, deltas: &[&Delta], opts: &Opts) -> Vec<u8> {
     let hexsz = repo.object_hash().len_in_hex();
     let len = abbrev_len(repo, deltas, opts, hexsz);
 
@@ -4766,7 +4794,7 @@ fn hex(repo: &gix::Repository, id: &ObjectId, len: Option<usize>) -> String {
 /// source id, falling back to git's minimum default of 7 when there is none.
 fn abbrev_len(
     repo: &gix::Repository,
-    deltas: &[Delta],
+    deltas: &[&Delta],
     opts: &Opts,
     hexsz: usize,
 ) -> Option<usize> {

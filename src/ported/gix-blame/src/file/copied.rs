@@ -9,7 +9,7 @@
 use gix_hash::ObjectId;
 use gix_object::{FindExt, bstr::BString};
 
-use super::function::OriginFiles;
+use super::function::{OriginFiles, OriginOrder};
 use super::moved::{self, Split};
 use crate::{
     Error, Statistics,
@@ -127,6 +127,7 @@ fn find_copy_in_parent(
     paths: &mut PathTable,
     odb: &(impl gix_object::Find + gix_object::FindHeader),
     origin_files: &mut OriginFiles,
+    origins: &mut OriginOrder,
     diff_state: &mut gix_diff::tree::State,
     diff_algorithm: gix_diff::blob::Algorithm,
     ignore_whitespace: bool,
@@ -149,6 +150,7 @@ fn find_copy_in_parent(
 
     let porigin_path = parent.porigin_path.map(|id| paths.path(id).to_owned());
     let mut leftover = Vec::new();
+    let mut at = 0;
     // Each round hands out at most one chunk per entry, leaving up to two smaller entries behind;
     // those go around again until a round finds nothing, exactly as git's `do { } while (unblamed)`.
     while !unblamed.is_empty() {
@@ -165,6 +167,7 @@ fn find_copy_in_parent(
             // (`blame.c:2300-2304`). The origin is shared, so a candidate that is still around
             // from an earlier round — because it holds entries, or because it is the best split so
             // far — hands the blob over instead of it being read again.
+            origins.get(parent_origin);
             let parent_blob = origin_files.fill(parent_origin, blob_id.as_ref(), odb, stats)?;
 
             for (slot, hunk) in best.iter_mut().zip(unblamed.iter()) {
@@ -202,6 +205,7 @@ fn find_copy_in_parent(
             }
         }
 
+        let offered: Vec<Suspect> = best.iter().flatten().map(|(_, _, origin)| *origin).collect();
         let mut requeued = Vec::new();
         for (hunk, slot) in std::mem::take(unblamed).into_iter().zip(best) {
             match slot {
@@ -211,55 +215,58 @@ fn find_copy_in_parent(
                 _ => leftover.push(hunk),
             }
         }
-        *unblamed = moved::filter_small(blamed_blob, starts, toosmall, requeued, copy.score);
+        // `decref_split()`: a split that was too trivial to use held the last reference.
+        for origin in offered {
+            if !blamed.iter().any(|hunk| hunk.has_suspect(&origin)) {
+                origin_files.drop_blob(&origin);
+            }
+        }
+        *unblamed = moved::filter_small(blamed_blob, starts, toosmall, &mut at, requeued, copy.score);
     }
     *unblamed = leftover;
     Ok(())
 }
 
-/// The `PICKAXE_BLAME_COPY` block of git's `pass_blame()`.
+/// The `PICKAXE_BLAME_COPY` block of git's `pass_blame()`, over what [`moved::find_moves_in_parents()`]
+/// left in `unblamed` and `toosmall`.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn find_copies_in_parents(
-    hunks_to_blame: Vec<UnblamedHunk>,
+    unblamed: &mut Vec<UnblamedHunk>,
+    toosmall: &mut Vec<UnblamedHunk>,
+    blamed: &mut Vec<UnblamedHunk>,
     suspect: Suspect,
     target_tree_id: ObjectId,
     parents: &[CopyParent],
     copy: CopyDetection,
+    move_score: u32,
     blamed_blob: &[u8],
     starts: &[usize],
     paths: &mut PathTable,
     odb: &(impl gix_object::Find + gix_object::FindHeader),
     origin_files: &mut OriginFiles,
+    origins: &mut OriginOrder,
     diff_state: &mut gix_diff::tree::State,
     diff_algorithm: gix_diff::blob::Algorithm,
     ignore_whitespace: bool,
     indent_heuristic: bool,
     stats: &mut Statistics,
-) -> Result<Vec<UnblamedHunk>, Error> {
-    let mut out = Vec::with_capacity(hunks_to_blame.len());
-    let mut unblamed = Vec::new();
-    for hunk in hunks_to_blame {
-        if hunk.has_suspect(&suspect) {
-            unblamed.push(hunk);
-        } else {
-            out.push(hunk);
-        }
+) -> Result<(), Error> {
+    // `blame.c:2535-2541`: the move pass filtered at its own score already.
+    if copy.score < move_score {
+        *unblamed = moved::merge_suspects(std::mem::take(unblamed), std::mem::take(toosmall), suspect);
     }
-
-    // git keeps one `toosmall` list across the move and copy passes and re-filters it here against
-    // `copy_score`. The move pass has already put its own leftovers back into `hunks_to_blame`, so
-    // filtering the whole lot at `copy_score` reproduces all three branches of that code.
-    let mut toosmall = Vec::new();
-    unblamed = moved::filter_small(blamed_blob, starts, &mut toosmall, unblamed, copy.score);
+    if copy.score != move_score {
+        *unblamed = moved::filter_small(blamed_blob, starts, toosmall, &mut 0, std::mem::take(unblamed), copy.score);
+    }
 
     for parent in parents {
         if unblamed.is_empty() {
             break;
         }
         find_copy_in_parent(
-            &mut unblamed,
-            &mut toosmall,
-            &mut out,
+            unblamed,
+            toosmall,
+            blamed,
             suspect,
             parent,
             &target_tree_id,
@@ -269,6 +276,7 @@ pub(super) fn find_copies_in_parents(
             paths,
             odb,
             origin_files,
+            origins,
             diff_state,
             diff_algorithm,
             ignore_whitespace,
@@ -276,8 +284,5 @@ pub(super) fn find_copies_in_parents(
             stats,
         )?;
     }
-
-    out.append(&mut toosmall);
-    out.append(&mut unblamed);
-    Ok(out)
+    Ok(())
 }

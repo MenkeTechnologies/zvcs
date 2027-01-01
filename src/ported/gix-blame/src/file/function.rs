@@ -76,6 +76,49 @@ impl OriginFiles {
     }
 }
 
+/// The order of git's per-commit list of origins, `get_blame_suspects()`.
+///
+/// `get_origin()` (`blame.c:482-506`) puts the origin it finds or makes at the front, and
+/// `assign_blame()` takes the first one that has entries.
+#[derive(Default)]
+pub(super) struct OriginOrder {
+    clock: u64,
+    touched: HashMap<Suspect, u64>,
+}
+
+impl OriginOrder {
+    /// `get_origin()`.
+    pub(super) fn get(&mut self, origin: Suspect) {
+        self.clock += 1;
+        self.touched.insert(origin, self.clock);
+    }
+
+    /// `find_origin()` at the path the child has, which leaves an origin that is still around where
+    /// it is (`blame.c:1335-1342`).
+    fn find(&mut self, origin: Suspect, hunks: &[UnblamedHunk]) {
+        if !self.touched.contains_key(&origin) || !hunks.iter().any(|hunk| hunk.has_suspect(&origin)) {
+            self.get(origin);
+        }
+    }
+
+    /// The origin of `commit_id` that `assign_blame()` breaks down next.
+    fn next_of(&self, commit_id: &ObjectId, hunks: &[UnblamedHunk]) -> Option<Suspect> {
+        hunks
+            .iter()
+            .filter_map(|hunk| hunk.first_suspect_of(commit_id))
+            .max_by_key(|origin| self.touched.get(origin).copied().unwrap_or_default())
+    }
+}
+
+/// `find_rename()` (`blame.c:1422`) for a path the parent does not have: given the trees of the parent
+/// and of the commit and the path in the latter, the parent's path and blob it was renamed from.
+pub type FindRename<'a> = dyn Fn(
+        ObjectId,
+        ObjectId,
+        &BStr,
+    ) -> Result<Option<(BString, ObjectId)>, Box<dyn std::error::Error + Send + Sync>>
+    + 'a;
+
 /// Produce a list of consecutive [`BlameEntry`] instances to indicate in which commits the ranges of the file
 /// at `suspect:<file_path>` originated in.
 ///
@@ -132,6 +175,20 @@ pub fn file(
     file_path: &BStr,
     options: Options,
 ) -> Result<Outcome, Error> {
+    file_with_renames(odb, suspect, cache, resource_cache, file_path, options, None)
+}
+
+/// Like [`file()`], with the caller deciding which file a path that is new in a commit came from.
+/// Without `find_rename` that is up to [`Options::rewrites`], whose similarity is not git's.
+pub fn file_with_renames(
+    odb: impl gix_object::Find + gix_object::FindHeader,
+    suspect: ObjectId,
+    cache: Option<gix_commitgraph::Graph>,
+    resource_cache: &mut gix_diff::blob::Platform,
+    file_path: &BStr,
+    options: Options,
+    find_rename: Option<&FindRename<'_>>,
+) -> Result<Outcome, Error> {
     let _span = gix_trace::coarse!("gix_blame::file()", ?file_path, ?suspect);
 
     let mut stats = Statistics::default();
@@ -182,6 +239,7 @@ pub fn file(
     // git's `blame_origin` graph, the two halves of it this port needs: the blob each origin is
     // holding, and the first scapegoat each origin managed to hand entries to.
     let mut origin_files = OriginFiles::default();
+    let mut origins = OriginOrder::default();
     let mut origin_previous: HashMap<Suspect, Suspect> = HashMap::new();
 
     // git's `fake_working_tree_commit()`, whose `pass_blame()` runs before the walk below starts.
@@ -257,10 +315,7 @@ pub fn file(
         // whatever is left, and looks at the same commit again. With `-C` a commit really can be
         // the suspect for chunks that came from several of its files, so each of those paths gets
         // its own round here.
-        'origin: while let Some(suspect) = hunks_to_blame
-            .iter()
-            .find_map(|hunk| hunk.first_suspect_of(&commit_id))
-        {
+        'origin: while let Some(suspect) = origins.next_of(&commit_id, &hunks_to_blame) {
             let current_file_path = paths.path(suspect.path).to_owned();
 
             // `assign_blame()`'s `!(commit->object.flags & UNINTERESTING)` and its
@@ -408,6 +463,7 @@ pub fn file(
                         // not counted, and "Steal its file" hands the parent origin whatever blob
                         // this one had rather than letting it read the same bytes again.
                         let parent_origin = Suspect::at(*parent_id, suspect.path);
+                        origins.find(parent_origin, &hunks_to_blame);
                         origin_files.steal(suspect, parent_origin);
                         pass_blame_from_to(suspect, parent_origin, &mut hunks_to_blame);
                         queue.insert(queue_key(*parent_commit_time), *parent_id);
@@ -477,8 +533,10 @@ pub fn file(
                     &mut buf2,
                     &mut buf3,
                     options.rewrites,
+                    find_rename,
                 )?;
                 let Some(modification) = changes_for_file_path else {
+                    origins.find(Suspect::at(*parent_id, suspect.path), &hunks_to_blame);
                     if more_than_one_parent {
                         // None of the changes affected the file we’re currently blaming.
                         // Copy blame to parent.
@@ -523,6 +581,7 @@ pub fn file(
                     }
                     TreeDiffChange::Modification { previous_id, id } => {
                         let parent_origin = Suspect::at(*parent_id, suspect.path);
+                        origins.find(parent_origin, &hunks_to_blame);
                         push_move_parent(&mut move_parents, parent_origin, previous_id);
                         if let Some(parent) = copy_parents.last_mut() {
                             parent.porigin_path = Some(suspect.path);
@@ -574,6 +633,7 @@ pub fn file(
                         // different path — which is what makes the *Source File* column appear.
                         let source_path = paths.intern(source_location.as_ref());
                         let parent_origin = Suspect::at(*parent_id, source_path);
+                        origins.get(parent_origin);
                         if source_id == id {
                             origin_files.steal(suspect, parent_origin);
                             pass_blame_from_to(suspect, parent_origin, &mut hunks_to_blame);
@@ -652,10 +712,15 @@ pub fn file(
                 origin_files.drop_blob(parent_origin);
             }
 
+            let mut unblamed = moved::take_suspects(&mut hunks_to_blame, suspect);
+            let mut toosmall = Vec::new();
+
             // "Optionally find moves in parents' files." (`blame.c`, `pass_blame`)
             if let Some(move_score) = options.detect_moved {
-                hunks_to_blame = moved::find_moves_in_parents(
-                    hunks_to_blame,
+                moved::find_moves_in_parents(
+                    &mut unblamed,
+                    &mut toosmall,
+                    &mut hunks_to_blame,
                     suspect,
                     &move_parents,
                     move_score,
@@ -672,17 +737,22 @@ pub fn file(
 
             // "Optionally find copies from parents' files." (`blame.c`, `pass_blame`)
             if let Some(copy) = options.detect_copied {
-                hunks_to_blame = copied::find_copies_in_parents(
-                    hunks_to_blame,
+                copied::find_copies_in_parents(
+                    &mut unblamed,
+                    &mut toosmall,
+                    &mut hunks_to_blame,
                     suspect,
                     target_tree_id,
                     &copy_parents,
                     copy,
+                    // `BLAME_DEFAULT_MOVE_SCORE`, `blame.h:17`.
+                    options.detect_moved.unwrap_or(20),
                     &blamed_file_blob,
                     &blamed_line_starts,
                     &mut paths,
                     &odb,
                     &mut origin_files,
+                    &mut origins,
                     &mut diff_state,
                     options.diff_algorithm,
                     options.ignore_whitespace,
@@ -692,11 +762,10 @@ pub fn file(
             }
 
             // git's `assign_blame()` hands the entries a commit stayed responsible for to
-            // `found_guilty_entry()` right here, in `origin->suspects` order — which `blame_merge()`
-            // keeps sorted by the line in the *Blamed File*. `sort_batch_from` restores that order for
-            // the entries this iteration contributes, so `Outcome::uncoalesced_entries` matches the
-            // sequence git streams.
-            let batch_start = out.len();
+            // `found_guilty_entry()` right here, in `origin->suspects` order with `toosmall` prepended
+            // (`blame.c:2565-2571`), which `Outcome::uncoalesced_entries` keeps.
+            hunks_to_blame.append(&mut toosmall);
+            hunks_to_blame.append(&mut unblamed);
             hunks_to_blame.retain_mut(|unblamed_hunk| {
                 if unblamed_hunk.suspects.len() == 1 {
                     if let Some(entry) = BlameEntry::from_unblamed_hunk(unblamed_hunk, suspect, &paths) {
@@ -711,7 +780,6 @@ pub fn file(
                 unblamed_hunk.remove_blame(suspect);
                 true
             });
-            sort_batch_from(&mut out, batch_start);
 
             // `pass_blame()`'s `finish:` (`blame.c:2572-2579`): every scapegoat that came away
             // with nothing releases its blob, and so does the origin that was just processed —
@@ -808,12 +876,12 @@ pub fn suspect_refcounts(
 }
 
 /// Order the entries `out` gained since it was `batch_start` long by their position in the
-/// *Blamed File*.
+/// *Source File*.
 ///
 /// One iteration of the walk contributes one such batch, and git emits the corresponding entries
-/// from `origin->suspects`, a list `blame_merge()` keeps sorted by that same position.
+/// from `origin->suspects`, a list `blame_merge()` keeps sorted by that position (`blame.c:1079`).
 fn sort_batch_from(out: &mut [BlameEntry], batch_start: usize) {
-    out[batch_start..].sort_by_key(|entry| entry.start_in_blamed_file);
+    out[batch_start..].sort_by_key(|entry| entry.start_in_source_file);
 }
 
 /// Record one parent's `sg_origin[]` entry for `-M`.
@@ -983,6 +1051,7 @@ fn tree_diff_at_file_path(
     lhs_tree_buf: &mut Vec<u8>,
     rhs_tree_buf: &mut Vec<u8>,
     rewrites: Option<gix_diff::Rewrites>,
+    find_rename: Option<&FindRename<'_>>,
 ) -> Result<Option<TreeDiffChange>, Error> {
     let parent_tree_id = find_commit(cache, &odb, &parent_id, commit_buf)?.tree_id()?;
 
@@ -1004,6 +1073,17 @@ fn tree_diff_at_file_path(
     //             changes in there and have it find renames, without repeating the diff.
     if matches!(result, Some(TreeDiffChange::Modification { .. })) {
         return Ok(result);
+    }
+    if let (Some(find_rename), Some(TreeDiffChange::Addition { id })) = (find_rename, &result) {
+        let source = find_rename(parent_tree_id, tree_id, file_path).map_err(Error::Traverse)?;
+        return Ok(match source {
+            Some((source_location, source_id)) => Some(TreeDiffChange::Rewrite {
+                source_location,
+                source_id,
+                id: *id,
+            }),
+            None => result,
+        });
     }
     let Some(rewrites) = rewrites else {
         return Ok(result);

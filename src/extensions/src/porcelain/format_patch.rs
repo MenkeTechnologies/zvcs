@@ -289,10 +289,7 @@
 //! id then feeds — the `In-Reply-To:` target, the `References:` chain and how
 //! shallow and deep threading differ — is byte-identical to git's.
 //!
-//! Known deviations, stated rather than hidden: a *type change* (a regular file
-//! that became a symlink, or the reverse) renders as one pair with `old mode`/
-//! `new mode` rather than the delete-plus-create `diff_flush_patch()` splits it
-//! into. `--word-diff-regex`/`--color-words` compile their pattern while the
+//! Known deviations, stated rather than hidden: `--word-diff-regex`/`--color-words` compile their pattern while the
 //! command line parses, whereas `init_diff_words_data()` compiles it at the first
 //! blob diff — so an unparsable pattern exits 128 with git's own message but
 //! without the mail headers and diffstat git has already flushed by then. The
@@ -990,6 +987,8 @@ struct Opts<'r> {
     /// Flags git accepts that this module has not ported, in the spelling the
     /// caller used. Reported only when a patch would actually be emitted.
     deferred: Vec<String>,
+    /// `diff.ignoreSubmodules` and `--ignore-submodules`: the gitlink pairs never queued.
+    submodules: std::rc::Rc<super::diff::SubmoduleIgnore>,
 
     /// `--range-diff=<range>`: git validates the range after the walk (128 on a
     /// bad revision).
@@ -1239,10 +1238,7 @@ pub fn format_patch(args: &[String]) -> Result<ExitCode> {
 
     // Everything below emits bytes, so an unported flag can no longer be
     // deferred: it would change what those bytes are.
-    // `--ignore-submodules=all` changes nothing where no commit of the series has a gitlink on
-    // either side of its diff.
-    let hides_nothing = |flag: &String| flag == "--ignore-submodules=all" && !series_has_gitlinks(&repo, &commits);
-    if let Some(flag) = opts.deferred.iter().find(|flag| !hides_nothing(flag)) {
+    if let Some(flag) = opts.deferred.first() {
         bail!("unsupported flag {flag:?}");
     }
     // `prepare_order()` (diffcore-order.c:14-60): read up front so every queue
@@ -1483,26 +1479,6 @@ fn infer_range_diff_ranges(
     Ok((r1, r2))
 }
 
-/// The `origin` `cmd_format_patch` picks up from its walk: the single boundary
-/// commit of the series, i.e. the one commit that a listed commit descends from
-/// while not being listed itself. git sets `origin` only while exactly one
-/// boundary commit has been seen (`origin = (boundary_count == 1) ? commit :
-/// NULL`), so a series with several roots or several bases has none.
-/// Whether the tree of any of `commits`, or of its first parent, holds a gitlink anywhere.
-fn series_has_gitlinks(repo: &gix::Repository, commits: &[ObjectId]) -> bool {
-    let has_gitlink = |tree: ObjectId| {
-        repo.index_from_tree(&tree)
-            .map(|index| index.entries().iter().any(|e| e.mode == gix::index::entry::Mode::COMMIT))
-            .unwrap_or(true)
-    };
-    commits.iter().any(|id| {
-        let Ok(commit) = repo.find_commit(*id) else { return true };
-        let parent_tree = commit.parent_ids().next().and_then(|p| repo.find_commit(p).ok()).and_then(|p| p.tree_id().ok());
-        commit.tree_id().map(|t| has_gitlink(t.detach())).unwrap_or(true)
-            || parent_tree.is_some_and(|t| has_gitlink(t.detach()))
-    })
-}
-
 fn series_origin(repo: &gix::Repository, commits: &[ObjectId]) -> Result<Option<ObjectId>> {
     let listed: std::collections::HashSet<ObjectId> = commits.iter().copied().collect();
     let mut boundary: Vec<ObjectId> = Vec::new();
@@ -1560,7 +1536,10 @@ fn emit_diff_of_diff(
         )?;
         let drivers = std::cell::RefCell::new(super::cat_file::Textconv::new(repo)?);
         for change in &changes {
-            emit_change(repo, &drivers, &mut body, change, abbrev, opts, &dissimilarity)?;
+            let halves = split_type_change(change);
+            for step in halves.as_ref().map_or(std::slice::from_ref(change), |h| &h[..]) {
+                emit_change(repo, &drivers, &mut body, step, abbrev, opts, &dissimilarity)?;
+            }
         }
         write_indented(out, &body, indent);
     }
@@ -2210,6 +2189,7 @@ fn parse<'r>(repo: &'r gix::Repository, args: &[String]) -> Result<Parsed<'r>> {
         check: false,
         remerge_diff: false,
         deferred: Vec::new(),
+        submodules: std::rc::Rc::new(super::diff::SubmoduleIgnore::from_config(repo)),
         range_diff: None,
         creation_factor: None,
         interdiff: Vec::new(),
@@ -2765,24 +2745,12 @@ fn parse<'r>(repo: &'r gix::Repository, args: &[String]) -> Result<Parsed<'r>> {
             s if s.starts_with("--cover-from-description=") => {
                 cover_from_desc = Some(s["--cover-from-description=".len()..].to_owned());
             }
-            // git's `parse_ignore_submodules_arg()` accepts only these four
-            // words; anything else is `die("bad --ignore-submodules argument")`
-            // (exit 128) from setup_revisions. "none" is already this module's
-            // behavior (submodule changes are shown). `dirty` and `untracked` only qualify
-            // how a submodule's *work tree* is judged, and a diff between two commits has
-            // none; `all` hides the submodule entries themselves, so it is deferred and only
-            // refused when a commit of the series has a submodule to hide.
-            s if s.starts_with("--ignore-submodules=") => {
-                match &s["--ignore-submodules=".len()..] {
-                    "none" => {}
-                    "untracked" | "dirty" => {}
-                "all" => o.deferred.push(a.to_owned()),
-                    v => record_opt_error(
-                        &mut o.opt_error,
-                        i,
-                        128,
-                        format!("fatal: bad --ignore-submodules argument: {v}"),
-                    ),
+            // `diff_opt_ignore_submodules()` (diff.c:5773-5787): an unknown word is a `die()`
+            // from setup_revisions.
+            s if s == "--ignore-submodules" || s.starts_with("--ignore-submodules=") => {
+                let submodules = std::rc::Rc::make_mut(&mut o.submodules);
+                if let Err(message) = submodules.set_option(s.strip_prefix("--ignore-submodules=")) {
+                    record_opt_error(&mut o.opt_error, i, 128, format!("fatal: {message}"));
                 }
             }
             // `diff_opt_diff_filter()` (diff.c:5470-5500). Every occurrence ors into
@@ -7180,6 +7148,17 @@ fn tree_changes(
     if let Some(specs) = specs {
         changes.retain(|c| specs.matches(change_path(c)));
     }
+    // `diff_queue_addremove()` and `diff_queue_change()` refuse the gitlink pairs of an ignored
+    // submodule (diff.c:7590, 7643-7645).
+    if let Some(submodules) = &ro.submodules {
+        let mut kept = Vec::with_capacity(changes.len());
+        for change in changes {
+            if !(is_gitlink_pair(&change) && submodules.drops_gitlink(repo, change_path(&change).as_bstr())?) {
+                kept.push(change);
+            }
+        }
+        changes = kept;
+    }
     // `--relative`'s *narrowing* half is `diff_queue()`'s prefix test (diff.c:7630),
     // which runs while the queue is being built — before `diffcore_rename()`. That
     // ordering is visible: measured against stock 2.55.0, `--relative=src` over a
@@ -7241,7 +7220,7 @@ fn shared_blobs(
 /// The `diffcore_std()` detection settings one tree diff runs under, split out of
 /// [`Opts`] because `diff_get_patch_id()` builds its own `diff_options` from
 /// `diff_setup()` and so never sees the command line's `-M`/`-C`/`-B`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RenameOpts {
     detect_rename: Option<u8>,
     rename_score: u32,
@@ -7249,6 +7228,8 @@ struct RenameOpts {
     rename_empty: bool,
     break_opt: i64,
     rename_limit: Option<i64>,
+    /// Which gitlink pairs the queue refuses; `None` keeps them all.
+    submodules: Option<std::rc::Rc<super::diff::SubmoduleIgnore>>,
 }
 
 impl Default for RenameOpts {
@@ -7260,6 +7241,7 @@ impl Default for RenameOpts {
             rename_empty: true,
             break_opt: -1,
             rename_limit: None,
+            submodules: None,
         }
     }
 }
@@ -7273,6 +7255,7 @@ impl RenameOpts {
             rename_empty: o.rename_empty,
             break_opt: o.break_opt,
             rename_limit: o.rename_limit,
+            submodules: Some(o.submodules.clone()),
         }
     }
 }
@@ -7432,9 +7415,28 @@ fn render_changes(
         abbrev_explicit: opts.abbrev,
     };
     let mut died: Option<String> = None;
+    // `run_diff()` (diff.c:5021-5040) splits a pair whose sides differ in type, unless a
+    // configured program takes it whole. The diffstat's row is the whole pair's.
+    let mut steps: Vec<(std::borrow::Cow<'_, ChangeDetached>, Option<&ChangeDetached>)> = Vec::with_capacity(changes.len());
     for change in changes {
+        match split_type_change(change).filter(|_| is_patch && ext_env.is_none()) {
+            Some([deletion, addition]) => {
+                steps.push((std::borrow::Cow::Owned(deletion), None));
+                steps.push((std::borrow::Cow::Owned(addition), Some(change)));
+            }
+            None => steps.push((std::borrow::Cow::Borrowed(change), Some(change))),
+        }
+    }
+    for (step, whole) in &steps {
+        let change: &ChangeDetached = step;
         let mut one: Vec<u8> = Vec::new();
         let (stat, mut paint) = emit_change(repo, drivers, &mut one, change, abbrev, opts, dissimilarity)?;
+        let row = match (whole, step) {
+            (Some(pair), std::borrow::Cow::Owned(_)) => {
+                Some(emit_change(repo, drivers, &mut Vec::new(), pair, abbrev, opts, dissimilarity)?.0)
+            }
+            _ => None,
+        };
         // `run_diff_cmd()`'s program for the pair (diff.c:4953-4957), which takes it
         // before `builtin_diff()` would.
         let pgm = match &ext {
@@ -7445,8 +7447,10 @@ fn render_changes(
         };
         // After a `die()` only the diffstat's rows are still wanted.
         if died.is_some() {
-            stats.push(stat);
-            kept.push(change.clone());
+            if let Some(pair) = whole {
+                stats.push(row.unwrap_or(stat));
+                kept.push((*pair).clone());
+            }
             continue;
         }
         // `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a pair it
@@ -7479,8 +7483,10 @@ fn render_changes(
                         files.push(FilePaint::new(opts.ws_rule));
                     }
                     died = Some(msg);
-                    stats.push(stat);
-                    kept.push(change.clone());
+                    if let Some(pair) = whole {
+                        stats.push(row.unwrap_or(stat));
+                        kept.push((*pair).clone());
+                    }
                     continue;
                 }
             }
@@ -7519,8 +7525,10 @@ fn render_changes(
                 // rather than being dropped.
                 return Err(crate::fatal::die(msg));
             }
-            stats.push(stat);
-            kept.push(change.clone());
+            if let Some(pair) = whole {
+                stats.push(row.unwrap_or(stat));
+                kept.push((*pair).clone());
+            }
             continue;
         }
         // `builtin_diff()`'s submodule branch (diff.c:3870) replaces the whole
@@ -7538,8 +7546,10 @@ fn render_changes(
             plain.extend_from_slice(&one);
             files.push(paint);
         }
-        stats.push(stat);
-        kept.push(change.clone());
+        if let Some(pair) = whole {
+            stats.push(row.unwrap_or(stat));
+            kept.push((*pair).clone());
+        }
     }
     // Under `--color-moved` the patch is held in `o->emitted_symbols` until the last
     // pair (diff.c:7088-7120), so a `die()` on the way leaves none of it.
@@ -7729,6 +7739,25 @@ fn is_gitlink_pair(change: &ChangeDetached) -> bool {
             ..
         } => source_entry_mode.is_commit() && entry_mode.is_commit(),
     }
+}
+
+/// `run_diff()`'s split of a pair whose sides are of different types (diff.c:5021-5040): the
+/// deletion of the one, then the creation of the other.
+fn split_type_change(change: &ChangeDetached) -> Option<[ChangeDetached; 2]> {
+    let ChangeDetached::Modification { location, previous_entry_mode, previous_id, entry_mode, id } = change else {
+        return None;
+    };
+    (previous_entry_mode.value() & 0o170000 != entry_mode.value() & 0o170000).then(|| {
+        [
+            ChangeDetached::Deletion {
+                location: location.clone(),
+                relation: None,
+                entry_mode: *previous_entry_mode,
+                id: *previous_id,
+            },
+            ChangeDetached::Addition { location: location.clone(), relation: None, entry_mode: *entry_mode, id: *id },
+        ]
+    })
 }
 
 /// `show_submodule_diff_summary()` / `show_submodule_inline_diff()` for one gitlink
@@ -7947,7 +7976,7 @@ fn detect_renames(
             };
             // `-B`'s leftover score on a modification is the `dissimilarity index`
             // line git prints in place of a `similarity index` (diff.c:4897-4903).
-            if status == b'M' && pair.score != 0 {
+            if matches!(status, b'M' | b'T') && pair.score != 0 {
                 dissimilarity.insert(
                     dest.path.to_vec(),
                     super::diffcore_rename::similarity_index(pair.score),

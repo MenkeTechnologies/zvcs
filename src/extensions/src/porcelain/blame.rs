@@ -844,28 +844,11 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
         return Err(crate::fatal::need_work_tree());
     }
     let path_in_suspect = blob_at(&repo, &suspect, &rel_path).is_some();
-    let mut index_only = false;
-    if !path_in_suspect && overlay {
+    if !path_in_suspect && overlay && !path_in_index(&repo, &rel_path) {
         let mut err = std::io::stderr().lock();
-        if !path_in_index(&repo, &rel_path) {
-            writeln!(err, "fatal: no such path '{rel_path}' in HEAD")?;
-            err.flush()?;
-            return Ok(ExitCode::from(128));
-        }
-        // The path is only in the index, so there is nothing to blame it against:
-        // every line belongs to the synthetic commit holding the final image.
-        index_only = true;
-    }
-    // The path the suspect, `HEAD`, holds the final image under. `pass_blame()` of
-    // the fake commit asks `find_origin()` and then `find_rename()` (blame.c:1422-1456),
-    // whose `do_diff_cache()` of `HEAD` against the index follows a `git mv`: the
-    // index's new path is the rename's destination and `HEAD`'s old one its source.
-    let mut head_path = rel_path.clone();
-    if index_only {
-        if let Some(from) = index_rename_source(&repo, suspect, &rel_path)? {
-            head_path = from;
-            index_only = false;
-        }
+        writeln!(err, "fatal: no such path '{rel_path}' in HEAD")?;
+        err.flush()?;
+        return Ok(ExitCode::from(128));
     }
 
     // `fake_working_tree_commit()`'s stat block (`blame.c:237-268`), the statements
@@ -1086,7 +1069,7 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
     // comparison that decides `passes_whole_blame` is between two converted
     // images just as git's is.
     let scapegoat_image = |id: &ObjectId| -> Result<Option<Vec<u8>>> {
-        let Some(raw) = blob_at(&repo, id, &head_path)
+        let Some(raw) = blob_at(&repo, id, &rel_path)
             .and_then(|blob| repo.find_object(blob).ok())
             .map(|o| o.detach().data)
         else {
@@ -1107,11 +1090,24 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
     let overlay_is_verbatim = worktree_content.as_ref().is_some_and(|content| {
         merge_parents.is_empty() && suspect_image.as_ref() == Some(content)
     });
+    let fake_cut =
+        worktree_content.is_some() && fake_commit_cut(&opts, gix::date::Time::now_local_or_utc().seconds);
+    // `-M` and `-C` offer a parent the lines its ordinary diff left behind, and the synthetic
+    // commit's `pass_blame()` does so like any other's (blame.c:2517-2566). `find_rename()` looks
+    // for the source of a path `HEAD` does not have from there too. Both need the commit inside the
+    // walk, as does `--incremental` over a merge, whose entries come out in the order of one walk
+    // through every parent; everything else can be laid over the blame of its parents afterwards.
+    let in_order = opts.incremental && !merge_parents.is_empty();
+    let fake_walk = worktree_content
+        .as_deref()
+        .filter(|_| opts.detect_moved.is_some() || opts.detect_copied.is_some() || !path_in_suspect || in_order)
+        .filter(|_| !overlay_is_verbatim && !fake_cut);
     // git narrows the scoreboard to `-L` before the walk starts, so
     // `blame_entry_score()` — and with it the `-M`/`-C` thresholds — measures only
     // the lines the range names. Where the overlay changes the line numbering the
     // walk has to cover the whole file instead, and `-L` is applied to the result.
-    let ranges = if opts.ranges.is_empty() || (worktree_content.is_some() && !overlay_is_verbatim) {
+    let ranges = if opts.ranges.is_empty() || (worktree_content.is_some() && !overlay_is_verbatim && fake_walk.is_none())
+    {
         gix::blame::BlameRanges::default()
     } else {
         gix::blame::BlameRanges::from_one_based_inclusive_ranges(opts.ranges.clone())
@@ -1226,9 +1222,9 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
         opts.first_parent,
         ancestry_stamp(&repo)
     );
-    let cache_key = (opts.ranges.is_empty()
+    let cache_key = (fake_walk.is_none()
+        && opts.ranges.is_empty()
         && ignore_revs.is_empty()
-        && !index_only
         && !opts.incremental
         && !opts.show_stats
         && !opts.score_debug
@@ -1243,10 +1239,10 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
         // for the same reason `--ignore-rev` is.
         && textconv.is_none()
         && opts.bottom.is_empty())
-        .then(|| (suspect.to_string(), head_path.clone(), algo_key));
+        .then(|| (suspect.to_string(), rel_path.clone(), algo_key));
     // The blamed blob identifies the file content the attribution belongs to.
     let blamed_blob = repo
-        .rev_parse_single(format!("{suspect}:{head_path}").as_str())
+        .rev_parse_single(format!("{suspect}:{rel_path}").as_str())
         .ok()
         .map(|id| id.detach());
     let cached = cache_key.as_ref().zip(blamed_blob).and_then(|((c, p, a), blob)| {
@@ -1269,8 +1265,6 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
     // `--reverse`, and it carries the name the file had there, so no lookup in the object database
     // reconstructs it.
     let mut previous_origins: PreviousOrigins = std::collections::BTreeMap::new();
-    let fake_cut =
-        worktree_content.is_some() && fake_commit_cut(&opts, gix::date::Time::now_local_or_utc().seconds);
     // `(lines, blob content)` — the overlay path needs the blamed blob's bytes,
     // which come from the outcome on a miss and from the object on a hit.
     let (mut lines, blamed_bytes) = match cached {
@@ -1282,22 +1276,27 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
             stats.num_read_blob = 1;
             (Vec::new(), Vec::new())
         }
-        // Nothing to blame against: the file exists only in the index, so the empty
-        // `HEAD` image below leaves every line with the synthetic commit. No walk runs, but
-        // git's does not either — `setup_scoreboard()` reads the final image, and the fake
-        // commit's `pass_blame()` reaches `sb->num_commits++` with every `sg_origin[]` left
-        // NULL, since none of its scapegoats has the path to hand back.
-        _ if index_only => {
-            stats.num_read_blob = 1;
-            stats.num_commits = 1;
-            (Vec::new(), Vec::new())
+        _ if fake_walk.is_some() => {
+            let parents = [&[suspect], merge_parents.as_slice()].concat();
+            let outcome = blame_fake_commit(
+                &repo,
+                textconv.as_ref(),
+                &rel_path,
+                fake_walk.unwrap_or_default(),
+                &parents,
+                blame_options.clone(),
+            )?;
+            stats = outcome.statistics;
+            collect_previous_origins(&mut previous_origins, &outcome);
+            uncoalesced = outcome.uncoalesced_entries.clone();
+            (materialize_lines(&outcome), outcome.blob)
         }
         Some((lines, bytes)) => (lines, bytes),
         None => {
             let outcome = run_blame(
                 &repo,
                 textconv.as_ref(),
-                head_path.as_bytes().as_bstr(),
+                rel_path.as_bytes().as_bstr(),
                 suspect,
                 blame_options.clone(),
             )?;
@@ -1320,22 +1319,9 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
         }
     };
 
-    // A line the suspect blamed under the path it renamed away from keeps that
-    // origin's path, which differs from the one blamed and so is shown.
-    if head_path != rel_path {
-        let renamed = |name: Option<Vec<u8>>| name.or_else(|| Some(head_path.as_bytes().to_vec()));
-        for line in lines.iter_mut() {
-            line.source_name = renamed(line.source_name.take());
-        }
-        for entry in uncoalesced.iter_mut().filter(|e| e.source_file_name.is_none()) {
-            entry.source_file_name = Some(head_path.as_str().into());
-        }
-        previous_origins = std::mem::take(&mut previous_origins)
-            .into_iter()
-            .map(|((c, name), (p, pname))| ((c, renamed(name)), (p, renamed(pname))))
-            .collect();
-    }
-    if let Some(content) = &worktree_content {
+    // What is still to be laid over the blame of the synthetic commit's parents.
+    let overlaid = worktree_content.as_ref().filter(|_| fake_walk.is_none());
+    if let Some(content) = overlaid {
         // The scapegoats of the synthetic commit, in git's order: the suspect
         // first, then each `MERGE_HEAD`. `pass_blame()` diffs against them in
         // turn and only ever hands a parent the lines no earlier parent took, so
@@ -1398,7 +1384,7 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
     // `--incremental`: the entries were streamed as the walk found them, so neither the
     // pager nor `blame_sort_final()`, `blame_coalesce()` or any output format runs.
     if opts.incremental {
-        let mapped = match &worktree_content {
+        let mapped = match overlaid {
             Some(content) => Some(worktree_line_map(
                 &repo,
                 &blamed_bytes,
@@ -1411,17 +1397,16 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
         let mut entries = incremental_entries(&uncoalesced, mapped.as_deref(), &null_id);
         // With an overlay the walk ran over the whole file so that the overlay could be
         // built in final-image coordinates, so `-L` still has to be applied here.
-        if !opts.ranges.is_empty() && worktree_content.is_some() {
+        if !opts.ranges.is_empty() && overlaid.is_some() {
             entries = clip_to_ranges(entries, &opts.ranges);
         }
         let info = collect_commit_info(&repo, &lines, &opts, &null_id, &rel_path)?;
-        let head_id = if index_only { None } else { head_id };
+        let head_id = head_id.filter(|_| fake_walk.is_none());
         return emit_incremental(
             &entries,
             &info,
             &rel_path,
             head_id,
-            &head_path,
             &null_id,
             &previous_origins,
         );
@@ -1451,7 +1436,8 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
         // The fake working-tree commit's own edge: it only reaches `origin->previous` when it had
         // to diff against the suspect rather than hand the whole blame down.
         let mut previous = previous_origins.clone();
-        if !index_only && blame_options.fake_commit.is_some_and(|fake| !fake.passes_whole_blame) {
+        if fake_walk.is_none()
+            && blame_options.fake_commit.is_some_and(|fake| !fake.passes_whole_blame) {
             previous.insert((null_id, None), (suspect, None));
         }
         suspect_refcounts(&entry_counts, &previous)
@@ -1460,10 +1446,9 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
     };
 
     let code = if opts.porcelain {
-        // The synthetic commit only records a `previous` origin when it actually
-        // handed lines to one, which never happens when the path is index-only.
-        let head_id = if index_only { None } else { head_id };
-        emit_porcelain(&lines, &info, &rel_path, head_id, &head_path, &null_id, &opts, &previous_origins)?
+        // A synthetic commit that took part in the walk has its `previous` from there.
+        let head_id = head_id.filter(|_| fake_walk.is_none());
+        emit_porcelain(&lines, &info, &rel_path, head_id, &null_id, &opts, &previous_origins)?
     } else {
         emit_human(&repo, &lines, &info, &rel_path, &opts, &colors, &refcounts)?
     };
@@ -1806,6 +1791,93 @@ fn overlay_worktree(
         }
     }
     Ok(out)
+}
+
+/// `assign_blame()` starting at the commit `fake_working_tree_commit()` makes up
+/// (blame.c:188-313), with `content` as its version of `path` and `parents` as its
+/// scapegoats. Lines it keeps are reported under the null id, like every line an
+/// overlay leaves unclaimed.
+///
+/// The commit, its tree and the blob are pretended objects, as `odb_pretend_object()`
+/// makes the blob in git: they live in this clone's object memory and are never written.
+/// git has no tree for the commit and compares the *index*, with `path` replaced, with
+/// each parent instead (`do_diff_cache()`, blame.c:1363, :1437, :2272-2273). The tree is
+/// therefore built from the index, which gives both `find_rename()` and `-C` the same pairs.
+fn blame_fake_commit(
+    repo: &gix::Repository,
+    textconv: Option<&TextconvDriver<'_>>,
+    path: &str,
+    content: &[u8],
+    parents: &[ObjectId],
+    mut options: gix::repository::blame_file::Options,
+) -> Result<gix::blame::Outcome> {
+    let pretend = repo.clone().with_object_memory();
+    let blob = pretend.write_blob(content)?.detach();
+    if let Some(conv) = textconv {
+        // The image is the driver's output already.
+        conv.cache.borrow_mut().insert(blob, std::sync::Arc::new(content.to_vec()));
+    }
+
+    let head_tree = repo.find_commit(parents[0])?.tree()?;
+    let index = repo.index_or_empty()?;
+    let mut tree = gix::objs::tree::Editor::new(
+        gix::objs::Tree::empty(),
+        &pretend.objects,
+        pretend.object_hash(),
+    );
+    let components = |path: &'_ gix::bstr::BStr| path.split(|&b| b == b'/').map(|c| c.to_vec()).collect::<Vec<_>>();
+    let mut file_kind = gix::objs::tree::EntryKind::Blob;
+    for entry in index.entries() {
+        let entry_path = entry.path(&index);
+        let Some(mode) = entry.mode.to_tree_entry_mode() else {
+            continue;
+        };
+        if &**entry_path == path.as_bytes() {
+            file_kind = mode.kind();
+        } else if entry.stage_raw() == 0 {
+            tree.upsert(components(entry_path).iter().map(|c| c.as_bstr()), mode.kind(), entry.id)?;
+        } else if let Some(old) = head_tree.lookup_entry(components(entry_path))? {
+            // `diff_unmerge()` queues a pair without a preimage, which no pass looks at; the
+            // same as a path that did not change.
+            tree.upsert(components(entry_path).iter().map(|c| c.as_bstr()), old.mode().kind(), old.object_id())?;
+        }
+    }
+    tree.upsert(components(path.into()).iter().map(|c| c.as_bstr()), file_kind, blob)?;
+    let tree = tree.write(|tree| pretend.write_object(tree).map(|id| id.detach()))?;
+
+    let who = gix::actor::Signature {
+        name: NOT_COMMITTED_NAME.into(),
+        email: "not.committed.yet".into(),
+        time: gix::date::Time::now_local_or_utc(),
+    };
+    let fake = pretend
+        .write_object(gix::objs::Commit {
+            tree,
+            parents: parents.iter().copied().collect(),
+            author: who.clone(),
+            committer: who,
+            encoding: None,
+            message: Default::default(),
+            extra_headers: Vec::new(),
+        })?
+        .detach();
+
+    // The origin holds its buffer from the start (blame.c:278-279), and the walk does the
+    // commit's own `pass_blame()` with its counters.
+    options.fake_commit = Some(gix::blame::FakeCommit { passes_whole_blame: true });
+    let mut outcome = run_blame(&pretend, textconv, path.into(), fake, options)?;
+
+    let null_id = ObjectId::null(repo.object_hash());
+    for entry in outcome.entries.iter_mut().chain(&mut outcome.uncoalesced_entries) {
+        if entry.commit_id == fake {
+            entry.commit_id = null_id;
+        }
+    }
+    outcome.suspect_previous = std::mem::take(&mut outcome.suspect_previous)
+        .into_iter()
+        .map(|((id, name), parent)| ((if id == fake { null_id } else { id }, name), parent))
+        .collect();
+    Ok(outcome)
 }
 
 /// The blob `path` names in `commit`, or `None` when the entry is missing or is
@@ -2294,7 +2366,8 @@ fn emit_human(
     }
 
     // `emit_other` colors per blame entry: `cnt` counts lines within the entry,
-    // and only `cnt > 0` takes the repeated-metadata color. The entries are the
+    // and `cnt > 0` or a previous entry of the same commit takes the repeated-metadata
+    // color (builtin/blame.c:517-523). The entries are the
     // coalesced groups the porcelain format also emits.
     let mut cnt_in_entry: Vec<usize> = vec![0; lines.len()];
     // `blame_entry_score()` (`blame.c:1991`): one plus the alphanumeric bytes of the entry's lines
@@ -2309,7 +2382,9 @@ fn emit_human(
             .map(|line| line.content.iter().filter(|b| b.is_ascii_alphanumeric()).count() as u32)
             .sum::<u32>();
         for k in 0..group.len {
-            cnt_in_entry[group.start + k] = k;
+            let line = group.start + k;
+            let repeated = line > 0 && lines[line - 1].commit_id == lines[line].commit_id;
+            cnt_in_entry[line] = k.max(usize::from(repeated));
             score_of_line[group.start + k] = score;
         }
     }
@@ -2432,7 +2507,6 @@ fn emit_porcelain(
     info: &HashMap<ObjectId, CommitInfo>,
     rel_path: &str,
     head_id: Option<ObjectId>,
-    head_path: &str,
     null_id: &ObjectId,
     opts: &Options,
     previous_origins: &PreviousOrigins,
@@ -2447,6 +2521,13 @@ fn emit_porcelain(
     type PreviousCache = HashMap<(ObjectId, Vec<u8>), Option<(String, Vec<u8>)>>;
     let mut previous_cache: PreviousCache = HashMap::new();
 
+    // `MORE_THAN_ONE_PATH` (builtin/blame.c:596-610): a commit guilty under several names has its
+    // `previous` and `filename` lines repeated for every entry.
+    let mut names: HashMap<ObjectId, HashSet<&Option<Vec<u8>>>> = HashMap::new();
+    for line in lines {
+        names.entry(line.commit_id).or_default().insert(&line.source_name);
+    }
+
     for group in group_lines(lines) {
         let first = &lines[group.start];
         let ci = &info[&first.commit_id];
@@ -2454,8 +2535,8 @@ fn emit_porcelain(
 
         let key = (first.commit_id, path.to_vec());
         if !previous_cache.contains_key(&key) {
-            let previous = if &first.commit_id == null_id {
-                head_id.map(|h| (h.to_hex().to_string(), head_path.as_bytes().to_vec()))
+            let previous = if let Some(h) = head_id.filter(|_| &first.commit_id == null_id) {
+                Some((h.to_hex().to_string(), current_path.to_vec()))
             } else {
                 // `origin->previous` as `pass_blame()` recorded it — the first
                 // scapegoat origin the commit handed entries to, a parent going
@@ -2491,10 +2572,11 @@ fn emit_porcelain(
             } else {
                 writeln!(out, "{} {} {}", ci.hex, line.orig_no, line.final_no)?;
             }
-            if (i == 0 || opts.line_porcelain)
-                && (opts.line_porcelain || shown.insert(first.commit_id)) {
-                    write_detail(&mut out, ci, previous.as_ref(), path)?;
-                }
+            if opts.line_porcelain || (i == 0 && shown.insert(first.commit_id)) {
+                write_detail(&mut out, ci, previous.as_ref(), path)?;
+            } else if i == 0 && names[&first.commit_id].len() > 1 {
+                write_filename_info(&mut out, previous.as_ref(), path)?;
+            }
             // git's `emit_porcelain_per_line_details`, printed for every line right
             // after the (possibly absent) commit detail block.
             if opts.mark_unblamable_lines && line.unblamable {
@@ -2676,7 +2758,6 @@ fn emit_incremental(
     info: &HashMap<ObjectId, CommitInfo>,
     rel_path: &str,
     head_id: Option<ObjectId>,
-    head_path: &str,
     null_id: &ObjectId,
     previous_origins: &PreviousOrigins,
 ) -> Result<ExitCode> {
@@ -2701,8 +2782,8 @@ fn emit_incremental(
         }
         let key = (entry.commit_id, path.to_vec());
         if !previous_cache.contains_key(&key) {
-            let previous = if &entry.commit_id == null_id {
-                head_id.map(|h| (h.to_hex().to_string(), head_path.as_bytes().to_vec()))
+            let previous = if let Some(h) = head_id.filter(|_| &entry.commit_id == null_id) {
+                Some((h.to_hex().to_string(), current_path.to_vec()))
             } else {
                 // Same `blame_origin::previous` the coalesced porcelain reports,
                 // and *only* that: `write_filename_info()`
@@ -2931,44 +3012,47 @@ fn errno_text(e: &std::io::Error) -> String {
     text.split(" (os error ").next().unwrap_or(&text).to_string()
 }
 
-/// `find_rename()` (blame.c:1422-1456) for the fake working-tree commit, whose
-/// `do_diff_cache()` diffs `parent`'s tree against the index with
-/// `DIFF_DETECT_RENAME` and `single_follow = path`: the old path of the `R` pair
-/// whose new path is `path`, if any.
-///
-/// `single_follow` keeps every other creation out of the destinations
-/// (diffcore-rename.c `register_rename_src()`'s caller loop), and plain rename
-/// detection takes its sources from the deletions only, so the queue built here is
-/// the index's entry for `path` plus every path the index no longer has.
-fn index_rename_source(repo: &gix::Repository, parent: ObjectId, path: &str) -> Result<Option<String>> {
+/// `find_rename()` (blame.c:1422-1459) over two trees: where `path`, which `parent_tree` does not
+/// have, was renamed from. With `single_follow` set nothing but `path` is a destination, and with
+/// plain rename detection only a path that went away is a source.
+fn find_rename(
+    repo: &gix::Repository,
+    parent_tree: ObjectId,
+    tree: ObjectId,
+    path: &gix::bstr::BStr,
+) -> Result<Option<(gix::bstr::BString, ObjectId)>> {
     use super::diffcore_rename::{self, FileSpec, Queue};
-    let index = repo.index_or_empty()?;
-    let Some(new) = index
-        .entries()
-        .iter()
-        .find(|e| e.stage_raw() == 0 && &**e.path(&index) == path.as_bytes())
-    else {
-        return Ok(None);
-    };
-    let tree = repo.find_object(parent)?.try_into_commit()?.tree()?;
-    let mut recorder = gix::traverse::tree::Recorder::default();
-    tree.traverse().breadthfirst(&mut recorder)?;
-    // `(path, old side, new side)` in the path order the diff queues them.
-    let mut sides: Vec<(gix::bstr::BString, Option<(u32, ObjectId)>, Option<(u32, ObjectId)>)> = recorder
+    use gix::diff::tree::recorder::Change;
+    use gix::objs::FindExt;
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    let mut recorder = gix::diff::tree::Recorder::default();
+    gix::diff::tree(
+        repo.objects.find_tree_iter(&parent_tree, &mut old)?,
+        repo.objects.find_tree_iter(&tree, &mut new)?,
+        gix::diff::tree::State::default(),
+        &repo.objects,
+        &mut recorder,
+    )?;
+    // `(path, is the old side, mode, id)` in the path order the diff queues them.
+    let mut sides: Vec<(gix::bstr::BString, bool, u32, ObjectId)> = recorder
         .records
-        .iter()
-        .filter(|e| !e.mode.is_tree() && index.entry_by_path(e.filepath.as_bstr()).is_none())
-        .map(|e| (e.filepath.clone(), Some((u32::from(e.mode.value()), e.oid)), None))
+        .into_iter()
+        .filter_map(|change| match change {
+            Change::Deletion { entry_mode, oid, path, .. } if !entry_mode.is_tree() => {
+                Some((path, true, u32::from(entry_mode.value()), oid))
+            }
+            Change::Addition { entry_mode, oid, path: new, .. } if new == path => {
+                Some((new, false, u32::from(entry_mode.value()), oid))
+            }
+            _ => None,
+        })
         .collect();
-    sides.push((path.into(), None, Some((new.mode.bits(), new.id))));
     sides.sort_by(|a, b| a.0.cmp(&b.0));
     let mut q = Queue::default();
-    for (p, old, new) in sides {
-        let side = |s: Option<(u32, ObjectId)>| match s {
-            Some((mode, id)) => FileSpec::new(p.clone(), mode, id, true),
-            None => FileSpec::absent(p.clone()),
-        };
-        let (one, two) = (q.add_spec(side(old)), q.add_spec(side(new)));
+    for (p, is_old, mode, id) in sides {
+        let (absent, valid) = (FileSpec::absent(p.clone()), FileSpec::new(p, mode, id, true));
+        let (one, two) = if is_old { (valid, absent) } else { (absent, valid) };
+        let (one, two) = (q.add_spec(one), q.add_spec(two));
         q.add_pair(one, two);
     }
     let opts = diffcore_rename::Options {
@@ -2980,7 +3064,7 @@ fn index_rename_source(repo: &gix::Repository, parent: ObjectId, path: &str) -> 
     diffcore_rename::resolve_rename_copy(&mut q);
     Ok(q.pairs.iter().find_map(|p| {
         let (one, two) = (&q.specs[p.one], &q.specs[p.two]);
-        (matches!(p.status, b'R' | b'C') && two.path == path.as_bytes()).then(|| one.path.to_string())
+        (matches!(p.status, b'R' | b'C') && two.path == path).then(|| (one.path.clone(), one.oid))
     }))
 }
 
@@ -6720,11 +6804,9 @@ impl gix::objs::FindHeader for TextconvOdb<'_, '_> {
 /// `assign_blame()` over one suspect, through the object database the run's
 /// `--textconv` state selects.
 ///
-/// Without a driver this is `Repository::blame_file` unchanged. With one the
-/// same call is made by hand, because the wrapped database has to be the one the
-/// walk reads through and `blame_file` passes the repository's own — the option
-/// translation below is `blame.rs:18-73` of the `gix` crate, kept in step with
-/// it.
+/// `Repository::blame_file` takes neither another database nor git's rename
+/// detection, so its option translation (`blame.rs:18-73` of the `gix` crate) is
+/// repeated here.
 fn run_blame(
     repo: &gix::Repository,
     conv: Option<&TextconvDriver<'_>>,
@@ -6732,9 +6814,6 @@ fn run_blame(
     suspect: ObjectId,
     options: gix::repository::blame_file::Options,
 ) -> Result<gix::blame::Outcome> {
-    let Some(conv) = conv else {
-        return repo.blame_file(path, suspect, options).map_err(|e| anyhow!("{e}"));
-    };
     let cache = repo.commit_graph_if_enabled()?;
     let mut resource_cache = repo.diff_resource_cache_for_tree_diff()?;
     let diff_algorithm = match options.diff_algorithm {
@@ -6758,9 +6837,26 @@ fn run_blame(
         fake_commit: options.fake_commit,
         grafts: Some(repo.commit_grafts().clone()),
     };
-    let odb = TextconvOdb { inner: &repo.objects, conv };
-    gix::blame::file(&odb, suspect, cache, &mut resource_cache, path, opts)
-        .map_err(|e| anyhow!("{e}"))
+    let find_rename = |parent_tree, tree, path: &gix::bstr::BStr| {
+        find_rename(repo, parent_tree, tree, path).map_err(Into::into)
+    };
+    let find_rename = Some(&find_rename as &gix::blame::FindRename<'_>);
+    match conv {
+        Some(conv) => {
+            let odb = TextconvOdb { inner: &repo.objects, conv };
+            gix::blame::file_with_renames(&odb, suspect, cache, &mut resource_cache, path, opts, find_rename)
+        }
+        None => gix::blame::file_with_renames(
+            &repo.objects,
+            suspect,
+            cache,
+            &mut resource_cache,
+            path,
+            opts,
+            find_rename,
+        ),
+    }
+    .map_err(|e| anyhow!("{e}"))
 }
 
 /// git's `Q_("file %s has only %lu line", "file %s has only %lu lines", lines)`.

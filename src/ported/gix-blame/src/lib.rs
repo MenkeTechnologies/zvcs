@@ -23,4 +23,4 @@ pub use types::{
 };
 
 mod file;
-pub use file::function::{file, strip_whitespace_per_line, suspect_refcounts};
+pub use file::function::{FindRename, file, file_with_renames, strip_whitespace_per_line, suspect_refcounts};

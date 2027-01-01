@@ -438,6 +438,7 @@ struct Opts {
 
 /// One file-level change, already reduced to the columns git's raw format prints.
 /// A mode of `0` means the side does not exist.
+#[derive(Clone)]
 struct Delta {
     src_mode: u32,
     dst_mode: u32,
@@ -472,6 +473,7 @@ struct Delta {
 }
 
 /// The `p->one` side of a pair `diffcore_rename()` matched across paths.
+#[derive(Clone)]
 struct RenameSrc {
     /// git's `p->one->path`.
     path: BString,
@@ -2245,6 +2247,12 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         // `builtin_checkdiff()` reads both sides too.
         || opts.format == Format::Check)
         && opts.format != Format::Silent;
+    // `--summary` and a `--dirstat` that does not count lines look at no content, so
+    // `found_changes` stays clear (diff.c:7199-7240).
+    let only_sums = opts.format == Format::Raw
+        && !opts.emit_pairs
+        && !(opts.patch || opts.numstat || opts.diffstat || opts.shortstat)
+        && !opts.dirstat.as_ref().is_some_and(|ds| ds.by_line);
     let content_driven = opts.ws != Whitespace::Keep
         || opts.ignore_lines.is_some()
         || opts.pickaxe.is_some()
@@ -2326,11 +2334,15 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         full_index: opts.full_index,
         abbrev_explicit: opts.abbrev.flatten(),
     };
+    // The pairs only their program calls unchanged: the raw, name and check formats skip them, the
+    // others show them.
+    let mut unlisted = std::collections::HashSet::new();
     if content_driven || diff_from_contents(&opts) {
         let total = deltas.len();
         // `diff_flush_patch_quietly()` runs for a listing or no output at all
         // (diff.c:7180-7192, :7243-7252); a patch asks the program once, as it prints.
-        let probes = !content_output || raw_explicit;
+        let probes = (!content_output && !only_sums) || raw_explicit || opts.format == Format::Check;
+        let silent = opts.format == Format::Silent;
         let mut external = |d: &Delta| -> Result<Option<bool>> {
             let Some(ctx) = ext.as_ref().filter(|_| !d.unmerged) else { return Ok(None) };
             let pgm = super::diff_pairs::external_for_path(&repo, ctx.drivers, d.src_path().as_bstr(), ctx.env.as_ref())
@@ -2350,7 +2362,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                 .map(|run| Some(run.found_changes))
                 .map_err(crate::fatal::die)
         };
-        apply_content_filter(&repo, &mut deltas, &opts, &mut external)?;
+        unlisted = apply_content_filter(&repo, &mut deltas, &opts, silent, &mut external)?;
     }
     apply_pickaxe(&repo, &mut deltas, &opts)?;
     // `diffcore_apply_filter()` (diff.c:7283-7321): `match_filter()` reads `p->score`,
@@ -2391,7 +2403,12 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     }
 
     // Pairs whose external program, asked through its exit status, found no change.
-    let mut unchanged = 0;
+    let mut unchanged = match opts.patch {
+        // The patch asks each program again and counts what it says then.
+        true => 0,
+        false if opts.numstat || opts.diffstat || opts.shortstat => 0,
+        false => deltas.iter().filter(|d| unlisted.contains(&d.path)).count(),
+    };
     if let Some(flag) = &bad_format {
         // `--check`/`--binary` are still declined rather than approximated. Both are
         // content-driven in git, so an all-clean pair list renders as nothing; only a run
@@ -2571,7 +2588,11 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         }
 
         if opts.emit_pairs {
-            out.extend_from_slice(&render(&repo, &deltas, &opts)?);
+            let (hidden, listed): (Vec<Delta>, Vec<Delta>) = match unlisted.is_empty() {
+                true => (Vec::new(), Vec::new()),
+                false => deltas.iter().cloned().partition(|d| unlisted.contains(&d.path)),
+            };
+            out.extend_from_slice(&render(&repo, if hidden.is_empty() { &deltas } else { &listed }, &opts)?);
             if !deltas.is_empty() {
                 separator = true;
             }
@@ -2591,6 +2612,9 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                 // pairs ahead of it are checked and printed, and nothing after it is.
                 let mut pairs: Vec<super::diff_files::CheckPair<'_>> = Vec::with_capacity(deltas.len());
                 for ((d, an), name) in deltas.iter().zip(&analyses).zip(&names) {
+                    if unlisted.contains(&d.path) {
+                        continue;
+                    }
                     // `run_checkdiff()` returns before either lookup for an unmerged pair.
                     let (ws_rule, marker_size) = match d.unmerged {
                         true => (0, super::diff_files::DEFAULT_CONFLICT_MARKER_SIZE),
@@ -2909,7 +2933,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     // `diff_result_code()`: bit 0 is `--exit-code` with something to report, bit 1 is
     // `--check` having found a whitespace error or a conflict marker.
     let mut code = 0u8;
-    if opts.exit_code && deltas.len() > unchanged {
+    if opts.exit_code && deltas.len() > unchanged && !(only_sums && diff_from_contents(&opts)) {
         code |= 1;
     }
     if check_failed {
@@ -3652,14 +3676,17 @@ fn apply_content_filter(
     repo: &gix::Repository,
     deltas: &mut Vec<Delta>,
     opts: &Opts,
+    // `-s`, which stops asking at the first pair that reports a change (diff.c:7243-7253).
+    silent: bool,
     // Whether the pair's external program found changes, `None` for a pair that has none.
     external: &mut dyn FnMut(&Delta) -> Result<Option<bool>>,
-) -> Result<()> {
+) -> Result<std::collections::HashSet<BString>> {
+    let mut unlisted = std::collections::HashSet::new();
     let null = ObjectId::null(repo.object_hash());
     let workdir = repo.workdir().map(Path::to_path_buf);
     let mut keep = Vec::with_capacity(deltas.len());
     for d in deltas.drain(..) {
-        if d.unmerged {
+        if d.unmerged || silent && diff_from_contents(opts) && keep.len() > unlisted.len() {
             keep.push(d);
             continue;
         }
@@ -3669,7 +3696,12 @@ fn apply_content_filter(
         // `similarity index`/`rename from` header. A `-B`-broken pair (`score != 0`)
         // is likewise always interesting.
         let same = match external(&d)? {
-            Some(found) => !found,
+            Some(found) => {
+                if !found {
+                    unlisted.insert(d.path.clone());
+                }
+                false
+            }
             None => d.rename.is_none()
             && d.score == 0
             && d.src_mode != 0
@@ -3704,7 +3736,7 @@ fn apply_content_filter(
         keep.push(d);
     }
     *deltas = keep;
-    Ok(())
+    Ok(unlisted)
 }
 
 /// The `diffcore_std()` break / rename / merge-broken slice (diff.c:7509-7515), run

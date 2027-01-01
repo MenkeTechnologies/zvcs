@@ -29,7 +29,8 @@
 //! closing flush — the one it writes only after `post-receive` and `post-update`
 //! have run. Push certificates (`--signed`), `--atomic` and `push-options` ARE
 //! negotiated here, each refused when the server does not advertise the
-//! capability rather than silently downgraded. Not ported: shallow grafts. The
+//! capability rather than silently downgraded. A shallow repository sends its
+//! grafts as `shallow <oid>` lines ahead of the commands. The
 //! pack is what `pack-objects --revs --stdout` writes for it (send-pack.c:61-115),
 //! thin unless `--no-thin` or a `no-thin` server says otherwise, with offset
 //! deltas when the server advertised `ofs-delta`.
@@ -1650,6 +1651,16 @@ pub fn send_pack(
     // Build the command list. The first command carries the capability string
     // after a NUL; the rest are bare (send-pack.c `packet_buf_write`).
     let mut req_buf: Vec<u8> = Vec::new();
+    // `advertise_shallow_grafts_buf()` (send-pack.c:261-274, :647-648): one
+    // `shallow <oid>` line per graft ahead of the commands, in the graft list's oid
+    // order, so the receiving end knows where the pushed history stops.
+    if let Some(commits) = repo.shallow_commits()? {
+        let mut grafts: Vec<ObjectId> = commits.iter().copied().collect();
+        grafts.sort();
+        for id in grafts {
+            encode::data_to_write(format!("shallow {id}\n").as_bytes(), &mut req_buf)?;
+        }
+    }
     if sign_cert {
         // git's `generate_push_cert`: a header block (version, pusher, pushee,
         // nonce, then any push options), a blank line, the same `<old> <new>

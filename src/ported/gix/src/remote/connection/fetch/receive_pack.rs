@@ -194,6 +194,8 @@ where
         let mut graph = graph_repo.revision_graph(cache.as_ref());
         let alternates = repo.objects.store_ref().alternate_db_paths()?;
         let mut negotiate = Negotiate {
+            // Not `repo`: a walk latches the graft table, and the boundary this fetch writes has to be read.
+            repo: &graph_repo,
             objects: &graph_repo.objects,
             refs: &graph_repo.refs,
             graph: &mut graph,
@@ -318,6 +320,7 @@ where
         // asked for a depth of its own took the early return there, as its boundary was already
         // settled while negotiating.
         let mut rejected_shallow = Vec::new();
+        let adopted_shallow = !remote_shallow.is_empty() && matches!(self.shallow_update, shallow::Mode::Update);
         if !remote_shallow.is_empty() && matches!(self.shallow, gix_protocol::fetch::Shallow::NoChange) {
             let ref_tips: Vec<_> = self
                 .ref_map
@@ -359,7 +362,7 @@ where
                 .filter(|(_, m)| {
                     m.remote
                         .as_id()
-                        .is_some_and(|id| repo.find_header(id).is_err())
+                        .is_some_and(|id| gix_odb::store::without_fetch(|| repo.find_header(id).is_err()))
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -441,7 +444,7 @@ where
                             .get(con.remote.fetch_refspecs(), &self.ref_map.extra_refspecs)
                             .is_some_and(|spec| spec.to_ref() == tag_spec)
                     });
-                    if is_implicit_tag && !repo.objects.exists(id) {
+                    if is_implicit_tag && !gix_odb::store::without_fetch(|| repo.objects.exists(id)) {
                         return None;
                     }
                     Some(id.to_owned())
@@ -456,7 +459,10 @@ where
                 is_deepening_fetch: !matches!(self.shallow, gix_protocol::fetch::Shallow::NoChange),
                 ..Default::default()
             };
-            if !connected::check_connected(repo, &tips, options)? {
+            // `commit_shallow_file()` leaves the boundary in `.git/shallow` for the `rev-list` child to read;
+            // `repo` may have latched its graft table before that, so a fresh handle stands in for the child.
+            let reread = adopted_shallow.then(|| repo.clone());
+            if !connected::check_connected(reread.as_ref().unwrap_or(repo), &tips, options)? {
                 return Err(Error::NotConnected);
             }
         }
@@ -541,6 +547,7 @@ fn write_promisor_file(index_path: &std::path::Path, ref_map: &gix_protocol::fet
 }
 
 struct Negotiate<'a, 'b, 'c> {
+    repo: &'a crate::Repository,
     objects: &'a crate::OdbHandle,
     refs: &'a gix_ref::file::Store,
     graph: &'a mut gix_negotiate::Graph<'b, 'c>,
@@ -565,42 +572,52 @@ impl gix_protocol::fetch::Negotiate for Negotiate<'_, '_, '_> {
                 remote_ref_target_known: vec![false; self.ref_map.mappings.len()],
             });
         }
-        negotiate::mark_complete_and_common_ref(
-            &self.objects,
-            self.refs,
-            {
-                let alternates = std::mem::take(&mut self.alternates);
-                let open_options = self.open_options.clone();
-                move || -> Result<_, std::convert::Infallible> {
-                    Ok(alternates
-                        .into_iter()
-                        .filter_map(move |path| {
-                            path.ancestors()
-                                .nth(1)
-                                .and_then(|git_dir| crate::open_opts(git_dir, open_options.clone()).ok())
-                        })
-                        .map(|repo| (repo.refs, repo.objects)))
-                }
-            },
-            self.negotiator.deref_mut(),
-            &mut *self.graph,
-            self.ref_map,
-            self.shallow,
-            negotiate::make_refmapping_ignore_predicate(self.tags, self.ref_map, self.objects, self.refs),
-            &self.restrictions,
-        )
+        // fetch-pack looks at what is here with OBJECT_INFO_SKIP_FETCH_OBJECT (fetch-pack.c:136-178, :814), and
+        // the connectivity check excludes promisor objects, so nothing is fetched on the way to the wants.
+        gix_odb::store::without_fetch(|| {
+            negotiate::mark_complete_and_common_ref(
+                &self.objects,
+                self.refs,
+                {
+                    let alternates = std::mem::take(&mut self.alternates);
+                    let open_options = self.open_options.clone();
+                    move || -> Result<_, std::convert::Infallible> {
+                        Ok(alternates
+                            .into_iter()
+                            .filter_map(move |path| {
+                                path.ancestors()
+                                    .nth(1)
+                                    .and_then(|git_dir| crate::open_opts(git_dir, open_options.clone()).ok())
+                            })
+                            .map(|repo| (repo.refs, repo.objects)))
+                    }
+                },
+                self.negotiator.deref_mut(),
+                &mut *self.graph,
+                self.ref_map,
+                self.shallow,
+                negotiate::make_refmapping_ignore_predicate(self.tags, self.ref_map, self.objects, self.refs),
+                |tips| {
+                    // `check_exist_and_connected()` asks `check_connected()` without `is_deepening_fetch`; it
+                    // gives up before that when deepening (builtin/fetch.c:1402-1403).
+                    connected::check_connected(self.repo, tips, connected::Options::default()).unwrap_or(false)
+                },
+                &self.restrictions,
+            )
+        })
     }
 
     fn add_wants(&mut self, arguments: &mut Arguments, remote_ref_target_known: &[bool]) -> bool {
-        negotiate::add_wants(
-            self.objects,
-            arguments,
-            self.refs,
-            self.ref_map,
-            remote_ref_target_known,
-            self.shallow,
-            negotiate::make_refmapping_ignore_predicate(self.tags, self.ref_map, self.objects, self.refs),
-        )
+        gix_odb::store::without_fetch(|| {
+            negotiate::add_wants(
+                arguments,
+                self.refs,
+                self.ref_map,
+                remote_ref_target_known,
+                self.shallow,
+                negotiate::make_refmapping_ignore_predicate(self.tags, self.ref_map, self.objects, self.refs),
+            )
+        })
     }
 
     fn one_round(

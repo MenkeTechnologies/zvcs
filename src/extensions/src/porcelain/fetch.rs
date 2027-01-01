@@ -1487,7 +1487,7 @@ fn backfilled_tags(repo: &gix::Repository, map: &gix::remote::fetch::RefMap) -> 
         .filter_map(|m| m.remote.as_id().map(ToOwned::to_owned))
         .collect();
     let in_reach = |id: Option<&gix::hash::oid>| {
-        id.is_some_and(|id| fetch_oids.contains(id) || repo.objects.exists(id))
+        id.is_some_and(|id| fetch_oids.contains(id) || gix::odb::store::without_fetch(|| repo.objects.exists(id)))
     };
 
     // The walk is over the advertisement, as git's is (`for (ref = refs; …)`,
@@ -1683,7 +1683,9 @@ fn pruned_tags_refollowed(
         .filter(|(update, ..)| matches!(update.mode, Mode::New | Mode::FastForward | Mode::Forced))
         .filter_map(|(.., edit)| edit.map(|edit| edit.name.as_bstr()))
         .collect();
-    let in_odb = |id: Option<&gix::hash::oid>| id.is_some_and(|id| repo.objects.exists(id));
+    let in_odb = |id: Option<&gix::hash::oid>| {
+        id.is_some_and(|id| gix::odb::store::without_fetch(|| repo.objects.exists(id)))
+    };
 
     let mut seen: HashSet<BString> = HashSet::new();
     let mut refollowed = Vec::new();
@@ -4231,7 +4233,20 @@ fn fetch_one(
     // Refs the remote could only offer by making us adopt one of its shallow roots. git leaves
     // them out of both the summary and FETCH_HEAD and warns about each, naming the local
     // tracking ref when there is one and the remote ref otherwise.
-    for mapping in &outcome.rejected_shallow {
+    //
+    // `find_non_local_tags()` is asked again once the refs are stored (builtin/fetch.c:2075-2089): a
+    // followed tag that was rejected still has no local ref, so `backfill_tags()` fetches it once more
+    // and `store_updated_refs()` rejects it once more.
+    let rejected_shallow = &outcome.rejected_shallow;
+    let in_pass = |m: &&gix::protocol::fetch::refmap::Mapping, names: &std::collections::HashSet<BString>| {
+        is_tag_following(&outcome.ref_map.refspecs, &outcome.ref_map.extra_refspecs, m)
+            && m.remote.as_name().is_some_and(|name| names.contains(name))
+    };
+    let second_pass = rejected_shallow
+        .iter()
+        .filter(|m| in_pass(m, &tag_passes.first) || in_pass(m, &tag_passes.deferred));
+    let first_pass = rejected_shallow.iter().filter(|m| !in_pass(m, &tag_passes.deferred));
+    for mapping in first_pass.chain(second_pass) {
         let name = mapping
             .local
             .as_ref()
@@ -6538,7 +6553,7 @@ mod tests {
 /// `check_objects` runs where `index-pack` calls `check_objects()`
 /// (builtin/index-pack.c:2089-2090): after the per-object pass, which dies
 /// before reaching it, and ahead of `fsck_finish()` (builtin/index-pack.c:2115).
-fn fsck_fetched(
+pub(super) fn fsck_fetched(
     repo: &gix::Repository,
     bundle: &gix::odb::pack::bundle::write::Outcome,
     msgs: &super::fsck::MsgConfig,

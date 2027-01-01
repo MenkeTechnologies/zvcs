@@ -218,7 +218,7 @@ fn tips_of_our_refs(repo: &crate::Repository) -> Result<Vec<ObjectId>, Error> {
         }
     };
     if let Ok(Some(id)) = repo.head().map(|head| head.id().map(crate::Id::detach)) {
-        if peels_to_commit(repo, id) {
+        if commit_of(repo, id).is_some() {
             push(id);
         }
     }
@@ -227,19 +227,19 @@ fn tips_of_our_refs(repo: &crate::Repository) -> Result<Vec<ObjectId>, Error> {
             continue;
         };
         let id = id.detach();
-        if peels_to_commit(repo, id) {
+        if commit_of(repo, id).is_some() {
             push(id);
         }
     }
     Ok(tips)
 }
 
-/// git's `lookup_commit_reference_gently(oid, 1)`: does this name a commit, possibly through tags?
-fn peels_to_commit(repo: &crate::Repository, id: ObjectId) -> bool {
+/// git's `lookup_commit_reference_gently(oid, 1)`: the commit this names, possibly through tags.
+fn commit_of(repo: &crate::Repository, id: ObjectId) -> Option<ObjectId> {
     repo.find_object(id)
         .ok()
         .and_then(|obj| obj.peel_to_kind(gix_object::Kind::Commit).ok())
-        .is_some()
+        .map(|obj| obj.id)
 }
 
 /// The state `paint_down()` carries between calls: the object flags and the per-commit bitmap of
@@ -272,13 +272,15 @@ impl Painter<'_> {
     /// Port of `paint_down()`: walk down from `oid` to its parents until `SEEN`, `UNINTERESTING` or
     /// `BOTTOM` is hit, setting the `id`-th bit in the bitmap of every commit walked.
     fn paint_down(&mut self, oid: ObjectId, id: usize) -> Result<(), Error> {
-        if !peels_to_commit(self.repo, oid) {
+        // `lookup_commit_reference_gently()`: the walk starts at the commit a tag names, which may itself
+        // be one of the boundaries.
+        let Some(commit) = commit_of(self.repo, oid) else {
             return Ok(());
-        }
+        };
         let mut bitmap = vec![0u32; self.bitmap_nr];
         bitmap[id / 32] |= 1 << (id % 32);
 
-        let mut head = vec![oid];
+        let mut head = vec![commit];
         while let Some(commit) = head.pop() {
             let flags = self.flags.entry(commit).or_default();
             if *flags & (SEEN | UNINTERESTING) != 0 {

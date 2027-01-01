@@ -5914,6 +5914,24 @@ fn traverse_revs(
     }
 
     let packed = |id: &ObjectId| unpacked.is_some_and(|inventory| inventory.has_object_pack(id));
+    show_commit_list(repo, pending, paths, &commits, &uninteresting, &packed, filter, missing)
+}
+
+/// `traverse_commit_list_filtered()` (list-objects.c:377-448) over `commits`, the list
+/// `prepare_revision_walk()` left in `revs->commits`, and the operands `pending`.
+#[allow(clippy::too_many_arguments)]
+fn show_commit_list(
+    repo: &gix::Repository,
+    pending: &[ObjectId],
+    paths: &[Vec<u8>],
+    commits: &[ObjectId],
+    uninteresting: &HashSet<ObjectId>,
+    packed: &dyn Fn(&ObjectId) -> bool,
+    filter: Option<&FilterOptions>,
+    missing: MissingAction,
+) -> Result<Vec<ObjectId>, String> {
+    use gix::object::Kind;
+
     // `traverse_commit_list_filtered()` builds the filter before the walk
     // (list-objects.c:440-441); `sparse:oid=` dies there on a blob it cannot
     // read.
@@ -5923,8 +5941,8 @@ fn traverse_revs(
     };
     let mut walk = Walk {
         repo,
-        uninteresting: &uninteresting,
-        packed: &packed,
+        uninteresting,
+        packed,
         filter,
         missing,
         revisit: ShownButRevisit::default(),
@@ -5966,7 +5984,7 @@ fn traverse_revs(
     // `do_traverse()` (list-objects.c:377-424): the filter is asked about each
     // commit first, the commit's root tree is pended flagged `NOT_USER_GIVEN`
     // whatever it answered, and the commit is shown only on `LOFR_DO_SHOW`.
-    for &commit in &commits {
+    for &commit in commits {
         if packed(&commit) {
             continue;
         }
@@ -7224,78 +7242,40 @@ pub(crate) fn bad_default_attr_source(repo: &gix::Repository) -> Option<&'static
         .then_some("bad --attr-source or GIT_ATTR_SOURCE")
 }
 
-/// Drop `--filter`ed objects from the set, except the ones the caller asked for
-/// by name. `upload-pack` and `bundle` filter their object lists this way;
-/// `pack-objects` itself runs the filter inside its walk ([`traverse_revs`]).
-///
-/// git evaluates a filter during the reachability walk, so a filtered-out tree
-/// also hides everything below it. Applying it afterwards agrees for every spec
-/// implemented here — `tree:0` removes all trees *and* all blobs, which is the
-/// same closure — and specs that need the walk (`sparse:oid=`, `combine:`) are
-/// left as no-ops rather than approximated.
-///
-/// `user_given` is the exemption git builds into the filter itself:
-///
-/// ```c
-/// enum list_objects_filter_result list_objects_filter__filter_object(...)
-/// {
-///         if (filter && (obj->flags & NOT_USER_GIVEN))
-///                 return filter->filter_object_fn(...);
-///         /*
-///          * No filter is active or user gave object explicitly. In this case,
-///          * always show the object (except when LOFS_END_TREE).
-///          */
-/// ```
-///
-/// (list-objects-filter.c.) `NOT_USER_GIVEN` is set only where `list-objects.c`
-/// *discovers* an object — a tree entry, a blob entry, a commit's root tree — so
-/// an object the caller named is never offered to the filter at all. On the
-/// server that set is the `want` list, and getting it wrong is what made a
-/// partial clone's lazy fetch answer with an empty pack: the fetch asks for a
-/// blob by id and repeats the clone's own `filter blob:none`, so filtering the
-/// wants deletes the one object the request was for.
-pub(super) fn apply_filter(
+/// `--filter=<spec>` over `objects`, the unfiltered listing of a walk that showed
+/// every commit in it: the objects the same walk shows with the filter run inside
+/// it, in its order. `user_given` are the revisions the walk was started from,
+/// which the filter is never asked about: a partial clone's lazy fetch wants a blob
+/// by id while repeating the clone's own `filter blob:none`. `upload-pack` and
+/// `bundle` cut their listings this way; `pack-objects` itself filters in
+/// [`traverse_revs`]. `Err` is the text of the `die()` a `sparse:oid=` the
+/// repository cannot read raises.
+pub(crate) fn filter_listing(
     repo: &gix::Repository,
-    spec: Option<&str>,
+    filter: &FilterOptions,
     user_given: &[ObjectId],
-    ids: &mut Vec<ObjectId>,
-) {
-    use gix::object::Kind;
-    let Some(spec) = spec else { return };
-
-    let kind_of = |id: &ObjectId| repo.find_object(*id).ok().map(|o| o.kind);
-    let size_of = |id: &ObjectId| repo.find_object(*id).ok().map(|o| o.data.len() as u64);
-    // The exemption is applied in place rather than by lifting the objects out
-    // and putting them back, so the surviving set keeps the order the walk
-    // produced it in — which is the order it reaches the pack.
-    let exempt: HashSet<ObjectId> = user_given.iter().copied().collect();
-    let spared = |id: &ObjectId| exempt.contains(id);
-
-    if spec == "blob:none" {
-        ids.retain(|id| spared(id) || kind_of(id) != Some(Kind::Blob));
-    } else if let Some(limit) = spec.strip_prefix("blob:limit=") {
-        let Some(limit) = magnitude(limit) else { return };
-        ids.retain(|id| {
-            spared(id) || kind_of(id) != Some(Kind::Blob) || size_of(id).is_some_and(|n| n <= limit)
-        });
-    } else if let Some(depth) = spec.strip_prefix("tree:") {
-        // Only depth 0 is expressible without the walk's depth bookkeeping, and
-        // it is the only depth in common use.
-        if depth == "0" {
-            ids.retain(|id| spared(id) || matches!(kind_of(id), Some(Kind::Commit | Kind::Tag)));
-        }
-    } else if let Some(want) = spec.strip_prefix("object:type=") {
-        let want = match want {
-            "blob" => Some(Kind::Blob),
-            "tree" => Some(Kind::Tree),
-            "commit" => Some(Kind::Commit),
-            "tag" => Some(Kind::Tag),
-            _ => None,
-        };
-        if let Some(want) = want {
-            ids.retain(|id| spared(id) || kind_of(id) == Some(want));
-        }
-    }
+    objects: &[ObjectId],
+) -> Result<Vec<ObjectId>, String> {
+    let listed: HashSet<ObjectId> = objects.iter().copied().collect();
+    let commits: Vec<ObjectId> = objects
+        .iter()
+        .copied()
+        .filter(|id| repo.find_header(*id).is_ok_and(|h| h.kind() == gix::object::Kind::Commit))
+        .collect();
+    let mut shown = show_commit_list(
+        repo,
+        user_given,
+        &[],
+        &commits,
+        &HashSet::new(),
+        &|_| false,
+        Some(filter),
+        MissingAction::Error,
+    )?;
+    // What the listing left out is what the exclusions marked `UNINTERESTING`.
+    shown.retain(|id| listed.contains(id));
+    dedup(&mut shown);
+    Ok(shown)
 }
 
 /// git's `k`/`m`/`g` magnitude grammar, as `blob:limit=` uses it.

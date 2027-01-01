@@ -144,7 +144,11 @@ pub fn prefetch(repo: &crate::Repository, ids: impl IntoIterator<Item = gix_hash
     if !store.has_promisor() {
         return false;
     }
-    let mut missing: Vec<_> = ids.into_iter().filter(|id| !repo.objects.exists(id)).collect();
+    // `OBJECT_INFO_FOR_PREFETCH` (read-cache.c:3747-3749): looking must not fetch what it finds missing, or
+    // every object costs the round trip this is here to save.
+    let mut missing: Vec<_> = gix_odb::store::without_fetch(|| {
+        ids.into_iter().filter(|id| !repo.objects.exists(id)).collect()
+    });
     missing.sort_unstable();
     missing.dedup();
     store.fetch_from_promisor(&missing)
@@ -174,6 +178,15 @@ pub enum Error {
         path: std::path::PathBuf,
         source: std::io::Error,
     },
+}
+
+/// Where a lazy fetch that is disabled sends its warning instead of stderr.
+static WARNING_SINK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Send the warning of a disabled lazy fetch to `sink` instead of stderr, for a process that relays
+/// the stderr of the work it does in place of a child. Only the first call has an effect.
+pub fn set_warning_sink(sink: fn(&str)) {
+    WARNING_SINK.set(sink).ok();
 }
 
 /// Fetch exactly the objects named by `ids` from `promisor` into `repo`, returning `true` if a pack arrived.
@@ -213,7 +226,11 @@ pub fn fetch(repo: &crate::Repository, promisor: &Remote, ids: &[gix_hash::Objec
     if no_lazy_fetch() {
         static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("warning: lazy fetching disabled; some objects may not be available");
+            let line = "warning: lazy fetching disabled; some objects may not be available\n";
+            match WARNING_SINK.get() {
+                Some(sink) => sink(line),
+                None => eprint!("{line}"),
+            }
         }
         return Ok(false);
     }

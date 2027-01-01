@@ -1063,7 +1063,30 @@ fn create(args: &[String]) -> Result<ExitCode> {
     // revision walk carried one, so the same exemption applies here as there: the
     // tips the user named are never filtered out, only the objects the walk
     // reached through them.
-    super::pack_objects::apply_filter(&repo, filter.as_deref(), &want_objects, &mut objects);
+    if let Some(spec) = &filter {
+        let listing = super::list_objects_filter::gently_parse_list_objects_filter(spec.as_bytes(), false)
+            .and_then(|filter| super::pack_objects::filter_listing(&repo, &filter, &want_objects, &objects));
+        match listing {
+            Ok(shown) => objects = shown,
+            // `traverse_commit_list()` builds the filter in this process as well, for the prerequisites and
+            // ahead of the refs (bundle.c:574-589), so what it refuses never reaches `pack-objects`: only
+            // the signature and the capabilities have been written.
+            Err(message) => {
+                eprintln!("fatal: {message}");
+                if file == "-" {
+                    let header: Vec<u8> = out
+                        .split_inclusive(|b| *b == b'\n')
+                        .take_while(|line| line.starts_with(b"#") || line.starts_with(b"@"))
+                        .flatten()
+                        .copied()
+                        .collect();
+                    io::stdout().write_all(&header)?;
+                    io::stdout().flush()?;
+                }
+                return Ok(ExitCode::from(128));
+            }
+        }
+    }
     // The child's `get_object_list()` shows each object it adds as
     // `Enumerating objects` (`add_object_entry()`, builtin/pack-objects.c:1875).
     {

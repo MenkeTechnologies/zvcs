@@ -139,6 +139,10 @@ pub struct Round {
 /// * `mapping_is_ignored`
 ///     - `f(mapping) -> bool` returns `true` if the given mapping should not participate in change tracking.
 ///     - [`make_refmapping_ignore_predicate()`] is a typical implementation for this.
+/// * `is_connected`
+///     - Whether everything the given ids reach is present, the walk git's `check_exist_and_connected()` makes
+///       before it decides that no transfer is needed (builtin/fetch.c:1389-1426). It is asked only once every
+///       wanted id is known to exist.
 /// * `restrictions`
 ///     - Which commits seed the negotiator, and which are always claimed as `have`.
 #[expect(clippy::too_many_arguments)]
@@ -151,6 +155,7 @@ pub fn mark_complete_and_common_ref<Out, F, E>(
     ref_map: &RefMap,
     shallow: &Shallow,
     mapping_is_ignored: impl Fn(&refmap::Mapping) -> bool,
+    is_connected: impl FnOnce(&[gix_hash::ObjectId]) -> bool,
     restrictions: &Restrictions,
 ) -> Result<Action, Error>
 where
@@ -215,13 +220,21 @@ where
     if matches!(shallow, Shallow::NoChange) {
         if num_mappings_with_change == 0 {
             return Ok(Action::NoChange);
-        } else if remote_ref_target_known
+        }
+        let all_exist = remote_ref_target_known
             .iter()
-            .zip(remote_ref_included)
-            .filter_map(|(known, included)| included.then_some(known))
-            .all(|known| *known)
-        {
-            return Ok(Action::SkipToRefUpdate);
+            .zip(&remote_ref_included)
+            .all(|(known, included)| *known || !included);
+        if all_exist {
+            let wanted: Vec<_> = ref_map
+                .mappings
+                .iter()
+                .zip(&remote_ref_included)
+                .filter_map(|(m, included)| included.then(|| m.remote.as_id().map(ToOwned::to_owned)).flatten())
+                .collect();
+            if is_connected(&wanted) {
+                return Ok(Action::SkipToRefUpdate);
+            }
         }
     }
 
@@ -281,6 +294,27 @@ where
         }
         Ok(())
     })?;
+
+    // An object that is merely present says nothing about its ancestry - a fetch whose refs were refused
+    // leaves its pack behind. `find_common()` and `everything_local()` (fetch-pack.c:396-399, :879-892)
+    // leave a ref out of the wants only when its object is COMPLETE, i.e. a local ref reaches it.
+    if !deepen {
+        let mut complete_tags = None;
+        for (mapping, known) in ref_map.mappings.iter().zip(&mut remote_ref_target_known) {
+            let Some(id) = mapping.remote.as_id().filter(|_| *known) else {
+                continue;
+            };
+            *known = match graph.get(id) {
+                Some(commit) => commit.data.flags.contains(Flags::COMPLETE),
+                None => {
+                    if complete_tags.is_none() {
+                        complete_tags = Some(tags_named_by_refs(refs, objects)?);
+                    }
+                    complete_tags.as_ref().is_some_and(|tags| tags.contains(id))
+                }
+            };
+        }
+    }
 
     // As negotiators currently may rely on getting `known_common` calls first and tips after, we adhere to that which is the only
     // reason we cached the set of tips.
@@ -396,9 +430,6 @@ fn advertised_position(ref_map: &RefMap, mapping: &refmap::Mapping) -> usize {
 /// This is a call to be made when [`mark_complete_and_common_ref()`] returned [`Action::MustNegotiate`].
 /// That variant also contains the `remote_ref_target_known` field which is supposed to be passed here.
 ///
-/// `objects` are used to see if remote ids are known here and are tags, in which case they are also added as 'haves' as
-/// [negotiators](gix_negotiate::Negotiator) don't see tags at all.
-///
 /// * `refs` is the local reference store, whose values decide which mappings are already up to date.
 /// * `ref_map` is the state of refs as known on the remote.
 /// * `shallow` defines if the history should be shallow.
@@ -407,7 +438,6 @@ fn advertised_position(ref_map: &RefMap, mapping: &refmap::Mapping) -> usize {
 /// Returns `true` if at least one [want](crate::fetch::Arguments::want()) was added, or `false` otherwise.
 /// Note that not adding a single want can make the remote hang, so it's avoided on the client side by ending the fetch operation.
 pub fn add_wants(
-    objects: &impl gix_object::FindHeader,
     arguments: &mut crate::fetch::Arguments,
     refs: &gix_ref::file::Store,
     ref_map: &RefMap,
@@ -490,15 +520,6 @@ pub fn add_wants(
             arguments.want_ref(name);
             has_want = true;
         }
-        let id_is_annotated_tag_we_have = id_on_remote
-            .and_then(|id| objects.try_header(id).ok().flatten().map(|h| (id, h)))
-            .filter(|(_, h)| h.kind == gix_object::Kind::Tag)
-            .map(|(id, _)| id);
-        if let Some(tag_on_remote) = id_is_annotated_tag_we_have {
-            // Annotated tags are not handled at all by negotiators in the commit-graph - they only see commits and thus won't
-            // ever add `have`s for tags. To correct for that, we add these haves here to avoid getting them sent again.
-            arguments.have(tag_on_remote);
-        }
     }
     has_want
 }
@@ -518,6 +539,31 @@ fn deref_tags(
             None => return Some(id),
         }
     }
+}
+
+/// The tags `mark_complete_oid()` marks COMPLETE: every tag object on the way from a local ref to what it
+/// peels to (fetch-pack.c:157-166).
+fn tags_named_by_refs(
+    store: &gix_ref::file::Store,
+    objects: &impl gix_object::Find,
+) -> Result<std::collections::HashSet<gix_hash::ObjectId>, Error> {
+    let mut tags = std::collections::HashSet::new();
+    let mut buf = Vec::new();
+    for local_ref in store.iter()?.all()? {
+        let Some(mut id) = local_ref?.target.try_id().map(ToOwned::to_owned) else {
+            continue;
+        };
+        while let Ok(Some(data)) = objects.try_find(&id, &mut buf) {
+            let Some(Ok(target)) = data.try_into_tag_iter().map(|tag| tag.target_id()) else {
+                break;
+            };
+            if !tags.insert(id) {
+                break;
+            }
+            id = target;
+        }
+    }
+    Ok(tags)
 }
 
 /// Remove all commits that are more recent than the cut-off, which is the commit time of the oldest common commit we have with the server.

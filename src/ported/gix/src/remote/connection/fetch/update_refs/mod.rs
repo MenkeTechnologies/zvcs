@@ -153,8 +153,17 @@ pub(crate) fn update_queued(
         // `None` only if unborn.
         let remote_id = remote.as_id();
         // A dry run received the pack as well, so the objects it brought are there to be checked.
-        if !remote_id.is_none_or(|id| repo.objects.exists(id)) {
-            if let Some(remote_id) = remote_id.filter(|id| !repo.objects.exists(id)) {
+        // `find_non_local_tags()` looks a followed tag up with `odb_has_object(..., 0)` (builtin/fetch.c:385-422),
+        // which never asks a promisor remote for it: a tag the pack did not bring is not created.
+        let exists = |id: &gix_hash::oid| {
+            if is_implicit_tag {
+                gix_odb::store::without_fetch(|| repo.objects.exists(id))
+            } else {
+                repo.objects.exists(id)
+            }
+        };
+        if !remote_id.is_none_or(exists) {
+            if let Some(remote_id) = remote_id.filter(|id| !exists(id)) {
                 let update = if is_implicit_tag {
                     Mode::ImplicitTagNotSentByRemote.into()
                 } else {

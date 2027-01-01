@@ -98,6 +98,20 @@ pub fn set_fetch_if_missing(enabled: bool) {
     FETCH_IF_MISSING.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Run `f` with the promisor hook off, restoring what it was before: a lookup git makes with
+/// `OBJECT_INFO_SKIP_FETCH_OBJECT`, as `odb_has_object()` does without `ODB_HAS_OBJECT_FETCH_PROMISOR`
+/// (odb.c).
+pub fn without_fetch<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_fetch_if_missing(self.0);
+        }
+    }
+    let _restore = Restore(FETCH_IF_MISSING.swap(false, std::sync::atomic::Ordering::Relaxed));
+    f()
+}
+
 /// Whether a missing object may still be fetched from a promisor remote.
 pub fn fetch_if_missing() -> bool {
     FETCH_IF_MISSING.load(std::sync::atomic::Ordering::Relaxed)

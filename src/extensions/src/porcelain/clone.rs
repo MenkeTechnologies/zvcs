@@ -2136,13 +2136,25 @@ pub fn clone(args: &[String]) -> Result<ExitCode> {
             return Ok(());
         };
         let strict = filter.is_none() && (!deepen || super::fetch::fetch_pack_fsck_objects(repo));
-        if strict {
+        let check_objects = || {
+            if !strict {
+                return Ok(());
+            }
             let grafts = super::fetch_progress::shallow_grafts(repo);
             let verbose = !quiet && transport_progress;
-            if let Err(e) = super::fetch_progress::check_objects(repo, write_pack_bundle, &grafts, verbose) {
-                eprintln!("fatal: {e}");
-                return Err(crate::fatal::die("fetch-pack: invalid index-pack output"));
-            }
+            super::fetch_progress::check_objects(repo, write_pack_bundle, &grafts, verbose).map_err(|e| e.to_string())
+        };
+        // `fetch_pack_config()` refuses an unknown `fetch.fsck.<msg-id>` severity whether or not the check
+        // runs (fetch-pack.c:1966-1984); `get_pack()` hands the list to `index-pack --strict` or
+        // `--fsck-objects` (fetch-pack.c:1054-1064).
+        let msgs = super::fsck::MsgConfig::new(repo, super::fsck::MsgSource::Fetch).map_err(crate::fatal::die)?;
+        let checked = match super::fetch::fetch_pack_fsck_objects(repo) {
+            true => super::fetch::fsck_fetched(repo, write_pack_bundle, &msgs, check_objects),
+            false => check_objects(),
+        };
+        if let Err(message) = checked {
+            eprintln!("fatal: {message}");
+            return Err(crate::fatal::die("fetch-pack: invalid index-pack output"));
         }
         Ok(())
     };
@@ -2522,8 +2534,21 @@ pub fn clone(args: &[String]) -> Result<ExitCode> {
         // `discover_refs()` refused, or a fetch response cut off where its next section belongs.
         if let Some(code) = crate::transport_err::http_get_fatal(url_str, None, e.as_ref())
             .or_else(|| crate::transport_err::expected_section_fatal(e))
+            // `PACKET_READ_DIE_ON_ERR_PACKET` (pkt-line.c:456-458): an `ERR` line.
+            .or_else(|| crate::transport_err::remote_error_fatal(e))
         {
             return Ok(code);
+        }
+        // `die(_("source repository is shallow, reject to clone."))` (fetch-pack.c)
+        // under `args->reject_shallow_remote`.
+        // The wrapping errors are transparent, so the protocol error is no link of the chain of its own.
+        if matches!(
+            e.downcast_ref::<gix::clone::fetch::Error>(),
+            Some(gix::clone::fetch::Error::Fetch(gix::remote::fetch::Error::Fetch(
+                gix::protocol::fetch::Error::RejectShallowRemote
+            )))
+        ) {
+            crate::git_fatal!("source repository is shallow, reject to clone.");
         }
     }
     result?;

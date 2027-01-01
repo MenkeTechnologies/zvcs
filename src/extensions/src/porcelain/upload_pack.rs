@@ -729,56 +729,6 @@ fn serve_inner(repo: &gix::Repository, advertise_only: bool, stateless_rpc: bool
     // Under a deepening request the pack is the window, not the full ancestry:
     // sending anything behind the boundary would contradict the `shallow` lines
     // just written.
-    let mut objects = match &boundary {
-        // `windowed` is false when `get_shallow_commits()` answered a
-        // `deepen-relative` request with NULL: no window was computed, so the pack
-        // is the ordinary one the arms below build.
-        Some(boundary) if boundary.windowed => crate::shallow_serve::objects_within(
-            repo,
-            &wants,
-            &boundary.commits,
-            &common,
-            &shallow_req.client_shallow,
-        ),
-        // `register_shallow()` for each `shallow` line (upload-pack.c:1117-1119):
-        // the client's cutoff becomes a graft for this walk too, so a plain fetch
-        // into a shallow clone packs the new tips without reaching behind it.
-        _ if !shallow_req.client_shallow.is_empty() => {
-            let window =
-                crate::shallow_serve::client_side_commits(repo, &wants, &shallow_req.client_shallow);
-            crate::shallow_serve::objects_within(
-                repo,
-                &wants,
-                &window,
-                &common,
-                &shallow_req.client_shallow,
-            )
-        }
-        _ => crate::porcelain::push_proto::objects_to_send(repo, &wants, &common),
-    };
-    // `--filter=<spec>` on the `pack-objects` git spawns (upload-pack.c:340-344).
-    // The `want`s go in as the exemption: they reach `pack-objects` as pending
-    // revisions, which never carry `NOT_USER_GIVEN`, and
-    // `list_objects_filter__filter_object()` only consults the filter for
-    // objects that do. A client asking for a blob by id while repeating its own
-    // `filter blob:none` — every lazy fetch of a partial clone — must get that
-    // blob back, not an empty pack.
-    crate::porcelain::pack_objects::apply_filter(repo, filter_spec.as_deref(), &wants, &mut objects);
-    // `include-tag` off the client's capability list, the v0 spelling of the v2
-    // argument. A shallow clone depends on it: its tags are never `want`ed, so a
-    // tag whose target landed inside the window arrives only if the pack carries
-    // it (`write_followtags()`, clone.c:686-700).
-    if cap_present(&want_caps, b"include-tag") {
-        add_included_tags(repo, &mut objects);
-    }
-    // `data->use_ofs_delta`, set by `receive_needs()` from the client's
-    // `ofs-delta` capability and turned into `--delta-base-offset` on the
-    // `pack-objects` git spawns (`create_pack_file()`). It is off until the
-    // client asks, because a receiver that predates offset deltas cannot read
-    // them — and on once it does, because an `OBJ_OFS_DELTA` names its base in
-    // a two-or-three byte varint where an `OBJ_REF_DELTA` spends a full object
-    // id, which is 18 bytes per delta of pure overhead.
-    let use_ofs_delta = cap_present(&want_caps, b"ofs-delta");
     // `data->use_sideband` (upload-pack.c:1135-1138) is the packet size the
     // selected band carries, not a flag: `LARGE_PACKET_MAX` for `side-band-64k`
     // and `DEFAULT_PACKET_MAX` for plain `side-band`. `send_sideband()` chunks at
@@ -791,17 +741,30 @@ fn serve_inner(repo: &gix::Repository, advertise_only: bool, stateless_rpc: bool
     } else {
         None
     };
-    // `if (!pack_data->no_progress) strvec_push(&pack_objects.args,
-    // "--progress");` (upload-pack.c:331-332), and what the child writes to its
-    // stderr is relayed with `send_client_data(2, …)` (:436-452): band 2 under a
-    // side-band, else this process's own stderr (:182-198).
-    let progress = !cap_present(&want_caps, b"no-progress");
-    let pack = if use_sideband.is_some() {
-        crate::progress::with_relay(relay_on_band_2, || {
-            crate::porcelain::pack_objects::pack_for_upload(repo, &objects, use_ofs_delta, progress)
-        })?
+    let plan = PackPlan {
+        wants: &wants,
+        haves: &common,
+        boundary: boundary.as_ref(),
+        client_shallow: &shallow_req.client_shallow,
+        filter: filter_spec.as_deref(),
+        include_tag: cap_present(&want_caps, b"include-tag"),
+        ofs_delta: cap_present(&want_caps, b"ofs-delta"),
+        progress: !cap_present(&want_caps, b"no-progress"),
+    };
+    // What the child writes to its stderr goes to band 2 under a side-band, else
+    // to this process's own stderr (`send_client_data()`, upload-pack.c:182-198).
+    let packed = if use_sideband.is_some() {
+        crate::progress::with_relay(relay_on_band_2, || plan.generate(repo))
     } else {
-        crate::porcelain::pack_objects::pack_for_upload(repo, &objects, use_ofs_delta, progress)?
+        plan.generate(repo)
+    };
+    let Some(pack) = packed else {
+        match use_sideband {
+            Some(_) => write_band(&mut out, 3, PACK_ABORTED.as_bytes())?,
+            None => eprint!("{PACK_ABORTED}"),
+        }
+        out.flush()?;
+        crate::git_fatal!("git upload-pack: {PACK_ABORTED}");
     };
     if let Some(band_max) = use_sideband {
         // Multiplex the pack on band 1, then a flush closes the side-band stream.
@@ -1032,8 +995,7 @@ struct FilterSpec {
     /// the spec with its parameter dropped, which is what
     /// `uploadpackfilter.<key>.allow` is keyed on.
     key: &'static str,
-    /// Whether [`pack_objects::apply_filter`] removes the objects this spec
-    /// names. A spec it would silently ignore must be refused instead: a pack
+    /// Whether this server runs the spec. A spec it would silently ignore must be refused instead: a pack
     /// that quietly contains everything the client asked to be left out is
     /// worse than an error, because the client records the filter in
     /// `remote.<name>.partialclonefilter` and treats the result as complete.
@@ -1052,8 +1014,7 @@ fn classify_filter(spec: &str) -> Option<FilterSpec> {
         s if s.starts_with("combine:") => simple("combine", false),
         s => {
             if let Some(limit) = s.strip_prefix("blob:limit=") {
-                // An unparseable magnitude is a spec error in git, and here it
-                // would make `apply_filter` a no-op.
+                // An unparseable magnitude is a spec error in git.
                 return simple("blob:limit", super::pack_objects::magnitude(limit).is_some());
             }
             if let Some(kind) = s.strip_prefix("object:type=") {
@@ -1062,8 +1023,6 @@ fn classify_filter(spec: &str) -> Option<FilterSpec> {
             }
             if let Some(depth) = s.strip_prefix("tree:") {
                 let depth = depth.parse::<u64>().ok()?;
-                // Only depth 0 is expressible without the walk's depth
-                // bookkeeping; see `apply_filter`.
                 return Some(FilterSpec { key: "tree", appliable: depth == 0, depth: Some(depth) });
             }
             None
@@ -2427,6 +2386,81 @@ fn ok_to_give_up(repo: &gix::Repository, args: &FetchArgs) -> bool {
     })
 }
 
+/// `abort_msg` (upload-pack.c:306-307).
+const PACK_ABORTED: &str = "aborting due to possible repository corruption on the remote side.";
+
+/// What `create_pack_file()` (upload-pack.c:299-341) hands to
+/// `odb_generate_pack()`, which runs `pack-objects --revs --stdout` with it.
+struct PackPlan<'a> {
+    wants: &'a [ObjectId],
+    haves: &'a [ObjectId],
+    /// The window a deepening request computed.
+    boundary: Option<&'a crate::shallow_serve::Boundary>,
+    client_shallow: &'a [ObjectId],
+    /// `--filter=<spec>`.
+    filter: Option<&'a str>,
+    /// `--include-tag`.
+    include_tag: bool,
+    /// `--delta-base-offset`: off until the client asks, because a receiver that
+    /// predates offset deltas cannot read them.
+    ofs_delta: bool,
+    /// `--progress`, unless the client sent `no-progress`.
+    progress: bool,
+}
+
+impl PackPlan<'_> {
+    /// Run the child's work. A `die()` of its own goes where its stderr does, and
+    /// this process reports the child's death (upload-pack.c:466-469): `None`, for
+    /// the caller to close the stream with [`PACK_ABORTED`] on band 3 and die.
+    fn generate(&self, repo: &gix::Repository) -> Option<Vec<u8>> {
+        gix::promisor::set_warning_sink(|line| crate::progress::write_stderr(line.as_bytes()));
+        match self.pack(repo) {
+            Ok(pack) => Some(pack),
+            Err(message) => {
+                crate::progress::write_stderr(format!("fatal: {message}\n").as_bytes());
+                eprintln!("error: git upload-pack: git-pack-objects died with error.");
+                None
+            }
+        }
+    }
+
+    fn pack(&self, repo: &gix::Repository) -> std::result::Result<Vec<u8>, String> {
+        let mut objects = match self.boundary {
+            // Under a deepening request the pack is the window, not the full
+            // ancestry: sending anything behind the boundary would contradict the
+            // `shallow` lines already written. `windowed` is false when
+            // `get_shallow_commits()` answered a `deepen-relative` request with
+            // NULL: no window was computed, so the pack is the ordinary one below.
+            Some(boundary) if boundary.windowed => crate::shallow_serve::objects_within(
+                repo,
+                self.wants,
+                &boundary.commits,
+                self.haves,
+                self.client_shallow,
+            ),
+            // `register_shallow()` for each `shallow` line (upload-pack.c:1117-1119):
+            // the client's cutoff becomes a graft for this walk too, so a plain
+            // fetch into a shallow clone packs the new tips without reaching behind it.
+            _ if !self.client_shallow.is_empty() => {
+                let window = crate::shallow_serve::client_side_commits(repo, self.wants, self.client_shallow);
+                crate::shallow_serve::objects_within(repo, self.wants, &window, self.haves, self.client_shallow)
+            }
+            _ => crate::porcelain::push_proto::objects_to_send(repo, self.wants, self.haves),
+        };
+        if let Some(spec) = self.filter {
+            let filter = super::list_objects_filter::gently_parse_list_objects_filter(spec.as_bytes(), false)?;
+            objects = super::pack_objects::filter_listing(repo, &filter, self.wants, &objects)?;
+        }
+        // A shallow clone depends on `include-tag`: its tags are never `want`ed, so a
+        // tag whose target landed inside the window arrives only if the pack carries
+        // it (`write_followtags()`, clone.c:686-700).
+        if self.include_tag {
+            add_included_tags(repo, &mut objects);
+        }
+        super::pack_objects::pack_for_upload(repo, &objects, self.ofs_delta, self.progress).map_err(|e| format!("{e:#}"))
+    }
+}
+
 /// The `UPLOAD_SEND_PACK` state: the optional `wanted-refs` and `shallow-info`
 /// sections, then `packfile` and the pack itself multiplexed on band 1.
 fn send_pack_section(
@@ -2486,47 +2520,24 @@ fn send_pack_section(
 
     writer.write("packfile\n")?;
 
-    let mut objects = match &boundary {
-        // As on v0: a `deepen-relative` request with no cutoff of the client's to
-        // count from computes no window, and the pack is not cut to one.
-        Some(boundary) if boundary.windowed => crate::shallow_serve::objects_within(
-            repo,
-            &args.wants,
-            &boundary.commits,
-            &args.haves,
-            &args.shallow.client_shallow,
-        ),
-        // `register_shallow()` for the client's own cutoff: its grafts bound this
-        // walk too, so a plain fetch into a shallow clone stays inside it.
-        _ if !args.shallow.client_shallow.is_empty() => {
-            let window = crate::shallow_serve::client_side_commits(
-                repo,
-                &args.wants,
-                &args.shallow.client_shallow,
-            );
-            crate::shallow_serve::objects_within(
-                repo,
-                &args.wants,
-                &window,
-                &args.haves,
-                &args.shallow.client_shallow,
-            )
-        }
-        _ => crate::porcelain::push_proto::objects_to_send(repo, &args.wants, &args.haves),
+    let plan = PackPlan {
+        wants: &args.wants,
+        haves: &args.haves,
+        boundary: boundary.as_ref(),
+        client_shallow: &args.shallow.client_shallow,
+        filter: args.filter.as_deref(),
+        include_tag: args.include_tag,
+        ofs_delta: args.ofs_delta,
+        progress: !args.no_progress,
     };
-    // The `want`s are exempt from the filter; see the v0 half above.
-    crate::porcelain::pack_objects::apply_filter(repo, args.filter.as_deref(), &args.wants, &mut objects);
-    if args.include_tag {
-        add_included_tags(repo, &mut objects);
-    }
-    // The pack is always multiplexed in v2, so the progress `create_pack_file()`
-    // relays from the `pack-objects` child always goes to band 2 — none of it
-    // when the client asked for `no-progress`.
+    // The pack is always multiplexed in v2, so what `create_pack_file()` relays
+    // from the `pack-objects` child always goes to band 2.
     writer.out.flush()?;
-    let pack = crate::progress::with_relay(relay_on_band_2, || {
-        crate::porcelain::pack_objects::pack_for_upload(repo, &objects, args.ofs_delta, !args.no_progress)
-    })
-    .map_err(|e| Die(format!("{e:#}")))?;
+    let Some(pack) = crate::progress::with_relay(relay_on_band_2, || plan.generate(repo)) else {
+        writer.band(3, PACK_ABORTED.as_bytes())?;
+        writer.out.flush()?;
+        die!("git upload-pack: {PACK_ABORTED}");
+    };
     // The band byte eats one of the 65516 payload bytes a pkt-line can carry,
     // and `relay_pack_data()` holds the pack's last byte back until EOF, so it
     // always arrives in a packet of its own.

@@ -207,7 +207,12 @@ fn install_quiet_hook() {
 /// Not cached: `PATH` is the host's live environment and a shell changes it.
 pub fn git_exe() -> std::io::Result<PathBuf> {
     if !is_hosted() {
-        return std::env::current_exe();
+        // macOS answers with the path the process was started under, so a
+        // `git-receive-pack` link to this binary would name a program that runs
+        // `receive-pack` whatever its arguments. git's children are always `git`.
+        let exe = std::env::current_exe()?;
+        let names_a_command = exe.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"git-"));
+        return if names_a_command { exe.canonicalize() } else { Ok(exe) };
     }
     if let Some(explicit) = std::env::var_os("ZVCS_GIT_EXE") {
         let path = PathBuf::from(explicit);

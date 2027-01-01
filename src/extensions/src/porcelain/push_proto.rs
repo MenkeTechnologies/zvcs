@@ -55,12 +55,11 @@
 //! fatal for an already-up-to-date push and for `--dry-run`, and is not reached
 //! at all when the remote could not be contacted.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 
 use gix::hash::ObjectId;
-use gix::odb::pack;
 use gix::protocol::transport::client::blocking_io::{ExtendedBufRead, Transport};
 use gix::protocol::transport::client::{MessageKind, TransportWithoutIO, WriteMode};
 use gix::protocol::transport::packetline::blocking_io::encode;
@@ -308,6 +307,8 @@ pub struct SendOptions {
     /// `atomic` capability; git errors rather than silently pushing
     /// non-atomically, and so does this.
     pub atomic: bool,
+    /// `TRANSPORT_RECURSE_SUBMODULES_ONLY`: everything up to `push_refs()`, and not that.
+    pub recurse_only: bool,
     /// `-o/--push-option` values, sent as their own pkt-line section between the
     /// command list and the pack. Requires the `push-options` capability.
     pub push_options: Vec<String>,
@@ -685,19 +686,30 @@ pub fn send_pack(
     // has to be handed to the connect, not to the handshake: it names the program
     // the other end runs, which only exists as a choice while the connection is
     // being made (`connect_setup()`, transport.c:310-317).
-    let mut connection = remote.connect_with_options(
-        Direction::Push,
-        gix::remote::connect::Options {
-            receive_pack: super::fetch::local_service_program(
-                remote.url(Direction::Push).or_else(|| remote.url(Direction::Fetch)),
-                opts.receive_pack.as_deref().map(Into::into),
-                "receive-pack",
-            ),
-            // git has moved to the top of the work tree by now; a relative URL is read from there.
-            current_dir: crate::setup::setup_cwd(repo),
-            ..Default::default()
-        },
-    )?;
+    let special = match remote.url(Direction::Push).or_else(|| remote.url(Direction::Fetch)) {
+        Some(url) => {
+            let name = remote.name().map(|name| name.as_bstr().to_string());
+            super::special_transport::open_push(repo, url, name.as_deref(), opts.receive_pack.as_deref())?
+        }
+        None => None,
+    };
+    let through_helper = special.is_some();
+    let mut connection = match special {
+        Some(transport) => remote.to_connection_with_transport(transport),
+        None => remote.connect_with_options(
+            Direction::Push,
+            gix::remote::connect::Options {
+                receive_pack: super::fetch::local_service_program(
+                    remote.url(Direction::Push).or_else(|| remote.url(Direction::Fetch)),
+                    opts.receive_pack.as_deref().map(Into::into),
+                    "receive-pack",
+                ),
+                // git has moved to the top of the work tree by now; a relative URL is read from there.
+                current_dir: crate::setup::setup_cwd(repo),
+                ..Default::default()
+            },
+        )?,
+    };
     // remote-curl authenticates through `credential_fill()` and its helpers
     // (http.c:638-667); see [`super::credential::transport_authenticate`].
     let mut authenticate =
@@ -744,7 +756,7 @@ pub fn send_pack(
             // that read comes up empty the caller dies with
             // `die_initial_contact(0)`, which names neither the program nor the
             // path. `--receive-pack=false` is exactly that shape.
-            if crate::transport_err::is_local(url.as_str()) {
+            if through_helper || crate::transport_err::is_local(url.as_str()) {
                 crate::transport_err::initial_contact_fatal();
                 crate::hosted::exit(128);
             }
@@ -1318,7 +1330,17 @@ pub fn send_pack(
     // A hook that fails ends the push with nothing sent.
     if let Some(hook) = pre_push {
         let lines = pre_push_lines(&statuses, &wire, &advertised_order, &created);
-        if let Some(code) = hook(&lines)? {
+        let verdict = match hook(&lines) {
+            Ok(verdict) => verdict,
+            // A `die()` between the match and `push_refs()` never reaches
+            // `disconnect_git()`'s flush (transport.c:966), so receive-pack sees the
+            // connection end instead.
+            Err(err) => {
+                connection.skip_end_of_interaction();
+                return Err(err);
+            }
+        };
+        if let Some(code) = verdict {
             return Ok(Outcome {
                 url,
                 statuses: Vec::new(),
@@ -1331,6 +1353,24 @@ pub fn send_pack(
                 helper_ended: None,
             });
         }
+    }
+
+    // `TRANSPORT_RECURSE_SUBMODULES_ONLY` skips `push_refs()` (transport.c:1582-1587):
+    // the refs that would be sent keep `REF_STATUS_NONE` and are reported nowhere, while
+    // the ones already decided are reported as in any push.
+    if opts.recurse_only {
+        remote_refs_order(&mut statuses, &advertised_order, &created);
+        return Ok(Outcome {
+            url,
+            statuses,
+            advertised_tips,
+            advertised: advertised_order,
+            unpack: Ok(()),
+            no_refs: false,
+            aborted: None,
+            match_failed: false,
+            helper_ended: None,
+        });
     }
 
     // ```c
@@ -1717,13 +1757,14 @@ pub fn send_pack(
     let pack_input = if need_pack {
         let wants: Vec<ObjectId> = pack_tips.clone();
         // Haves are everything the remote advertised plus the old tips, restricted
-        // to objects we actually hold locally (git's `feed_object(negative)` skips
-        // objects the local odb lacks).
+        // to objects we actually hold locally (`append_negative_object()`,
+        // send-pack.c:45-57).
         let mut haves: Vec<ObjectId> = advertised.values().copied().collect();
         // The commits `push.negotiate` proved common, after the advertisement and
         // before the old tips (`pack_objects()`, send-pack.c:86-96).
         haves.extend(commons.iter().copied());
         haves.extend(wire.iter().map(|w| w.old).filter(|o| *o != null));
+        gix::odb::store::without_fetch(|| haves.retain(|id| repo.has_object(*id)));
         // `pack_objects()` (send-pack.c:61-115): `--thin` from `args->use_thin_pack`,
         // which a server advertising `no-thin` clears (:548-549), `--delta-base-offset`
         // when the server advertised `ofs-delta` (:538-539), and `--all-progress`
@@ -1751,7 +1792,23 @@ pub fn send_pack(
                 pack_failed = true;
                 None
             }
-            None => Some((wants, haves, thin)),
+            None => {
+                let request = super::pack_objects::PackRequest {
+                    wants: &wants,
+                    haves: &haves,
+                    shallow: repo.is_shallow(),
+                    thin,
+                    ..Default::default()
+                };
+                match super::pack_objects::list_for_pack(repo, &request) {
+                    Ok(listing) => Some(listing),
+                    Err(message) => {
+                        crate::fatal::write_report("fatal: ", &message);
+                        pack_failed = true;
+                        None
+                    }
+                }
+            }
         }
     } else {
         None
@@ -1793,7 +1850,7 @@ pub fn send_pack(
     // Anywhere else the commands go out and the write half is closed where the pack
     // belonged, `close(out)` and on a socket `shutdown(fd[0], SHUT_WR)`
     // (send-pack.c:713-716); the receiving end reports the pack it never got.
-    let close_write = if pack_failed { connection.transport_mut().write_half_closer() } else { None };
+    let close_write = connection.transport_mut().write_half_closer();
 
     // POST the request: command list + flush + pack, written verbatim (the pack is
     // not pkt-line framed). `into_parts` hands back the raw writer and the response
@@ -1814,8 +1871,16 @@ pub fn send_pack(
         crate::sigpipe::exit_broken_pipe();
     }
     let pack_bytes = match &pack_input {
-        Some((wants, haves, thin)) if wrote.is_ok() => {
-            super::pack_objects::pack_for_push(repo, wants, haves, *thin, caps.contains("ofs-delta"), opts.progress)?
+        Some(listing) if wrote.is_ok() => {
+            match super::pack_objects::pack_for_push(listing, caps.contains("ofs-delta"), opts.progress) {
+                Ok(bytes) => bytes,
+                Err(err) if !is_http => {
+                    crate::fatal::write_report("fatal: ", &format!("{err:#}"));
+                    pack_failed = true;
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            }
         }
         _ => Vec::new(),
     };
@@ -1828,7 +1893,7 @@ pub fn send_pack(
         .and_then(|()| writer.flush())
         .or_else(|e| if !is_http && broken_pipe(&e) { Ok(()) } else { Err(e) });
     drop(writer);
-    if let Some(close_write) = close_write {
+    if let Some(close_write) = close_write.filter(|_| pack_failed) {
         close_write();
     }
     // Once a request failed remote-curl reads on to the end of what send-pack writes and drops it
@@ -3110,127 +3175,6 @@ fn is_fast_forward(repo: &gix::Repository, old: ObjectId, new: ObjectId) -> Opti
         Err(_) => None,
     }
 }
-
-/// The objects to pack: reachable from `wants` but not from `haves` — git's
-/// `pack-objects --revs <wants> --not <haves>`. Computed as the set difference of
-/// the two reachability closures (correct, though not bitmap-optimized). Shared with
-/// `upload-pack`, whose server side needs the same closure for a negotiated fetch.
-///
-/// The want side is enumerated by
-/// [`super::pack_objects::traverse_commit_list`] rather than by a set walk, for
-/// the same reason git's caller runs `pack-objects --revs`: that is the order
-/// `to_pack.objects` ends up in, and it is what `compute_write_order()` then
-/// works from. A `HashSet` here made the resulting pack bytes differ from run to
-/// run — `git bundle create` produced a different file five times out of five
-/// where stock produced the same one every time — because iteration order is
-/// unspecified and the pack writer honours the order it is handed.
-pub(crate) fn objects_to_send(repo: &gix::Repository, wants: &[ObjectId], haves: &[ObjectId]) -> Vec<ObjectId> {
-    let mut want_closure = super::pack_objects::traverse_commit_list(repo, wants.to_vec());
-    if haves.is_empty() {
-        return want_closure;
-    }
-    let have_closure = reachable_objects(repo, haves);
-    want_closure.retain(|id| !have_closure.contains(id));
-    want_closure
-}
-
-/// Every object reachable from `tips` (commits, their trees, and blobs). The
-/// commit ancestry is walked with `rev_walk` first — `ObjectExpansion::TreeContents`
-/// only expands a commit's own tree, not its parents — then every reached commit
-/// is expanded. Tips absent from the local odb are dropped, matching git's
-/// `feed_object` tolerance.
-fn reachable_objects(repo: &gix::Repository, tips: &[ObjectId]) -> HashSet<ObjectId> {
-    let tips: Vec<ObjectId> = tips
-        .iter()
-        .filter(|id| repo.find_object(**id).is_ok())
-        .copied()
-        .collect();
-    if tips.is_empty() {
-        return HashSet::new();
-    }
-
-    // `handle_commit()` (revision.c) peels an UNINTERESTING tag and marks what it
-    // names, one level at a time: a commit joins the ancestry walk, a tree or
-    // blob is marked itself. A tag tip handed to the walk as it stands named
-    // no commit, so the walk failed and the commit's whole history counted as
-    // missing from the remote — `pack-objects --revs` fed `--not <tag>` sent it.
-    let mut commits: Vec<ObjectId> = Vec::new();
-    let mut roots: Vec<ObjectId> = Vec::new();
-    for &tip in &tips {
-        let mut id = tip;
-        for _ in 0..16 {
-            roots.push(id);
-            let Ok(object) = repo.find_object(id) else { break };
-            match object.kind {
-                gix::object::Kind::Tag => match object.into_tag().decode().map(|tag| tag.target()) {
-                    Ok(target) => id = target,
-                    Err(_) => break,
-                },
-                gix::object::Kind::Commit => {
-                    commits.push(id);
-                    break;
-                }
-                _ => break,
-            }
-        }
-    }
-    // Walk the commit ancestry; fall back to the bare commits if the walk fails.
-    match repo.rev_walk(commits.iter().copied()).all() {
-        Ok(walk) => roots.extend(walk.filter_map(|info| info.ok().map(|info| info.id))),
-        Err(_) => roots.extend(commits.iter().copied()),
-    }
-    expand_roots(repo, &roots)
-}
-
-/// Every object an explicit root list names — the roots themselves, their trees
-/// and their blobs — with no ancestry walk of its own. [`reachable_objects`] uses
-/// it after walking, and the shallow server path uses it directly, because there
-/// the commit set is a boundary computation's output rather than everything
-/// reachable from the tips.
-pub(crate) fn expand_roots(repo: &gix::Repository, roots: &[ObjectId]) -> HashSet<ObjectId> {
-    expand_roots_ordered(repo, roots).into_iter().collect()
-}
-
-/// [`expand_roots`] with the counter's own output order kept.
-///
-/// The counter walks `roots` in the order it is handed them and appends each
-/// tree's contents as it reaches them, so its `Vec` is a function of the input
-/// alone. Collapsing that into a `HashSet` throws the order away, and the pack
-/// writer honours the order it is handed — which is why a caller that packs the
-/// result must use this and not [`expand_roots`]. The same defect on the
-/// non-shallow path (see [`objects_to_send`]) made `git bundle create` produce a
-/// different file on five runs out of five where stock produced one.
-///
-/// Membership tests have no such requirement, so the `have` side of a difference
-/// keeps the hashed form.
-pub(crate) fn expand_roots_ordered(repo: &gix::Repository, roots: &[ObjectId]) -> Vec<ObjectId> {
-    if roots.is_empty() {
-        return Vec::new();
-    }
-    let mut input = roots
-        .iter()
-        .copied()
-        .map(Ok::<_, Box<dyn std::error::Error + Send + Sync + 'static>>);
-    match pack::data::output::count::objects_unthreaded(
-        &*repo.objects,
-        &mut input,
-        &gix::progress::Discard,
-        &std::sync::atomic::AtomicBool::new(false),
-        pack::data::output::count::objects::ObjectExpansion::TreeContents,
-    ) {
-        Ok((counts, _)) => {
-            let mut seen = HashSet::with_capacity(counts.len());
-            counts.into_iter().map(|c| c.id).filter(|id| seen.insert(*id)).collect()
-        }
-        // A corrupt object aborts the counter; fall back to the walked roots so a
-        // pack is still produced rather than failing the push.
-        Err(_) => {
-            let mut seen = HashSet::with_capacity(roots.len());
-            roots.iter().copied().filter(|id| seen.insert(*id)).collect()
-        }
-    }
-}
-
 
 #[cfg(test)]
 mod sideband_tests {

@@ -158,8 +158,7 @@
 //!     fatal even for `-h`), and warns below git's 1 MiB floor — but, like
 //!     `--max-pack-size` itself, does not split the output.
 //!   * `--exclude-promisor-objects` leaves a promisor pack's objects out of the
-//!     `--stdin-packs` walk alone, and `--exclude-promisor-objects-best-effort`
-//!     only switches `--missing` to `allow-any`.
+//!     `--stdin-packs` walk alone.
 //!   * `<rev>^!` and `<rev>^@` among the revision arguments on stdin are
 //!     validated and then dropped, and `--shallow <oid>` registers no boundary.
 //!   * `--include-tag` only follows an enumeration from a revision walk or an
@@ -1398,28 +1397,28 @@ pub(crate) fn pack_bytes_with(
 /// (:5429-5436); `Delta compression using up to %d threads` (:3214) and
 /// `Writing objects` (:1340) stay silent. All of it goes to
 /// [`crate::progress::write_stderr`], which `upload-pack` points at band 2.
-pub(crate) fn pack_for_upload(
-    repo: &gix::Repository,
-    ids: &[ObjectId],
-    allow_ofs_delta: bool,
-    progress: bool,
-) -> Result<Vec<u8>> {
+pub(crate) fn pack_for_upload(listing: &Listing, allow_ofs_delta: bool, progress: bool) -> Result<Vec<u8>> {
+    let Listing { repo, objects: ids, edges } = listing;
     // `start_progress(_("Enumerating objects"), 0)` around `get_object_list()`,
     // whose `add_object_entry()` counts every object shown (:1875), closed by
     // `stop_progress()` (:5410). A fetch that is already up to date shows no
     // object, so `last_value` stays `-1` and nothing is drawn (progress.c:375-376).
-    let mut enumerating = crate::progress::Meter::unknown("Enumerating objects", progress);
-    for _ in 0..ids.len() {
-        enumerating.tick();
+    // Under `--thin` the writer draws it, as in [`pack_for_push`].
+    if edges.is_empty() {
+        let mut enumerating = crate::progress::Meter::unknown("Enumerating objects", progress);
+        for _ in 0..ids.len() {
+            enumerating.tick();
+        }
+        enumerating.stop("done");
     }
-    enumerating.stop("done");
     let options = WriteOptions {
         allow_ofs_delta,
         progress,
         to_stdout: true,
+        enumerated: Some(ids.len()),
         ..WriteOptions::default()
     };
-    Ok(packed_for(repo, ids, options)?.bytes)
+    Ok(packed_for_thin(repo, ids, options, edges)?.bytes)
 }
 
 /// The pack `send_pack()` streams to receive-pack: what `pack_objects()`
@@ -1433,16 +1432,8 @@ pub(crate) fn pack_for_upload(
 /// bases ([`walk_edges`]), so a delta may name a base only the receiver holds.
 /// `--all-progress` is `progress = 2`, which `--stdout` does not silence: every
 /// meter `write_pack_file()` draws and the closing `Total …` line go to stderr.
-pub(crate) fn pack_for_push(
-    repo: &gix::Repository,
-    wants: &[ObjectId],
-    haves: &[ObjectId],
-    thin: bool,
-    allow_ofs_delta: bool,
-    progress: bool,
-) -> Result<Vec<u8>> {
-    let objects = super::push_proto::objects_to_send(repo, wants, haves);
-    let edges = if thin { walk_edges(repo, wants, haves, false) } else { Vec::new() };
+pub(crate) fn pack_for_push(listing: &Listing, allow_ofs_delta: bool, progress: bool) -> Result<Vec<u8>> {
+    let Listing { repo, objects, edges } = listing;
     // `start_progress(_("Enumerating objects"), 0)` around `get_object_list()`
     // (builtin/pack-objects.c:5386-5387, :5410). Under `--thin` the writer
     // draws it, because the preferred bases it adds are counted as well.
@@ -1461,7 +1452,85 @@ pub(crate) fn pack_for_push(
         enumerated: Some(objects.len()),
         ..WriteOptions::default()
     };
-    Ok(packed_for_thin(repo, &objects, options, &edges)?.bytes)
+    Ok(packed_for_thin(repo, objects, options, edges)?.bytes)
+}
+
+/// What `odb_generate_pack()` asks of `pack-objects --revs --stdout`
+/// (odb/source-files.c:797-889), as far as the object list goes.
+#[derive(Default)]
+pub(crate) struct PackRequest<'a> {
+    pub(crate) wants: &'a [ObjectId],
+    /// The ids after `--not`.
+    pub(crate) haves: &'a [ObjectId],
+    /// `--shallow-file ""` and a `--shallow <oid>` line for each, when there are any.
+    pub(crate) shallows: &'a [ObjectId],
+    /// `--shallow`.
+    pub(crate) shallow: bool,
+    /// `--filter=<spec>`.
+    pub(crate) filter: Option<&'a FilterOptions>,
+    /// `--thin`.
+    pub(crate) thin: bool,
+}
+
+/// What [`list_for_pack`] answers.
+pub(crate) struct Listing {
+    /// The repository under the request's `--shallow` lines.
+    pub(crate) repo: gix::Repository,
+    /// `to_pack.objects`, in the order the traversal added them.
+    pub(crate) objects: Vec<ObjectId>,
+    /// The edge commits `show_edge()` made preferred bases under `--thin`.
+    pub(crate) edges: Vec<ObjectId>,
+}
+
+/// `get_object_list()` (builtin/pack-objects.c:4905-5000) in the `pack-objects`
+/// child `push`, `bundle create` and `upload-pack` run. `Err` is the text of the
+/// child's `die()`; the `error:` lines ahead of it are out.
+pub(crate) fn list_for_pack(repo: &gix::Repository, request: &PackRequest<'_>) -> Result<Listing, String> {
+    use super::revarg::{Answer, Flags, Operands};
+    let repo = match request.shallows.is_empty() {
+        true => repo.clone(),
+        false => repo.with_shallow_commits(request.shallows),
+    };
+    let sparse = pack_sparse(&repo, None);
+    let mut operands = Operands::new(&repo);
+    for (ids, not) in [(request.wants, false), (request.haves, true)] {
+        for id in ids {
+            let flags = Flags { not, cant_be_filename: true, committish: false };
+            match operands.revision_arg(&id.to_string(), flags) {
+                Err(died) => return Err(died.0),
+                Ok(Answer::Unresolved) => return Err(format!("bad revision '{id}'")),
+                Ok(Answer::Sound | Answer::Pended(_)) => {}
+            }
+        }
+    }
+    let mut objects = traverse_revs(
+        &repo,
+        &mut operands,
+        request.wants,
+        &[],
+        request.haves,
+        sparse,
+        None,
+        request.filter,
+        MissingAction::Error,
+        &HashSet::new(),
+        None,
+    )?;
+    dedup(&mut objects);
+    let edges = match request.thin {
+        true => walk_edges(&repo, request.wants, request.haves, request.shallow),
+        false => Vec::new(),
+    };
+    Ok(Listing { repo, objects, edges })
+}
+
+/// `sparse = git_env_bool("GIT_TEST_PACK_SPARSE", -1)`, else `pack.useSparse`
+/// (builtin/pack-objects.c:5255-5259), and `--[no-]sparse` parsed after both.
+fn pack_sparse(repo: &gix::Repository, option: Option<bool>) -> bool {
+    option.unwrap_or_else(|| match std::env::var("GIT_TEST_PACK_SPARSE") {
+        Ok(raw) => crate::setup::git_env_bool_value("GIT_TEST_PACK_SPARSE", &raw),
+        Err(_) => crate::repo_settings::RepoSettings::load(repo).map_or(true, |s| s.pack_use_sparse),
+    })
 }
 
 /// What a caller outside this module can steer the pack writer with. Everything
@@ -5427,6 +5496,8 @@ pub(super) struct KnownPack {
     pub(super) keep_in_core_open: bool,
     /// `p->is_cruft`: a `.mtimes` file sits beside it.
     pub(super) cruft: bool,
+    /// `p->pack_promisor`: a `.promisor` file sits beside it.
+    pub(super) promisor: bool,
     /// `p->mtime`, the `.pack` file's modification time.
     pub(super) mtime: i64,
 }
@@ -5518,6 +5589,7 @@ impl PackInventory {
                     keep_in_core,
                     keep_in_core_open: false,
                     cruft: dir.join(format!("{base}.mtimes")).exists(),
+                    promisor: dir.join(format!("{base}.promisor")).exists(),
                     mtime,
                 });
             }
@@ -5542,6 +5614,12 @@ impl PackInventory {
 
     pub(super) fn containing<'a>(&'a self, id: &'a ObjectId) -> impl Iterator<Item = &'a KnownPack> + 'a {
         self.packs.iter().filter(move |p| p.index.lookup(id).is_some())
+    }
+
+    /// `is_not_in_promisor_pack_obj()` (builtin/pack-objects.c:5090-5100): the pack a lookup
+    /// of `id` ends in is not a promisor's.
+    fn not_promised(&self, id: &ObjectId) -> bool {
+        !self.containing(id).next().is_some_and(|p| p.promisor)
     }
 
     /// `has_object_pack()` (packfile.c:1922-1933): some pack, ours or an
@@ -5803,8 +5881,15 @@ fn loosen_unused_packed_objects(
 /// (`commit_early_ignore()`, revision.c:4225-4241), so its tree is never pended,
 /// and `show_object()` (list-objects.c:38-49) drops any other object a pack
 /// holds; the walk still goes through both.
+///
+/// `include` is `revs->include_check` and `include_check_obj`, the packs
+/// `--exclude-promisor-objects-best-effort` asks (builtin/pack-objects.c:5490-5493):
+/// a commit in a promisor pack is shown, but not its parents (revision.c:1133-1135),
+/// and a tree in one is passed over (list-objects.c:166-168).
+#[allow(clippy::too_many_arguments)]
 fn traverse_revs(
     repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
     pending: &[ObjectId],
     paths: &[Vec<u8>],
     hidden: &[ObjectId],
@@ -5813,8 +5898,19 @@ fn traverse_revs(
     filter: Option<&FilterOptions>,
     missing: MissingAction,
     marked: &HashSet<ObjectId>,
+    include: Option<&PackInventory>,
 ) -> Result<Vec<ObjectId>, String> {
     use gix::object::Kind;
+
+    let included = |id: &ObjectId| include.is_none_or(|inventory| inventory.not_promised(id));
+    let cut;
+    let repo = match include {
+        Some(_) => {
+            cut = without_parents_of(repo, pending.iter().chain(hidden), &|id| !included(id));
+            &cut
+        }
+        None => repo,
+    };
 
     // `marked` is what `--exclude-promisor-objects` flags `UNINTERESTING`
     // before the walk is set up (revision.c:4001-4003).
@@ -5839,7 +5935,7 @@ fn traverse_revs(
                 }
                 Kind::Tree => {
                     drop(object);
-                    mark_tree_uninteresting(repo, id, &mut uninteresting);
+                    mark_tree_uninteresting(repo, operands, id, &mut uninteresting)?;
                     break;
                 }
                 Kind::Blob => {
@@ -5868,10 +5964,13 @@ fn traverse_revs(
     // order it pops them.
     let mut tips: Vec<ObjectId> = pending.to_vec();
     tips.extend(excluded_commits.iter().copied());
-    let commits: Vec<ObjectId> = traversal_commits(repo, tips)
-        .into_iter()
-        .filter(|id| !uninteresting.contains(id))
-        .collect();
+    let CommitWalk { mut commits, unread, .. } = walk_commits(repo, tips, false, &WalkLimits::default());
+    commits.retain(|id| !uninteresting.contains(id));
+    if !unread.is_empty() {
+        walk_commits_or_die(repo, operands, pending, hidden)?;
+        // A commit only the commit-graph still has is shown, and the writer dies on it.
+        commits.extend(unread.into_iter().filter(|id| !uninteresting.contains(id) && operands.is_commit(*id)));
+    }
 
     if limited {
         if sparse {
@@ -5896,7 +5995,7 @@ fn traverse_revs(
                     }
                 }
             }
-            mark_trees_uninteresting_sparse(repo, &set, &mut uninteresting);
+            mark_trees_uninteresting_sparse(repo, operands, &set, &mut uninteresting)?;
         } else {
             // `mark_edge_parents_uninteresting()` for each interesting commit.
             for &commit in &commits {
@@ -5906,7 +6005,7 @@ fn traverse_revs(
                         continue;
                     }
                     if let Some((parent_tree, _)) = commit_tree_and_parents(repo, parent) {
-                        mark_tree_uninteresting(repo, parent_tree, &mut uninteresting);
+                        mark_tree_uninteresting(repo, operands, parent_tree, &mut uninteresting)?;
                     }
                 }
             }
@@ -5914,7 +6013,125 @@ fn traverse_revs(
     }
 
     let packed = |id: &ObjectId| unpacked.is_some_and(|inventory| inventory.has_object_pack(id));
-    show_commit_list(repo, pending, paths, &commits, &uninteresting, &packed, filter, missing)
+    show_commit_list(repo, operands, pending, paths, &commits, &uninteresting, &packed, &included, filter, missing)
+}
+
+/// `repo` with the parents cut from every commit `stop` names that is reached from `tips`.
+fn without_parents_of<'a>(
+    repo: &gix::Repository,
+    tips: impl Iterator<Item = &'a ObjectId>,
+    stop: &dyn Fn(&ObjectId) -> bool,
+) -> gix::Repository {
+    let mut cut: Vec<ObjectId> = repo.shallow_commits().ok().flatten().map_or_else(Vec::new, |c| c.iter().copied().collect());
+    let mut queue: Vec<ObjectId> = tips.filter_map(|id| repo.find_object(*id).ok()?.peel_to_commit().ok().map(|c| c.id)).collect();
+    let mut seen: HashSet<ObjectId> = queue.iter().copied().collect();
+    while let Some(id) = queue.pop() {
+        if stop(&id) {
+            cut.push(id);
+        } else if let Some((_, parents)) = commit_tree_and_parents(repo, id) {
+            queue.extend(parents.into_iter().filter(|parent| seen.insert(*parent)));
+        }
+    }
+    repo.with_shallow_commits(&cut)
+}
+
+/// The `die()` a walk over the commits alone ends with when one of them cannot be read,
+/// from `pending` with `hidden` excluded, all read through `operands`.
+pub(super) fn check_commit_walk(
+    repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
+    pending: &[ObjectId],
+    hidden: &[ObjectId],
+) -> Result<(), String> {
+    match walk_commits(repo, pending.to_vec(), false, &WalkLimits::default()).unread.is_empty() {
+        true => Ok(()),
+        false => walk_commits_or_die(repo, operands, pending, hidden),
+    }
+}
+
+/// The commit walk of `prepare_revision_walk()` and `get_revision()` once more, over
+/// the object table the operands were read through, for the `die()` a commit that
+/// cannot be read ends it with. [`walk_commits`] met one; whether git does depends on
+/// what the table already holds, on the commit-graph, and on where `limit_list()`
+/// stops, so an `Ok` means it never gets there.
+fn walk_commits_or_die(
+    repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
+    pending: &[ObjectId],
+    hidden: &[ObjectId],
+) -> Result<(), String> {
+    use std::cmp::Reverse;
+    /// `SLOP` (revision.c:1097).
+    const SLOP: u32 = 5;
+
+    operands.prepare().map_err(|died| died.0)?;
+    let mut uninteresting: HashSet<ObjectId> = HashSet::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut queue: std::collections::BinaryHeap<(i64, Reverse<usize>, ObjectId)> = Default::default();
+    for (ids, not) in [(hidden, true), (pending, false)] {
+        for &id in ids {
+            let Some(commit) = operands.commit_of(id) else { continue };
+            if !operands.parse_commit(commit).map_err(|died| died.0)? {
+                return Err(format!("unable to parse commit {id}"));
+            }
+            if not {
+                uninteresting.insert(commit);
+            }
+            if seen.insert(commit) {
+                queue.push((commit_date(repo, commit), Reverse(seen.len()), commit));
+            }
+        }
+    }
+    let limited = !uninteresting.is_empty();
+    let mut slop = SLOP;
+    let mut date = i64::MAX;
+    while let Some((id_date, _, id)) = queue.pop() {
+        let parents = operands.parents(id).to_vec();
+        if uninteresting.contains(&id) {
+            // `process_parents()` on an uninteresting commit (revision.c:1149-1175).
+            for parent in parents {
+                uninteresting.insert(parent);
+                if !operands.parse_commit_gently(parent, true).map_err(|died| died.0)? {
+                    continue;
+                }
+                // `mark_parents_uninteresting()`, as far as the commits are parsed.
+                let mut stack = operands.parents(parent).to_vec();
+                while let Some(id) = stack.pop() {
+                    if uninteresting.insert(id) {
+                        stack.extend_from_slice(operands.parents(id));
+                    }
+                }
+                if seen.insert(parent) {
+                    queue.push((commit_date(repo, parent), Reverse(seen.len()), parent));
+                }
+            }
+            // `still_interesting()` (revision.c:1099-1118).
+            let Some((next, _, _)) = queue.peek() else { break };
+            slop = match date <= *next || queue.iter().any(|(_, _, id)| !uninteresting.contains(id)) {
+                true => SLOP,
+                false => slop - 1,
+            };
+            if slop == 0 {
+                break;
+            }
+            continue;
+        }
+        for parent in parents {
+            if !operands.parse_commit(parent).map_err(|died| died.0)? {
+                return Err(match limited {
+                    // `limit_list()` under `prepare_revision_walk()`.
+                    true => "revision walk setup failed".to_string(),
+                    // `get_revision_1()` (revision.c:4381-4384).
+                    false => format!("Failed to traverse parents of commit {id}"),
+                });
+            }
+            if seen.insert(parent) {
+                queue.push((commit_date(repo, parent), Reverse(seen.len()), parent));
+            }
+        }
+        date = id_date;
+    }
+    Ok(())
 }
 
 /// `traverse_commit_list_filtered()` (list-objects.c:377-448) over `commits`, the list
@@ -5922,11 +6139,13 @@ fn traverse_revs(
 #[allow(clippy::too_many_arguments)]
 fn show_commit_list(
     repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
     pending: &[ObjectId],
     paths: &[Vec<u8>],
     commits: &[ObjectId],
     uninteresting: &HashSet<ObjectId>,
     packed: &dyn Fn(&ObjectId) -> bool,
+    included: &dyn Fn(&ObjectId) -> bool,
     filter: Option<&FilterOptions>,
     missing: MissingAction,
 ) -> Result<Vec<ObjectId>, String> {
@@ -5943,11 +6162,13 @@ fn show_commit_list(
         repo,
         uninteresting,
         packed,
+        included,
         filter,
         missing,
         revisit: ShownButRevisit::default(),
         seen: HashSet::new(),
         not_user_given: HashSet::new(),
+        unread: None,
         out: Vec::new(),
     };
     // `prepare_revision_walk()` leaves the named tags, trees and blobs in
@@ -6015,14 +6236,16 @@ fn show_commit_list(
         if uninteresting.contains(&id) || walk.seen.contains(&id) {
             continue;
         }
-        let Ok(object) = repo.find_object(id) else { continue };
-        let kind = object.kind;
-        drop(object);
+        // An operand was read already, so what does not read is a root tree.
+        let kind = repo.find_object(id).map_or(Kind::Tree, |object| object.kind);
         match kind {
             Kind::Tag => walk.process_tag(id),
             Kind::Tree => walk.process_tree(id, &mut Vec::new(), &path),
             Kind::Blob => walk.process_blob(id, &mut Vec::new(), &path),
             Kind::Commit => {}
+        }
+        if let Some(tree) = walk.unread {
+            return Err(operands.bad_tree(tree).0);
         }
     }
     Ok(walk.out)
@@ -6052,6 +6275,8 @@ struct Walk<'a> {
     uninteresting: &'a HashSet<ObjectId>,
     /// `revs->unpacked && has_object_pack()`: what `show_object()` drops.
     packed: &'a dyn Fn(&ObjectId) -> bool,
+    /// `revs->include_check_obj`.
+    included: &'a dyn Fn(&ObjectId) -> bool,
     /// Which `fn_show_object` receives what the walk shows.
     missing: MissingAction,
     filter: Option<Filter>,
@@ -6063,6 +6288,8 @@ struct Walk<'a> {
     /// before it is processed, and never cleared, so an object the user also
     /// named is still filtered once the walk has reached it.
     not_user_given: HashSet<ObjectId>,
+    /// The first tree that would not read, where `process_tree()` dies.
+    unread: Option<ObjectId>,
     /// What `show_commit()` and `show_object()` hand to `add_object_entry()`,
     /// in order.
     out: Vec<ObjectId>,
@@ -6139,12 +6366,18 @@ impl Walk<'_> {
     /// as `LOFS_BEGIN_TREE`, walk its entries unless it answered
     /// `LOFR_SKIP_TREE`, then offer it again as `LOFS_END_TREE`. `base` is the
     /// path of the tree being walked into, `/`-terminated when non-empty, and
-    /// is restored on return. A tree that does not read is passed over.
+    /// is restored on return. A tree that does not read ends the walk.
     fn process_tree(&mut self, id: ObjectId, base: &mut Vec<u8>, name: &[u8]) {
-        if self.uninteresting.contains(&id) || self.seen.contains(&id) {
+        if self.unread.is_some() || self.uninteresting.contains(&id) || self.seen.contains(&id) {
             return;
         }
-        let Some(entries) = tree_entries(self.repo, id) else { return };
+        if !(self.included)(&id) {
+            return;
+        }
+        let Some(entries) = tree_entries(self.repo, id) else {
+            self.unread = Some(id);
+            return;
+        };
         let not_user_given = self.not_user_given.contains(&id);
         let baselen = base.len();
         base.extend_from_slice(name);
@@ -6213,45 +6446,74 @@ fn commit_tree_and_parents(repo: &gix::Repository, id: ObjectId) -> Option<(Obje
         return None;
     }
     let info = gix::objs::commit::walk::WalkInfo::from_bytes(&object.data, object.id.kind()).ok()?;
-    Some((info.tree, info.parents.into_vec()))
+    Some((info.tree, grafted_parents(repo, id, info.parents.into_vec())))
+}
+
+/// The parents `parse_commit_buffer()` leaves `id` with: those of its graft, which
+/// a shallow commit has with none, else `own` (commit.c:557-590).
+fn grafted_parents(repo: &gix::Repository, id: ObjectId, own: Vec<ObjectId>) -> Vec<ObjectId> {
+    repo.commit_grafts().parents_of(&id).map_or(own, <[ObjectId]>::to_vec)
 }
 
 /// `mark_tree_uninteresting()` (revision.c:101-112): mark a tree and, unless it
 /// was marked already, everything under it — gitlinks excepted.
-fn mark_tree_uninteresting(repo: &gix::Repository, tree: ObjectId, uninteresting: &mut HashSet<ObjectId>) {
-    if !uninteresting.insert(tree) {
-        return;
+fn mark_tree_uninteresting(
+    repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
+    tree: ObjectId,
+    uninteresting: &mut HashSet<ObjectId>,
+) -> Result<(), String> {
+    match uninteresting.insert(tree) {
+        true => mark_tree_contents_uninteresting(repo, operands, tree, uninteresting),
+        false => Ok(()),
     }
-    mark_tree_contents_uninteresting(repo, tree, uninteresting);
 }
 
 /// `mark_tree_contents_uninteresting()` (revision.c:70-99).
-fn mark_tree_contents_uninteresting(repo: &gix::Repository, tree: ObjectId, uninteresting: &mut HashSet<ObjectId>) {
-    for (child, _, is_tree) in tree_entries(repo, tree).unwrap_or_default() {
+fn mark_tree_contents_uninteresting(
+    repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
+    tree: ObjectId,
+    uninteresting: &mut HashSet<ObjectId>,
+) -> Result<(), String> {
+    let Some(entries) = tree_entries(repo, tree) else {
+        return operands.unread_tree(tree).map_err(|died| died.0);
+    };
+    for (child, _, is_tree) in entries {
         if is_tree {
-            mark_tree_uninteresting(repo, child, uninteresting);
+            mark_tree_uninteresting(repo, operands, child, uninteresting)?;
         } else {
             uninteresting.insert(child);
         }
     }
+    Ok(())
 }
+
 
 /// `mark_trees_uninteresting_sparse()` (revision.c:214-252) with
 /// `add_children_by_path()` (:173-212): when the set holds both marked and
 /// unmarked trees, the children of each marked tree are marked, and the trees
 /// found at each entry name across the whole set are taken as the next set.
-fn mark_trees_uninteresting_sparse(repo: &gix::Repository, trees: &[ObjectId], uninteresting: &mut HashSet<ObjectId>) {
+fn mark_trees_uninteresting_sparse(
+    repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
+    trees: &[ObjectId],
+    uninteresting: &mut HashSet<ObjectId>,
+) -> Result<(), String> {
     let marked = trees.iter().any(|t| uninteresting.contains(t));
     let unmarked = trees.iter().any(|t| !uninteresting.contains(t));
     if !marked || !unmarked {
-        return;
+        return Ok(());
     }
     // The hashmap of `path_and_oids_entry`, keyed by entry name; each value an
     // oidset, so a tree is listed once per name.
     let mut by_path: Vec<(Vec<ObjectId>, HashSet<ObjectId>)> = Vec::new();
     let mut slot: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     for &tree in trees {
-        let Ok(object) = repo.find_object(tree) else { continue };
+        let Ok(object) = repo.find_object(tree) else {
+            operands.unread_tree(tree).map_err(|died| died.0)?;
+            continue;
+        };
         if object.kind != gix::object::Kind::Tree {
             continue;
         }
@@ -6284,8 +6546,9 @@ fn mark_trees_uninteresting_sparse(repo: &gix::Repository, trees: &[ObjectId], u
         }
     }
     for (ids, _) in by_path {
-        mark_trees_uninteresting_sparse(repo, &ids, uninteresting);
+        mark_trees_uninteresting_sparse(repo, operands, &ids, uninteresting)?;
     }
+    Ok(())
 }
 
 /// `--local`'s half of `want_object_in_pack()` (builtin/pack-objects.c:1615-1830):
@@ -6418,6 +6681,7 @@ fn read_object_list_from_stdin(
 /// is `fatal: bad revision '<arg>'` either way.
 fn from_stdin_revs(
     repo: &gix::Repository,
+    operands: &mut super::revarg::Operands,
     stdin: &[u8],
     pending: &mut Vec<ObjectId>,
     paths: &mut Vec<Vec<u8>>,
@@ -6453,6 +6717,24 @@ fn from_stdin_revs(
                 continue;
             }
             return Err(format!("not a rev '{spec}'"));
+        }
+        // What a failed read decides is the object table's to say.
+        let flags = super::revarg::Flags { not: uninteresting, cant_be_filename: true, committish: false };
+        match operands.revision_arg(spec, flags) {
+            Err(died) => return Err(died.0),
+            Ok(super::revarg::Answer::Unresolved) => return Err(format!("bad revision '{spec}'")),
+            Ok(super::revarg::Answer::Pended(pends)) => {
+                for pend in pends {
+                    if pend.uninteresting {
+                        hidden.push(pend.id);
+                    } else {
+                        pending.push(pend.id);
+                        paths.push(super::rev_list::operand_path(repo, &pend.name));
+                    }
+                }
+                continue;
+            }
+            Ok(super::revarg::Answer::Sound) => {}
         }
         let (base, marked) = crate::objname::uninteresting_mark(spec);
         if !stdin_rev_resolves(repo, base) {
@@ -6528,13 +6810,8 @@ fn rev_list_objects(
     inventory: &PackInventory,
     names: Option<&mut std::collections::HashMap<ObjectId, Vec<u8>>>,
 ) -> Result<Vec<ObjectId>, String> {
-    // `sparse = git_env_bool("GIT_TEST_PACK_SPARSE", -1)`, else
-    // `pack.useSparse` (builtin/pack-objects.c:5255-5259), and `--[no-]sparse`
-    // parsed after both.
-    let sparse = st.sparse.unwrap_or_else(|| match std::env::var("GIT_TEST_PACK_SPARSE") {
-        Ok(raw) => crate::setup::git_env_bool_value("GIT_TEST_PACK_SPARSE", &raw),
-        Err(_) => crate::repo_settings::RepoSettings::load(repo).map_or(true, |s| s.pack_use_sparse),
-    });
+    let sparse = pack_sparse(repo, st.sparse);
+    let mut operands = super::revarg::Operands::new(repo);
     // `revs->pending`, in the order git fills it. `cmd_pack_objects()` builds the
     // rev-list argv as `--all`, `--reflog`, `--indexed-objects`, then the stdin
     // specs, and `setup_revisions()` adds each option's objects as it reaches it,
@@ -6577,7 +6854,7 @@ fn rev_list_objects(
     // options that sets it. `--all` on its own makes stdin a list of revisions
     // too, and `--thin` does as well (:5233-5234).
     if st.internal_rev_list_at_stdin() {
-        from_stdin_revs(repo, stdin, &mut pending, &mut paths, &mut hidden)?;
+        from_stdin_revs(repo, &mut operands, stdin, &mut pending, &mut paths, &mut hidden)?;
     } else {
         from_stdin = read_object_list_from_stdin(
             stdin,
@@ -6601,6 +6878,7 @@ fn rev_list_objects(
     // list-objects-filter.c:799-822), so a bare object list is never filtered.
     let mut walked = traverse_revs(
         repo,
+        &mut operands,
         &pending,
         &paths,
         &hidden,
@@ -6609,6 +6887,7 @@ fn rev_list_objects(
         st.filter.as_ref(),
         missing_action(st),
         &HashSet::new(),
+        st.exclude_promisor_best_effort.then_some(inventory),
     )?;
     if st.delta_islands {
         // `--topo-order` joins the rev list under islands
@@ -6681,9 +6960,8 @@ fn walk_edges(repo: &gix::Repository, pending: &[ObjectId], hidden: &[ObjectId],
         if uninteresting.contains(&id) {
             continue;
         }
-        let Ok(commit) = repo.find_commit(id) else { continue };
-        for parent in commit.parent_ids() {
-            let parent = parent.detach();
+        let Some((_, parents)) = commit_tree_and_parents(repo, id) else { continue };
+        for parent in parents {
             if uninteresting.contains(&parent) && shown.insert(parent) {
                 edges.push(parent);
             }
@@ -6788,7 +7066,7 @@ pub(super) fn walk_named(
     topo: bool,
     limits: &WalkLimits<'_>,
 ) -> Vec<Shown> {
-    let CommitWalk { commits, objects } = walk_commits(repo, pending, topo, limits);
+    let CommitWalk { commits, objects, .. } = walk_commits(repo, pending, topo, limits);
     let mut out: Vec<Shown> =
         commits.into_iter().map(|id| Shown { id, kind: gix::object::Kind::Commit, name: None }).collect();
     // Phase 2: `traverse_non_commits()` (list-objects.c:344-375). `objects`
@@ -6816,6 +7094,8 @@ struct CommitWalk {
     /// trees and blobs named directly, then each shown commit's tree. Each has
     /// the name it is pending under, which only a tag's is not empty.
     objects: Vec<(ObjectId, Vec<u8>)>,
+    /// What the walk reached and could not read as a commit.
+    unread: Vec<ObjectId>,
 }
 
 /// Phase 1 of [`traverse_commit_list`]: `prepare_revision_walk()` and the commit
@@ -6832,13 +7112,17 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool, limi
     // What `prepare_revision_walk()` leaves in `pending`, plus the trees the
     // commit loop appends to it.
     let mut objects: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+    let mut unread: Vec<ObjectId> = Vec::new();
 
     // Phase 1a: `handle_commit()` per pending object.
     for id in pending {
         let mut id = id;
         // Bounded like git's own peel, so a cyclic tag chain cannot spin.
         for _ in 0..16 {
-            let Ok(object) = repo.find_object(id) else { break };
+            let Ok(object) = repo.find_object(id) else {
+                unread.push(id);
+                break;
+            };
             match object.kind {
                 Kind::Tag => {
                     // `add_pending_object(revs, object, tag->tag)`: the tag
@@ -6881,13 +7165,17 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool, limi
         let (id, _) = queue[at];
         let uninteresting = (limits.uninteresting)(&id) || marked.contains(&id);
         at += 1;
-        let Ok(object) = repo.find_object(id) else { continue };
+        let Ok(object) = repo.find_object(id) else {
+            unread.push(id);
+            continue;
+        };
         // `parse_commit_buffer()` reads the tree and the parents whatever the
         // idents behind them hold (commit.c:516-598).
         let Ok(info) = gix::objs::commit::walk::WalkInfo::from_bytes(&object.data, object.id.kind()) else {
+            unread.push(id);
             continue;
         };
-        let (tree, parents) = (info.tree, info.parents.into_vec());
+        let (tree, parents) = (info.tree, grafted_parents(repo, id, info.parents.into_vec()));
         if topo {
             parents_of.insert(id, parents.clone());
             trees.insert(id, tree);
@@ -6928,7 +7216,7 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool, limi
             }
         }
     }
-    CommitWalk { commits: out, objects }
+    CommitWalk { commits: out, objects, unread }
 }
 
 /// `process_parents()` on a parent of an uninteresting commit
@@ -7080,6 +7368,7 @@ pub(crate) fn filtered_walk(
     let inventory = unpacked.then(|| PackInventory::load(repo, &PackScan::default()));
     let shown = traverse_revs(
         repo,
+        &mut super::revarg::Operands::new(repo),
         &pending,
         &paths,
         &[],
@@ -7088,6 +7377,7 @@ pub(crate) fn filtered_walk(
         Some(filter),
         MissingAction::Error,
         marked,
+        None,
     )?;
     Ok(shown.into_iter().collect())
 }
@@ -7240,42 +7530,6 @@ pub(crate) fn bad_default_attr_source(repo: &gix::Repository) -> Option<&'static
     crate::objname::resolve(repo, &spec)
         .is_none()
         .then_some("bad --attr-source or GIT_ATTR_SOURCE")
-}
-
-/// `--filter=<spec>` over `objects`, the unfiltered listing of a walk that showed
-/// every commit in it: the objects the same walk shows with the filter run inside
-/// it, in its order. `user_given` are the revisions the walk was started from,
-/// which the filter is never asked about: a partial clone's lazy fetch wants a blob
-/// by id while repeating the clone's own `filter blob:none`. `upload-pack` and
-/// `bundle` cut their listings this way; `pack-objects` itself filters in
-/// [`traverse_revs`]. `Err` is the text of the `die()` a `sparse:oid=` the
-/// repository cannot read raises.
-pub(crate) fn filter_listing(
-    repo: &gix::Repository,
-    filter: &FilterOptions,
-    user_given: &[ObjectId],
-    objects: &[ObjectId],
-) -> Result<Vec<ObjectId>, String> {
-    let listed: HashSet<ObjectId> = objects.iter().copied().collect();
-    let commits: Vec<ObjectId> = objects
-        .iter()
-        .copied()
-        .filter(|id| repo.find_header(*id).is_ok_and(|h| h.kind() == gix::object::Kind::Commit))
-        .collect();
-    let mut shown = show_commit_list(
-        repo,
-        user_given,
-        &[],
-        &commits,
-        &HashSet::new(),
-        &|_| false,
-        Some(filter),
-        MissingAction::Error,
-    )?;
-    // What the listing left out is what the exclusions marked `UNINTERESTING`.
-    shown.retain(|id| listed.contains(id));
-    dedup(&mut shown);
-    Ok(shown)
 }
 
 /// git's `k`/`m`/`g` magnitude grammar, as `blob:limit=` uses it.

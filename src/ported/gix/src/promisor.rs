@@ -1004,3 +1004,49 @@ fn no_lazy_fetch() -> bool {
         other => other.parse::<i64>().map(|n| n != 0).unwrap_or(false),
     }
 }
+
+/// `promisor_remote_construct_filter()` (promisor-remote.c:1375-1403): what the `auto` filter stands
+/// for, given the server's `<pr-info>`. `None` when no accepted remote advertises a usable filter, in
+/// which case nothing is filtered.
+pub fn auto_filter(repo: &crate::Repository, info: &str) -> Option<String> {
+    let accept = accept_from_server(repo);
+    if accept == Accept::None {
+        return None;
+    }
+    let checked = fields_from_config(repo, "promisor.checkFields");
+    let config_info = config_info_list(repo, &checked);
+    let advertised: Vec<Info> = info
+        .split(';')
+        .filter_map(parse_one_advertised_remote)
+        .filter(|advertised| should_accept_remote(accept, advertised, &config_info, &checked))
+        .collect();
+    // Only a remote that is configured here carries what was accepted for it (:1311-1324).
+    let specs: Vec<String> = remotes(repo)
+        .iter()
+        .filter_map(|remote| {
+            let filter = advertised.iter().rev().find(|info| info.name == remote.name)?.filter.as_deref()?;
+            match filter.parse::<gix_protocol::fetch::filter::Filter>() {
+                Ok(filter) => Some(filter.as_str().to_owned()),
+                Err(err) => {
+                    eprintln!(
+                        "warning: promisor remote '{}' advertised invalid filter '{filter}': {err}",
+                        remote.name
+                    );
+                    None
+                }
+            }
+        })
+        .collect();
+    match specs.as_slice() {
+        [] => None,
+        [only] => Some(only.clone()),
+        several => Some(format!(
+            "combine:{}",
+            several
+                .iter()
+                .map(|spec| spec.replace('%', "%25").replace('+', "%2b"))
+                .collect::<Vec<_>>()
+                .join("+")
+        )),
+    }
+}

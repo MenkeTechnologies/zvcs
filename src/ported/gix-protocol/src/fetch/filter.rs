@@ -32,6 +32,9 @@ pub enum Error {
 /// The variants are `git`'s `enum list_objects_filter_choice`, minus the `LOFC_DISABLED` sentinel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Spec {
+    /// `auto` - whatever the promisor remotes accepted from the server advertise, settled once its
+    /// capabilities are known.
+    Auto,
     /// `blob:none` - omit every blob.
     BlobNone,
     /// `blob:limit=<n>` - omit blobs larger than `n` bytes.
@@ -66,7 +69,8 @@ impl Spec {
     /// usable with a promisor remote to fetch them back on demand.
     pub fn omits_blobs(&self) -> bool {
         match self {
-            Spec::BlobNone
+            Spec::Auto
+            | Spec::BlobNone
             | Spec::BlobLimit { .. }
             | Spec::TreeDepth { .. }
             | Spec::SparseOid { .. }
@@ -94,6 +98,23 @@ impl Filter {
     /// The spec text to send as `filter <spec>` and to store in the configuration.
     pub fn as_str(&self) -> &str {
         &self.spec
+    }
+
+    /// Parse `spec` for a command that sets `allow_auto_filter`, `clone` and `fetch`
+    /// (list-objects-filter-options.c:57-64). Everywhere else `auto` is refused.
+    pub fn from_spec_or_auto(spec: &str) -> Result<Self, Error> {
+        match spec {
+            "auto" => Ok(Filter {
+                choice: Spec::Auto,
+                spec: spec.to_owned(),
+            }),
+            _ => spec.parse(),
+        }
+    }
+
+    /// Return `true` for the `auto` filter.
+    pub fn is_auto(&self) -> bool {
+        self.choice == Spec::Auto
     }
 }
 

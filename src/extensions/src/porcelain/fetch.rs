@@ -656,7 +656,10 @@ pub fn fetch(args: &[String]) -> Result<ExitCode> {
             // `die(_("invalid filter-spec '%s'"), arg)` — git's words at 128.
             "--filter" => {
                 let raw = take_value!("--filter");
-                opts.filter = Some(raw.parse().map_err(|e| crate::fatal::die(format!("{e}")))?);
+                opts.filter = Some(
+                    gix::protocol::fetch::filter::Filter::from_spec_or_auto(&raw)
+                        .map_err(|e| crate::fatal::die(format!("{e}")))?,
+                );
             }
             // `list_objects_filter_set_no_filter()`: clears whatever `--filter`
             // or `remote.<name>.partialclonefilter` asked for, leaving an
@@ -3174,7 +3177,12 @@ fn fetch_one(
     }
     if let Some(spec) = name_or_url {
         let spec = spec.to_string();
-        if repo.try_find_remote(spec.as_str()).is_none() {
+        let is_bundle = || {
+            gix::url::parse(spec.as_str().into()).is_ok_and(|url| {
+                super::special_transport::bundle_file(&url, crate::setup::setup_cwd(repo).as_deref()).is_some()
+            })
+        };
+        if repo.try_find_remote(spec.as_str()).is_none() && !is_bundle() {
             if let Some(bad) = super::send_pack::local_dest_that_is_not_a_repository(&spec, crate::setup::setup_cwd(repo).as_deref()) {
                 fetch_head.truncate_now()?;
                 crate::transport_err::enter_repo_fatal(&bad);
@@ -3575,6 +3583,7 @@ fn fetch_one(
     let abbrev = abbrev_len(repo);
 
     let connect_options = gix::remote::connect::Options {
+            open: None,
         upload_pack: local_service_program(
             remote.url(gix::remote::Direction::Fetch),
             upload_pack_program(repo, remote_name.as_deref(), opts.upload_pack.as_deref()),
@@ -3603,7 +3612,24 @@ fn fetch_one(
     // fails in the spawned `upload-pack` and the fetch dies with git's block at
     // 128. The vendored transport refuses the same path before spawning, in its
     // own words, which would otherwise surface as a `zvcs: fetch:` error at 1.
-    let mut connection = match remote.connect_with_options(gix::remote::Direction::Fetch, connect_options) {
+    let special = match remote.url(gix::remote::Direction::Fetch) {
+        Some(url) => super::special_transport::open(
+            Some(repo),
+            url,
+            remote_name.as_deref(),
+            upload_pack_program(repo, remote_name.as_deref(), opts.upload_pack.as_deref())
+                .as_ref()
+                .map(|program| program.to_string())
+                .as_deref(),
+        )?,
+        None => None,
+    };
+    let bundle = special.as_ref().and_then(|special| special.bundle.clone());
+    let connected = match special {
+        Some(special) => Ok(remote.to_connection_with_transport(special.transport)),
+        None => remote.connect_with_options(gix::remote::Direction::Fetch, connect_options),
+    };
+    let mut connection = match connected {
         Ok(connection) => connection,
         Err(err) => {
             if crate::transport_err::file_url_fatal(&err).is_some() {
@@ -4055,6 +4081,8 @@ fn fetch_one(
     remote_output.finish();
     let outcome = match outcome {
         Ok(outcome) => outcome,
+        // `fetch_refs_from_bundle()` returned -1 and said why (transport.c:210-217).
+        Err(_) if bundle.as_ref().is_some_and(|bundle| bundle.refused()) => return Ok(Verdict::Rejected),
         // The post-fetch connectivity check (`connected.c`) said the pack was short of what the
         // offered refs need. git's `store_updated_refs()` reports it against the remote's URL and
         // gives up on this remote without storing a single ref, which is a plain `error()` and so
@@ -4177,7 +4205,8 @@ fn fetch_one(
     // (fetch-pack.c:1173-1178, and the v2 spelling at 305-313.) It belongs to the
     // request, so a fetch that had nothing to ask for says nothing — the same test
     // `clone` makes.
-    if fetch_filter.is_some()
+    // `auto` has become the filter it stands for by then, or none (fetch-pack.c:1704-1721).
+    if fetch_filter.as_ref().is_some_and(|filter| !filter.is_auto())
         && matches!(outcome.status, Status::Change { .. })
         && !gix::protocol::fetch::filter::is_supported(
             outcome.handshake.server_protocol_version,
@@ -4305,11 +4334,19 @@ fn fetch_one(
     // `fsck` reporting broken links into the blobs the filter had skipped.
     //
     // `args->keep_pack` is the first condition of the same test: `--keep` never unpacks.
+    // A bundle goes through `unbundle()`, which only knows `index-pack` (bundle.c:632).
     if let Status::Change { write_pack_bundle, .. } = &outcome.status {
-        if !fsck_objects && !from_promisor && !opts.keep {
+        if !fsck_objects && !from_promisor && !opts.keep && bundle.is_none() {
             explode_small_pack(repo, write_pack_bundle)?;
         }
+        if from_promisor {
+            repack_local_links(repo, write_pack_bundle)?;
+        }
         finish_kept_pack(repo, write_pack_bundle);
+        // `transport_unlock_pack()` (transport.c:1704-1716), whether or not a ref was updated.
+        if let Some(keep) = write_pack_bundle.keep_path.as_ref().filter(|_| !opts.keep) {
+            let _ = std::fs::remove_file(keep);
+        }
     }
 
     // Both status variants carry the ref-update outcome; the ref_map ties each
@@ -6228,29 +6265,49 @@ fn changed_submodule_names(
     let Some(modules) = repo.submodules()? else {
         return Ok(changed);
     };
-    // Both directions are needed: the walk finds a *path*, the recursion gate
-    // holds a *name*, and `.gitmodules` is what maps one to the other.
-    let mut name_of_path: std::collections::HashMap<BString, String> = Default::default();
-    for sm in modules {
-        name_of_path.insert(sm.path()?.as_bstr().to_owned(), sm.name().to_string());
-    }
-    if name_of_path.is_empty() {
+    if modules.count() == 0 {
         return Ok(changed);
     }
 
     // Step 2: the rev-list, and a gitlink diff per commit it yields.
+    let candidates = collect_changed_submodules(repo, &tips.after, &tips.before)?;
+
+    // Step 3: `submodule_has_commits()` — a submodule that already holds every
+    // commit the superproject now names has nothing to fetch.
+    for (name, entries) in candidates {
+        let path = entries[0].0.clone();
+        let has_all = submodule_has_commits(repo, path.as_bstr(), entries.iter().map(|(_, id)| *id));
+        if !has_all {
+            changed.insert(name);
+        }
+    }
+    Ok(changed)
+}
+
+/// `collect_changed_submodules()` (submodule.c:886-929): the gitlinks the commits of
+/// `after --not before` set, with the path each was found at, by submodule name.
+///
+/// `diff_tree_combined_merge()` shows a merge only the paths that differ from every
+/// parent, and a root commit everything it holds. A path `.gitmodules` does not name is
+/// its own name while a repository is checked out there (`default_name_or_path()`,
+/// submodule.c:775-783), unless another submodule has that name (:857-866).
+pub(super) fn collect_changed_submodules(
+    repo: &gix::Repository,
+    after: &[gix::ObjectId],
+    before: &[gix::ObjectId],
+) -> Result<std::collections::BTreeMap<String, Vec<(BString, gix::ObjectId)>>> {
+    let mut name_of_path: std::collections::HashMap<BString, String> = Default::default();
+    for sm in repo.submodules()?.into_iter().flatten() {
+        name_of_path.insert(sm.path()?.as_bstr().to_owned(), sm.name().to_string());
+    }
+    let mut changed: std::collections::BTreeMap<String, Vec<(BString, gix::ObjectId)>> = Default::default();
     let walk = repo
-        .rev_walk(tips.after.iter().copied())
-        .with_hidden(tips.before.iter().copied())
+        .rev_walk(after.iter().copied())
+        .with_hidden(before.iter().copied())
         .all()?;
-    // Keyed by name, because that is what step 3 and the gate both ask for.
-    let mut candidates: std::collections::BTreeMap<String, Vec<(BString, gix::ObjectId)>> =
-        Default::default();
     for info in walk {
         let Ok(info) = info else { continue };
-        let Ok(commit) = repo.find_commit(info.id) else {
-            continue;
-        };
+        let Ok(commit) = repo.find_commit(info.id) else { continue };
         let Ok(new_tree) = commit.tree() else { continue };
         let parents: Vec<gix::ObjectId> = commit.parent_ids().map(|id| id.detach()).collect();
         let old_trees = match parents.is_empty() {
@@ -6260,28 +6317,48 @@ fn changed_submodule_names(
                 .filter_map(|id| repo.find_commit(*id).ok()?.tree().ok())
                 .collect(),
         };
+        let mut set: Option<std::collections::BTreeMap<BString, gix::ObjectId>> = None;
         for old_tree in old_trees {
-            let Ok(mut platform) = old_tree.changes() else {
-                continue;
-            };
-            let _ = platform.for_each_to_obtain_tree(&new_tree, |change| {
-                if let Some((path, id)) = gitlink_change(&change) {
-                    if let Some(name) = name_of_path.get(path.as_bstr()) {
-                        candidates.entry(name.clone()).or_default().push((path, id));
-                    }
-                }
+            let mut links = std::collections::BTreeMap::new();
+            let mut platform = old_tree.changes()?;
+            // A rename is two entries to git, whose walk runs without `-M`.
+            platform.options(|opts| {
+                opts.track_rewrites(None);
+            });
+            platform.for_each_to_obtain_tree(&new_tree, |change| {
+                links.extend(gitlink_change(&change));
                 Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+            })?;
+            set = Some(match set {
+                None => links,
+                Some(so_far) => so_far.into_iter().filter(|(path, _)| links.contains_key(path)).collect(),
             });
         }
-    }
-
-    // Step 3: `submodule_has_commits()` — a submodule that already holds every
-    // commit the superproject now names has nothing to fetch.
-    for (name, entries) in candidates {
-        let path = entries[0].0.clone();
-        let has_all = submodule_has_commits(repo, path.as_bstr(), entries.iter().map(|(_, id)| *id));
-        if !has_all {
-            changed.insert(name);
+        for (path, id) in set.unwrap_or_default() {
+            let name = match name_of_path.get(&path) {
+                Some(name) => name.clone(),
+                None => {
+                    let name = path.to_string();
+                    let populated = repo
+                        .workdir()
+                        .is_some_and(|top| gix::open(top.join(gix::path::from_bstr(path.as_bstr()).as_ref())).is_ok());
+                    if !populated {
+                        continue;
+                    }
+                    if name_of_path.values().any(|taken| *taken == name) {
+                        crate::fatal::write_report(
+                            "warning: ",
+                            &format!(
+                                "Submodule in commit {} at path: '{name}' collides with a submodule named the same. Skipping it.",
+                                info.id
+                            ),
+                        );
+                        continue;
+                    }
+                    name
+                }
+            };
+            changed.entry(name).or_default().push((path, id));
         }
     }
     Ok(changed)
@@ -6745,6 +6822,105 @@ pub(super) fn fetch_pack_fsck_objects(repo: &gix::Repository) -> bool {
         .unwrap_or(false)
 }
 
+/// `repack_local_links()` (builtin/index-pack.c:1814-1884), which `index-pack --promisor` ends
+/// with: what the received objects link to (:826-881) and only a pack that is not a promisor's
+/// holds is packed once more beside an empty `.promisor`, so that a later `gc`, which takes
+/// whatever a promisor object links to for promised, does not drop the only copy.
+fn repack_local_links(repo: &gix::Repository, bundle: &gix::odb::pack::bundle::write::Outcome) -> Result<()> {
+    use super::pack_objects::{PackInventory, PackScan};
+    use gix::object::Kind;
+    use gix::odb::pack::index::File as Index;
+    use std::io::Write as _;
+
+    let Some(index_path) = &bundle.index_path else { return Ok(()) };
+    let index = Index::at(index_path, repo.object_hash())?;
+    let mut entries: Vec<(u64, gix::ObjectId)> = index
+        .iter()
+        .map(|entry| (entry.pack_offset, entry.oid))
+        .filter(|(_, id)| !bundle.thin_pack_bases.contains(id))
+        .collect();
+    entries.sort_unstable();
+    // `commit->parents` as the new shallow file leaves it: a commit at the boundary has none.
+    let boundary = repo.shallow_commits()?;
+    let at_boundary = |id: &gix::ObjectId| boundary.as_ref().is_some_and(|commits| commits.contains(id));
+    let mut links: Vec<gix::ObjectId> = Vec::new();
+    for (_, id) in entries {
+        let Ok(object) = repo.find_object(id) else { continue };
+        match object.kind {
+            Kind::Tree => links.extend(
+                gix::objs::TreeRefIter::from_bytes(&object.data, repo.object_hash())
+                    .map_while(std::result::Result::ok)
+                    .filter(|entry| entry.mode.is_tree())
+                    .map(|entry| entry.oid.to_owned()),
+            ),
+            Kind::Commit => {
+                let Ok(info) = gix::objs::commit::walk::WalkInfo::from_bytes(&object.data, id.kind()) else {
+                    continue;
+                };
+                links.push(info.tree);
+                if !at_boundary(&id) {
+                    links.extend(info.parents);
+                }
+            }
+            Kind::Tag => links.extend(object.into_tag().decode().map(|tag| tag.target()).ok()),
+            Kind::Blob => {}
+        }
+    }
+
+    let pack_dir = repo.objects.store_ref().path().join("pack");
+    // The packs the lookup knows are the ones from before this one. Only an object none of
+    // them and no loose file has sends it back to the directory, where it finds the new
+    // pack, a promisor's.
+    let inventory = PackInventory::load(repo, &PackScan::default());
+    let own_name = index_path.with_extension("pack");
+    let own_name = own_name.file_name().map(|name| name.to_string_lossy().into_owned());
+    let loose = |id: &gix::ObjectId| {
+        let hex = id.to_string();
+        repo.objects.store_ref().path().join(&hex[..2]).join(&hex[2..]).is_file()
+    };
+    let is_local = |id: &gix::ObjectId| {
+        match inventory.containing(id).find(|pack| Some(&pack.basename) != own_name.as_ref()) {
+            Some(pack) => !pack.promisor,
+            // Missing altogether: taken for a promisor object.
+            None => loose(id),
+        }
+    };
+    let local: Vec<gix::ObjectId> = crate::oidhash::oidset_init_order(&links).into_iter().filter(is_local).collect();
+    if local.is_empty() {
+        return Ok(());
+    }
+
+    let mut child = std::process::Command::new(crate::hosted::git_exe()?)
+        .args(["pack-objects", "--exclude-promisor-objects-best-effort"])
+        .arg(pack_dir.join("pack"))
+        .env("GIT_DIR", repo.git_dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| crate::fatal::die("could not start pack-objects to repack local links"))?;
+    let names: String = local.iter().map(|id| format!("{id}\n")).collect();
+    child
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(names.as_bytes())
+        .map_err(|_| crate::fatal::die("failed to feed local object to pack-objects"))?;
+    let output = child.wait_with_output()?;
+    for name in output.stdout.lines() {
+        if gix::ObjectId::from_hex(name).is_err() {
+            crate::git_fatal!("index-pack: Expecting full hex object ID lines only from pack-objects.");
+        }
+        let path = pack_dir.join(format!("pack-{}.promisor", name.to_str_lossy()));
+        // `odb_pack_keep()` (packfile.c): created empty, and left alone when it is there.
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).ok();
+    }
+    if !output.status.success() {
+        crate::git_fatal!("could not finish pack-objects to repack local links");
+    }
+    Ok(())
+}
+
 /// What `index-pack` leaves beside a pack it keeps: the pack and its index read-only, and the
 /// reverse index `pack.writeReverseIndex` asks for (default on). gitoxide writes the pack and the
 /// index with the creating process's umask and no `.rev`, so a pack that survives the fetch (a
@@ -6934,5 +7110,8 @@ fn partial_fetch_filter(
     // `repo_has_promisor_remote()`: only a remote the repository already treats
     // as a promisor hands a default down.
     let promisor = gix::promisor::remotes(repo).into_iter().find(|r| r.name == name)?;
-    promisor.filter.as_deref().and_then(|spec| spec.parse().ok())
+    promisor
+        .filter
+        .as_deref()
+        .and_then(|spec| gix::protocol::fetch::filter::Filter::from_spec_or_auto(spec).ok())
 }

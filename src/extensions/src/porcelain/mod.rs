@@ -786,6 +786,7 @@ mod refs;
 mod refs_migrate;
 mod remote;
 mod remote_ext;
+mod special_transport;
 mod remote_fd;
 mod remote_ftp;
 mod remote_ftps;

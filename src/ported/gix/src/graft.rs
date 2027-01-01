@@ -102,6 +102,21 @@ impl Repository {
         table
     }
 
+    /// This repository as `git --shallow-file "" <command>` sees it once it was told
+    /// `--shallow <oid>` for each of `commits` (`register_shallow()`, shallow.c:32-45):
+    /// its own `shallow` file is out of the picture and exactly those commits are cut.
+    pub fn with_shallow_commits(&self, commits: &[gix_hash::ObjectId]) -> Self {
+        let mut table = Table::default();
+        // The caller's own read of the file reported what is wrong with it.
+        let _ = gix_revwalk::graft::read(&self.graft_file(), self.object_hash(), &mut table);
+        for id in commits {
+            table.register(*id, gix_revwalk::graft::Graft::Shallow, false);
+        }
+        let mut repo = self.clone();
+        repo.grafts = TableStorage::from(std::sync::Arc::new(table));
+        repo
+    }
+
     /// `read_ancestry()` (commit.c:316-330) — `git blame -S <revs-file>`'s ancestry
     /// file, registered into *this* repository's table.
     ///

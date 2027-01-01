@@ -84,7 +84,15 @@ pub struct Options {
     /// `../up.git` names a directory next to the work tree, not next to the directory the command
     /// was typed in. `None` is this process's current directory.
     pub current_dir: Option<std::path::PathBuf>,
+    /// Asked first for the transport of a URL, with [`Self::upload_pack`]; `None` from it leaves the
+    /// URL to the built-in transports. git's `transport_get()` takes a remote helper and a bundle
+    /// ahead of those (transport.c:1247-1264).
+    pub open: Option<OpenTransport>,
 }
+
+/// See [`Options::open`].
+pub type OpenTransport =
+    fn(&crate::Repository, &gix_url::Url, Option<&crate::bstr::BStr>) -> Option<Box<dyn Transport + Send>>;
 
 /// Establishing connections to remote hosts (without performing a git-handshake).
 impl<'repo> Remote<'repo> {
@@ -136,6 +144,11 @@ impl<'repo> Remote<'repo> {
         options: Options,
     ) -> Result<Connection<'_, 'static, 'repo, Box<dyn Transport + Send>>, Error> {
         let (url, version) = self.sanitized_url_and_version_in(direction, options.current_dir.as_deref())?;
+        if let Some((open, url)) = options.open.zip(self.url(direction)) {
+            if let Some(transport) = open(self.repo, url, options.upload_pack.as_ref().map(|p| p.as_ref())) {
+                return Ok(self.to_connection_with_transport(transport));
+            }
+        }
         #[cfg(feature = "blocking-network-client")]
         let scheme_is_ssh = url.scheme == gix_url::Scheme::Ssh;
         let transport = connect::connect(

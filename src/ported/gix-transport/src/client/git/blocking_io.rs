@@ -24,8 +24,8 @@ pub struct Connection<R, W> {
     pub(in crate::client) writer: W,
     pub(in crate::client) line_provider: StreamingPeekableIter<R>,
     pub(in crate::client) state: ConnectionState,
-    /// Ends the writing half of a socket on its own, for a connection to a daemon.
-    pub(in crate::client) write_half: Option<std::net::TcpStream>,
+    /// Ends the writing half on its own, for a connection that can.
+    pub(in crate::client) write_half: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<R, W> Connection<R, W> {
@@ -71,10 +71,7 @@ where
 
     /// `shutdown(fd[0], SHUT_WR)` (send-pack.c:715-716), which only a socket has.
     fn write_half_closer(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
-        let socket = self.write_half.take()?;
-        Some(Box::new(move || {
-            socket.shutdown(std::net::Shutdown::Write).ok();
-        }))
+        self.write_half.take()
     }
 }
 
@@ -161,7 +158,15 @@ where
             },
         }
     }
+
+    /// Use `close` to end the writing half on its own, which the plain `write` has no way to.
+    pub fn with_write_half_closer(mut self, close: impl FnOnce() + Send + 'static) -> Self {
+        self.write_half = Some(Box::new(close));
+        self
+    }
+
     pub(crate) fn new_for_spawned_process(
+
         reader: R,
         writer: W,
         desired_version: Protocol,
@@ -293,7 +298,9 @@ pub mod connect {
             git::ConnectMode::Daemon,
             trace,
         );
-        connection.write_half = Some(write_half);
+        connection = connection.with_write_half_closer(move || {
+            write_half.shutdown(std::net::Shutdown::Write).ok();
+        });
         Ok(connection)
     }
 }

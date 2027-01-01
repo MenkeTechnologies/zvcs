@@ -50,6 +50,7 @@ mod simple_url;
 pub fn parse(input: &BStr) -> Result<Url, parse::Error> {
     use parse::InputScheme;
     match parse::find_scheme(input) {
+        InputScheme::Helper { colon } => Ok(parse::helper(input, colon)),
         InputScheme::Local => parse::local(input),
         InputScheme::Url { protocol_end } if input[..protocol_end].eq_ignore_ascii_case(b"file") => {
             parse::file_url(input, protocol_end)
@@ -415,6 +416,11 @@ impl Url {
 impl Url {
     /// Write this URL losslessly to `out`, ready to be parsed again.
     pub fn write_to(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        if let (true, Scheme::Ext(helper)) = (self.serialize_alternative_form, &self.scheme) {
+            out.write_all(helper.as_bytes())?;
+            out.write_all(b"::")?;
+            return out.write_all(&self.path);
+        }
         // Since alternative form doesn't employ any escape syntax, password and
         // port number cannot be encoded.
         if self.serialize_alternative_form

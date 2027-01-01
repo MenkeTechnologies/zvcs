@@ -278,7 +278,23 @@ pub fn ls_remote(args: &[String]) -> Result<ExitCode> {
             return Ok(ExitCode::from(128));
         }
     }
-    let mut connection = match remote.connect_with_options(gix::remote::Direction::Fetch, connect_options) {
+    let special = match remote.url(gix::remote::Direction::Fetch) {
+        Some(url) => super::special_transport::open(
+            Some(&repo),
+            url,
+            remote_name.as_deref(),
+            super::fetch::upload_pack_program(&repo, remote_name.as_deref(), opts.upload_pack.as_deref())
+                .as_ref()
+                .map(|program| program.to_string())
+                .as_deref(),
+        )?,
+        None => None,
+    };
+    let connected = match special {
+        Some(special) => Ok(remote.to_connection_with_transport(special.transport)),
+        None => remote.connect_with_options(gix::remote::Direction::Fetch, connect_options),
+    };
+    let mut connection = match connected {
         Ok(c) => c
             .with_server_options(server_options)
             .with_credentials(super::credential::transport_authenticate(
@@ -1235,14 +1251,19 @@ fn advertised_refs(
     use gix::protocol::transport::client::blocking_io::connect;
     let is_http = matches!(url.scheme, gix::url::Scheme::Http | gix::url::Scheme::Https);
     let url_string = url.to_bstring();
-    let mut transport = connect::connect(
-        url,
-        connect::Options {
-            version,
-            upload_pack,
-            ..Default::default()
-        },
-    )?;
+    let program = upload_pack.as_ref().map(|program| program.to_string());
+    let mut transport = match super::special_transport::open(None, &url, None, program.as_deref())? {
+        Some(special) => special.transport,
+        None => connect::connect(
+            url,
+            connect::Options {
+                version,
+                upload_pack,
+                ..Default::default()
+            },
+        )?,
+    };
+
     // The refill of a refused `POST` happens inside the transport; see
     // [`super::credential::with_post_authentication`].
     if is_http {

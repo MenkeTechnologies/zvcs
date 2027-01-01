@@ -366,6 +366,7 @@ fn push(st: &State) -> Result<ExitCode> {
     }
 
     let opts = push_proto::SendOptions {
+        recurse_only: false,
         atomic: st.atomic,
         push_options: st.push_options.clone(),
         // `--mirror` is `MATCH_REFS_MIRROR`, whose other half is deleting every

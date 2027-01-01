@@ -144,6 +144,21 @@ where
                 },
             )))
         });
+        // `do_fetch_pack_v2()` settles an `auto` filter before it negotiates (fetch-pack.c:1701-1721);
+        // v0 and v1 have no `promisor-remote` and send it as it is.
+        let filter = match self.filter.as_ref() {
+            Some(filter)
+                if filter.is_auto()
+                    && matches!(handshake.server_protocol_version, gix_protocol::transport::Protocol::V2) =>
+            {
+                handshake
+                    .capabilities
+                    .capability("promisor-remote")
+                    .and_then(|capability| capability.value().map(ToString::to_string))
+                    .and_then(|info| crate::promisor::auto_filter(repo, &info))
+            }
+            filter => filter.map(|filter| filter.as_str().to_owned()),
+        };
         let fetch_options = gix_protocol::fetch::Options {
             shallow_file: repo.shallow_file(),
             shallow: &self.shallow,
@@ -155,7 +170,7 @@ where
                         .boolean_filter("clone.rejectShallow", &mut repo.filter_config_section()),
                 )?
                 .unwrap_or(false),
-            filter: self.filter.as_ref().map(gix_protocol::fetch::filter::Filter::as_str),
+            filter: filter.as_deref(),
             no_progress: con.no_progress,
             sideband,
             keep_pack: self.keep_pack,

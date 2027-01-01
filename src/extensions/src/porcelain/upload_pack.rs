@@ -6,7 +6,7 @@
 //! bidirectional v0 protocol: the `write_v0_ref()` capability advertisement with
 //! the `symref=HEAD:<target>` hint, the want/have loop in either acknowledgement
 //! dialect (see [`MultiAck`]), and a side-banded pack built
-//! from the negotiated closure (`push_proto::objects_to_send` +
+//! from the negotiated closure (`pack_objects::list_for_pack` +
 //! `pack_objects::pack_bytes_for`). Enough for a local (`file://`) or ssh
 //! clone/fetch served by this binary. The want policy of `receive_needs()` is
 //! enforced: a `want` outside the advertised ref tips is refused with
@@ -77,8 +77,7 @@
 //!      additionally need the protected-config scope that keeps a cloned
 //!      repository's own `.git/config` from running commands on the serving
 //!      machine (upload-pack.c:1387, `git_protected_config`). Both keys are
-//!      therefore unread rather than half-honoured. The pack is also never
-//!      thin.
+//!      therefore unread rather than half-honoured.
 //!
 //! These paths are deliberately not approximated. An `upload-pack` that exited 0
 //! having written a plausible-looking but wrong advertisement would corrupt the
@@ -598,7 +597,7 @@ fn serve_inner(repo: &gix::Repository, advertise_only: bool, stateless_rpc: bool
     // here, before the have loop starts. A request carrying only `shallow` lines
     // and no `deepen*` says nothing more than where the client's history stops —
     // git registers those as grafts and writes nothing back, and so does this: the
-    // walk below stops at them through `client_side_commits`.
+    // pack's walk stops at them.
     if let Some(message) = deepen_conflict(&shallow_req) {
         crate::git_fatal!("{message}");
     }
@@ -749,6 +748,7 @@ fn serve_inner(repo: &gix::Repository, advertise_only: bool, stateless_rpc: bool
         client_shallow: &shallow_req.client_shallow,
         filter: filter_spec.as_deref(),
         include_tag: cap_present(&want_caps, b"include-tag"),
+        thin: cap_present(&want_caps, b"thin-pack"),
         ofs_delta: cap_present(&want_caps, b"ofs-delta"),
         progress: !cap_present(&want_caps, b"no-progress"),
     };
@@ -2130,6 +2130,8 @@ struct FetchArgs {
     done: bool,
     wait_for_done: bool,
     include_tag: bool,
+    /// `data->use_thin_pack`, set by the `thin-pack` argument.
+    thin: bool,
     /// `data->use_ofs_delta`, set by the `ofs-delta` argument. It reaches
     /// `pack-objects` as `--delta-base-offset` in `create_pack_file()`, so the
     /// deltas name their base by pack offset rather than by object id.
@@ -2242,9 +2244,10 @@ fn process_fetch_args(
         }
 
         match arg.as_str() {
-            // The pack this server builds is never thin, which `thin-pack` only
-            // *permits*.
-            "thin-pack" => continue,
+            "thin-pack" => {
+                args.thin = true;
+                continue;
+            }
             // `if (!strcmp(arg, "ofs-delta")) { data->use_ofs_delta = 1; ... }`
             // (`process_args()`). Unlike `thin-pack` this one is acted on: it is
             // what puts `--delta-base-offset` on `pack-objects`' command line.
@@ -2402,6 +2405,8 @@ struct PackPlan<'a> {
     filter: Option<&'a str>,
     /// `--include-tag`.
     include_tag: bool,
+    /// `--thin`.
+    thin: bool,
     /// `--delta-base-offset`: off until the client asks, because a receiver that
     /// predates offset deltas cannot read them.
     ofs_delta: bool,
@@ -2426,39 +2431,46 @@ impl PackPlan<'_> {
     }
 
     fn pack(&self, repo: &gix::Repository) -> std::result::Result<Vec<u8>, String> {
-        let mut objects = match self.boundary {
-            // Under a deepening request the pack is the window, not the full
-            // ancestry: sending anything behind the boundary would contradict the
-            // `shallow` lines already written. `windowed` is false when
-            // `get_shallow_commits()` answered a `deepen-relative` request with
-            // NULL: no window was computed, so the pack is the ordinary one below.
-            Some(boundary) if boundary.windowed => crate::shallow_serve::objects_within(
-                repo,
-                self.wants,
-                &boundary.commits,
-                self.haves,
-                self.client_shallow,
-            ),
-            // `register_shallow()` for each `shallow` line (upload-pack.c:1117-1119):
-            // the client's cutoff becomes a graft for this walk too, so a plain
-            // fetch into a shallow clone packs the new tips without reaching behind it.
-            _ if !self.client_shallow.is_empty() => {
-                let window = crate::shallow_serve::client_side_commits(repo, self.wants, self.client_shallow);
-                crate::shallow_serve::objects_within(repo, self.wants, &window, self.haves, self.client_shallow)
+        let mut wants = self.wants.to_vec();
+        let mut haves = self.haves.to_vec();
+        // `data->shallow_nr`: a `shallow` line in either direction hands the child the
+        // whole graft list (upload-pack.c:312-315) — this repository's own cutoffs, the
+        // ones `send_shallow()` registered and the client's (:787-834, :905-914).
+        let mut shallows: Vec<ObjectId> = self.client_shallow.to_vec();
+        if let Some(boundary) = self.boundary {
+            shallows.extend_from_slice(&boundary.shallow);
+            // `send_unshallow()` (:802-834): the parents behind a cutoff that went away
+            // are wanted, and the commit itself joins `extra_edge_obj`, which follows
+            // the haves (:322-324).
+            for id in &boundary.unshallow {
+                let commit = repo.find_commit(*id).map_err(|_| format!("unable to parse commit {id}"))?;
+                wants.extend(commit.parent_ids().map(|parent| parent.detach()));
+                haves.push(*id);
             }
-            _ => crate::porcelain::push_proto::objects_to_send(repo, self.wants, self.haves),
-        };
-        if let Some(spec) = self.filter {
-            let filter = super::list_objects_filter::gently_parse_list_objects_filter(spec.as_bytes(), false)?;
-            objects = super::pack_objects::filter_listing(repo, &filter, self.wants, &objects)?;
         }
+        if !shallows.is_empty() {
+            shallows.extend(repo.shallow_commits().ok().flatten().iter().flat_map(|own| own.iter().copied()));
+        }
+        let filter = match self.filter {
+            Some(spec) => Some(super::list_objects_filter::gently_parse_list_objects_filter(spec.as_bytes(), false)?),
+            None => None,
+        };
+        let request = super::pack_objects::PackRequest {
+            wants: &wants,
+            haves: &haves,
+            shallows: &shallows,
+            shallow: !shallows.is_empty(),
+            filter: filter.as_ref(),
+            thin: self.thin,
+        };
+        let mut listing = super::pack_objects::list_for_pack(repo, &request)?;
         // A shallow clone depends on `include-tag`: its tags are never `want`ed, so a
         // tag whose target landed inside the window arrives only if the pack carries
         // it (`write_followtags()`, clone.c:686-700).
         if self.include_tag {
-            add_included_tags(repo, &mut objects);
+            add_included_tags(repo, &mut listing.objects);
         }
-        super::pack_objects::pack_for_upload(repo, &objects, self.ofs_delta, self.progress).map_err(|e| format!("{e:#}"))
+        super::pack_objects::pack_for_upload(&listing, self.ofs_delta, self.progress).map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -2528,6 +2540,7 @@ fn send_pack_section(
         client_shallow: &args.shallow.client_shallow,
         filter: args.filter.as_deref(),
         include_tag: args.include_tag,
+        thin: args.thin,
         ofs_delta: args.ofs_delta,
         progress: !args.no_progress,
     };

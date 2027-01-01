@@ -67,11 +67,9 @@ const USAGE: &str = "usage: git push [<options>] [<repository> [<refspec>...]]\n
 /// `-d/--delete`, `--all`/`--branches`, `--tags`, `--follow-tags`, `-u/--set-upstream`,
 /// `--repo=<r>`, `--porcelain`, and the refspec forms `src`, `src:dst`, `+src:dst`,
 /// `:dst`. `--recurse-submodules=<check|on-demand|no|only>` is honored: `no` is a
-/// plain push, `check`/`on-demand`/`only` first detect submodules whose pushed
-/// commit is not yet on their remote (git's `find_unpushed_submodules`). When none
-/// need pushing these reduce to a plain push; `check` aborts if any do, and
-/// `on-demand`/`only` abort rather than silently skip the recursive submodule push
-/// (that transport recursion is not wired here — skipping it would be data-losing).
+/// plain push, `check` aborts while a submodule commit the push refers to is on none of the
+/// submodule's remotes, `on-demand` pushes such submodules first, and `only` pushes them and
+/// leaves the superproject alone (see [`recurse_into_submodules`]).
 /// `--follow-tags` adds the annotated tags reachable from the refs being pushed
 /// and missing from the remote (see [`append_followed_tags`]).
 /// `--mirror`, `--prune`, `--atomic`, `--signed[=<mode>]` and `-o/--push-option`
@@ -126,6 +124,7 @@ pub fn push(args: &[String]) -> Result<ExitCode> {
     // command line; if so it wins over `push.recurseSubmodules` (git reads config
     // before parse_options, so the flag's assignment lands last).
     let mut recurse_explicit = false;
+    let mut only_is_on_demand = false;
     // Same for `--follow-tags`/`--no-follow-tags` against `push.followTags`.
     let mut follow_tags_explicit = false;
     let mut force_if_includes_explicit = false;
@@ -265,8 +264,16 @@ pub fn push(args: &[String]) -> Result<ExitCode> {
             "--receive-pack" | "--exec" => f.receive_pack = Some(take_value(inline)?),
             "--no-receive-pack" | "--no-exec" => f.receive_pack = None,
             "--recurse-submodules" => {
-                f.recurse = parse_recurse("recurse-submodules", &take_value(inline)?)?;
-                recurse_explicit = true;
+                let mode = take_value(inline)?;
+                // `option_push_parse_recurse_submodules()` (builtin/push.c:452-472): a
+                // push started by `push_submodule()` turns `only` into `on-demand` and
+                // leaves every other mode alone.
+                if mode == "only-is-on-demand" {
+                    only_is_on_demand = true;
+                } else {
+                    f.recurse = parse_recurse("recurse-submodules", &mode)?;
+                    recurse_explicit = true;
+                }
             }
             "--no-recurse-submodules" => {
                 f.recurse = Recurse::Off;
@@ -473,6 +480,13 @@ git push <groupname>\n"
             if let Some(v) = snap.string("push.recurseSubmodules") {
                 f.recurse = parse_recurse("push.recursesubmodules", &v.to_string())?;
             }
+        }
+        if only_is_on_demand && f.recurse == Recurse::Only {
+            crate::fatal::write_report(
+                "warning: ",
+                "recursing into submodule with push.recurseSubmodules=only; using on-demand instead",
+            );
+            f.recurse = Recurse::OnDemand;
         }
 
         // `push.followTags` — the default for `--follow-tags`
@@ -716,6 +730,17 @@ git push <groupname>\n"
     // advertisement: every local branch the remote already carries, and nothing
     // created. It is taken out of the list here because there is nothing for the
     // request builder to resolve; `send_pack` receives it as a flag.
+    // `rs->items[i].raw`, which `push_unpushed_submodules()` hands on: `--tags` first
+    // (builtin/push.c:825-826), a `--delete` argument with its colon.
+    let raw_refspecs: Vec<String> = f
+        .tags
+        .then(|| "refs/tags/*".to_string())
+        .into_iter()
+        .chain(specs.iter().map(|spec| match f.delete {
+            true => format!(":{spec}"),
+            false => spec.clone(),
+        }))
+        .collect();
     let specs: Vec<String> = {
         let mut kept = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -944,6 +969,7 @@ git push <groupname>\n"
         atomic: f.atomic,
         signed: f.signed,
         push_options: f.push_options.clone(),
+        recurse_only: f.recurse == Recurse::Only,
         delete_scope,
         local_refs,
         receive_pack,
@@ -1012,57 +1038,7 @@ git push <groupname>\n"
         }
 
 
-        // `--recurse-submodules` handling, ported from git's `transport_push`
-        // (transport.c): it runs after the pre-push hook and before the object upload.
-        // `no` is a plain push; the other modes first look for submodules whose pushed
-        // commit is not yet on their remote.
-        if f.recurse != Recurse::Off {
-            let needs = unpushed_submodules(&repo, &requests)?;
-            if !needs.is_empty() {
-                match f.recurse {
-                    // git's `die_with_unpushed_submodules` (transport.c) — abort, no writes.
-                    Recurse::Check => {
-                        eprintln!("The following submodule paths contain changes that can");
-                        eprintln!("not be found on any remote:");
-                        for p in &needs {
-                            eprintln!("  {p}");
-                        }
-                        eprintln!();
-                        eprintln!("Please try");
-                        eprintln!();
-                        eprintln!("\tgit push --recurse-submodules=on-demand");
-                        eprintln!();
-                        eprintln!("or cd to the path and use");
-                        eprintln!();
-                        eprintln!("\tgit push");
-                        eprintln!();
-                        eprintln!("to push them to a remote.");
-                        eprintln!();
-                        crate::git_fatal!("Aborting.");
-                    }
-                    // git's `push_unpushed_submodules` recursively runs `git push` inside
-                    // each submodule (submodule.c). That transport recursion is not wired
-                    // here; silently skipping it would upload a superproject commit whose
-                    // submodule commits are absent from their remotes (data-losing), so
-                    // abort and tell the user to push the submodules first.
-                    Recurse::OnDemand | Recurse::Only => {
-                        let mode = if f.recurse == Recurse::Only { "only" } else { "on-demand" };
-                        let list = needs.join(", ");
-                        bail!(
-                            "--recurse-submodules={mode}: the submodule(s) [{list}] have commits not on their remote and must be pushed first (cd <path> && git push); recursive submodule push is not supported"
-                        );
-                    }
-                    Recurse::Off => unreachable!("guarded by the outer `!= Recurse::Off`"),
-                }
-            }
-            if f.recurse == Recurse::Only {
-                // git never pushes the superproject under `only` (transport.c skips
-                // `push_refs`); with no submodule to push, that leaves nothing to do.
-                eprintln!("Everything up-to-date");
-                return Ok(Some(ExitCode::SUCCESS));
-            }
-        }
-
+        recurse_into_submodules(&repo, &f, &remote_name, &requests, lines, &raw_refspecs)?;
         Ok(None)
     };
 
@@ -1131,7 +1107,7 @@ git push <groupname>\n"
     if f.set_upstream {
         record_upstreams(&repo, &remote_name, &outcome, &upstreams, f.dry_run, f.quiet);
     }
-    if !f.dry_run {
+    if !f.dry_run && f.recurse != Recurse::Only {
         match remote_for_push_tracking(&repo, &remote, remote_name.as_str()) {
             Some(configured) => update_tracking_refs(&repo, &configured, &outcome, f.verbose),
             None => update_tracking_refs(&repo, &remote, &outcome, f.verbose),
@@ -3107,99 +3083,228 @@ fn remote_for_branch(repo: &gix::Repository, branch: Option<&str>, made: &[&str]
     }
 }
 
-/// The submodule paths whose commit referenced by the pushed superproject tips is
-/// present locally but not yet reachable from any of the submodule's remotes — the
-/// submodules `git push` would have to push first.
-///
-/// This ports git's `find_unpushed_submodules` / `submodule_needs_pushing`
-/// (submodule.c): for each active submodule, take the gitlink commit it is pinned
-/// to in each pushed superproject commit, and flag the submodule when that commit
-/// exists in the submodule's object store yet is not reachable from any
-/// `refs/remotes/*` ref (git's `rev-list <commit> --not --remotes`). A submodule
-/// that is not checked out, or has no remote-tracking refs, is treated as "no push
-/// needed" exactly as git does.
-///
-/// Scope note: git additionally walks the whole pushed commit range (`--not
-/// --remotes`) to collect submodule commits that appear only mid-range; here only
-/// the pushed ref tips are inspected, which is faithful for the ordinary
-/// tip-advancing push but does not catch a submodule bumped and then reverted
-/// within the pushed range.
-fn unpushed_submodules(repo: &gix::Repository, requests: &[Request]) -> Result<Vec<String>> {
-    let submodules = match repo.submodules()? {
-        Some(s) => s,
-        None => return Ok(Vec::new()),
+/// The submodule steps of `transport_push()` (transport.c:1529-1580), between the
+/// `pre-push` hook and `push_refs()`: `on-demand` and `only` push what the submodules
+/// have not pushed, and then, as `check` does from the start, the push dies while
+/// anything is still unpushed. A dry run has pushed nothing, so it does not look again.
+fn recurse_into_submodules(
+    repo: &gix::Repository,
+    f: &Flags,
+    remote_name: &str,
+    requests: &[Request],
+    lines: &[push_proto::PrePushRef],
+    raw_refspecs: &[String],
+) -> Result<()> {
+    if f.recurse == Recurse::Off || repo.is_bare() {
+        return Ok(());
+    }
+    // Every `ref->new_oid` that is not null.
+    let mut commits: Vec<ObjectId> = requests.iter().map(|r| r.new).collect();
+    commits.extend(lines.iter().map(|l| l.new));
+    commits.retain(|id| !id.is_null());
+
+    if f.recurse != Recurse::Check {
+        let needs_pushing = unpushed_submodules(repo, &commits, remote_name)?;
+        if !push_unpushed_submodules(repo, f, remote_name, raw_refspecs, &needs_pushing)? {
+            return Err(die_now("failed to push all needed submodules"));
+        }
+        if f.dry_run {
+            return Ok(());
+        }
+    }
+    let needs_pushing = unpushed_submodules(repo, &commits, remote_name)?;
+    if needs_pushing.is_empty() {
+        return Ok(());
+    }
+    // `die_with_unpushed_submodules()` (transport.c:1361-1376).
+    let mut text = "The following submodule paths contain changes that can\nnot be found on any remote:\n".to_string();
+    for path in &needs_pushing {
+        text.push_str(&format!("  {path}\n"));
+    }
+    text.push_str(
+        "\nPlease try\n\n\tgit push --recurse-submodules=on-demand\n\nor cd to the path and use\n\n\tgit push\n\nto push them to a remote.\n\n",
+    );
+    crate::progress::write_stderr(text.as_bytes());
+    Err(die_now("Aborting."))
+}
+
+/// `die()` with the message out before the connection closes: receive-pack shares this
+/// stderr and reports the hang-up after it.
+fn die_now(message: &str) -> anyhow::Error {
+    crate::fatal::write_report("fatal: ", message);
+    anyhow::Error::new(crate::fatal::Silent(128))
+}
+
+/// A git child in the submodule at `dir`, under `prepare_submodule_repo_env()`
+/// (submodule.c:495-498) and with no stdin.
+fn submodule_child(dir: &std::path::Path) -> Result<std::process::Command> {
+    let mut cp = std::process::Command::new(crate::hosted::git_exe()?);
+    cp.current_dir(dir).stdin(std::process::Stdio::null());
+    // `sanitize_repo_env()` keeps the two variables that carry `-c` configuration.
+    for name in crate::alternate_refs::LOCAL_REPO_ENV {
+        if *name != "GIT_CONFIG_PARAMETERS" && *name != "GIT_CONFIG_COUNT" {
+            cp.env_remove(name);
+        }
+    }
+    cp.env("GIT_DIR", ".git");
+    Ok(cp)
+}
+
+/// `validate_submodule_path()` (submodule.c:2455-2480): no component of a submodule's
+/// path may be a symbolic link. Its callers exit 128 on the `error()`.
+fn validate_submodule_path(top: &std::path::Path, path: &str) -> Result<()> {
+    let is_link = |p: &str| std::fs::symlink_metadata(top.join(p)).is_ok_and(|m| m.file_type().is_symlink());
+    let message = match path.match_indices('/').find(|(at, _)| is_link(&path[..*at])) {
+        Some((at, _)) => format!(
+            "expected '{}' in submodule path '{}' not to be a symbolic link",
+            &path[..at],
+            &path[..at]
+        ),
+        None if is_link(path) => format!("expected submodule path '{path}' not to be a symbolic link"),
+        None => return Ok(()),
     };
-    // The superproject commit tips being pushed (git collects every non-null
-    // `ref->new_oid`).
-    let tips: Vec<ObjectId> = requests
+    crate::fatal::write_report("error: ", &message);
+    Err(anyhow::Error::new(crate::fatal::Silent(128)))
+}
+
+/// `for_each_remote_ref_submodule(path, has_remote, NULL) > 0`.
+fn has_remote_ref(sub: &gix::Repository) -> bool {
+    sub.references()
+        .ok()
+        .and_then(|refs| refs.remote_branches().ok().map(|mut it| it.next().is_some()))
+        .unwrap_or(false)
+}
+
+/// `find_unpushed_submodules()` (submodule.c:1082-1121): the paths, sorted, of the
+/// submodules that the commits no tracking ref of `remote_name` reaches moved to commits
+/// none of the submodule's own remotes has.
+fn unpushed_submodules(
+    repo: &gix::Repository,
+    commits: &[ObjectId],
+    remote_name: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut needs_pushing = std::collections::BTreeSet::new();
+    let Some(top) = repo.workdir() else { return Ok(needs_pushing) };
+    let after: Vec<ObjectId> = commits
         .iter()
-        .filter(|r| !r.new.is_null())
-        .map(|r| r.new)
+        .filter_map(|id| Some(repo.find_object(*id).ok()?.peel_to_commit().ok()?.id))
+        .collect();
+    let prefix = format!("refs/remotes/{remote_name}/");
+    let before: Vec<ObjectId> = repo
+        .references()?
+        .all()?
+        .filter_map(|r| r.ok())
+        .filter(|r| r.name().as_bstr().starts_with(prefix.as_bytes()))
+        .filter_map(|mut r| r.peel_to_id().ok().map(|id| id.detach()))
         .collect();
 
-    let mut needs_pushing: Vec<String> = Vec::new();
-    for sub in submodules {
-        if !sub.is_active().unwrap_or(false) {
-            continue;
-        }
-        let path = match sub.path() {
-            Ok(p) => match p.to_str() {
-                Ok(s) => s.to_string(),
-                Err(_) => continue,
-            },
-            Err(_) => continue,
-        };
-        // The submodule's own repository. Absent (not checked out) => git considers
-        // it safe to skip (`submodule_has_commits` is 0).
-        let sub_repo = match sub.open() {
-            Ok(Some(r)) => r,
-            _ => continue,
-        };
-        // The submodule's remote-tracking refs (git's `--remotes`). With none, git
-        // reports "no push needed".
-        let remote_tips: Vec<ObjectId> = match sub_repo.references() {
-            Ok(platform) => match platform.remote_branches() {
-                Ok(iter) => iter
-                    .filter_map(|r| r.ok())
-                    .filter_map(|mut r| r.peel_to_id().ok().map(|id| id.detach()))
-                    .collect(),
-                Err(_) => continue,
-            },
-            Err(_) => continue,
-        };
-        if remote_tips.is_empty() {
-            continue;
-        }
-
-        let mut flagged = false;
-        for tip in &tips {
-            // The commit this submodule is pinned to in the pushed superproject tip.
-            let tree = match repo.find_commit(*tip) {
-                Ok(commit) => match commit.tree() {
-                    Ok(tree) => tree,
-                    Err(_) => continue,
-                },
-                Err(_) => continue,
-            };
-            let gitlink = match tree.lookup_entry_by_path(std::path::Path::new(&path)) {
-                Ok(Some(entry)) if entry.mode().is_commit() => entry.object_id(),
-                _ => continue,
-            };
-            // Present in the submodule's object store? Absent => safe to skip.
-            if sub_repo.find_object(gitlink).is_err() {
-                continue;
-            }
-            // Already reachable from one of the submodule's remotes => nothing to push.
-            if !remote_tips.iter().any(|t| reachable(&sub_repo, gitlink, *t)) {
-                flagged = true;
-                break;
-            }
-        }
-        if flagged {
-            needs_pushing.push(path);
+    let mut path_of_name: std::collections::HashMap<String, String> = Default::default();
+    for sm in repo.submodules()?.into_iter().flatten() {
+        path_of_name.insert(sm.name().to_string(), sm.path()?.to_string());
+    }
+    for (name, entries) in super::fetch::collect_changed_submodules(repo, &after, &before)? {
+        // `submodule_from_name()`, else `default_name_or_path()`, which is the name only
+        // while a repository is checked out there; the open below asks that.
+        let path = path_of_name.get(&name).cloned().unwrap_or(name);
+        let ids: std::collections::BTreeSet<ObjectId> = entries.into_iter().map(|(_, id)| id).collect();
+        if submodule_needs_pushing(top, &path, &ids)? {
+            needs_pushing.insert(path);
         }
     }
     Ok(needs_pushing)
+}
+
+/// `submodule_needs_pushing()` (submodule.c:1036-1080). A submodule that is not there, or
+/// lacks one of `commits`, or has one no ref reaches, is not pushed
+/// (`submodule_has_commits()`, :992-1034), and neither is one without tracking refs.
+fn submodule_needs_pushing(
+    top: &std::path::Path,
+    path: &str,
+    commits: &std::collections::BTreeSet<ObjectId>,
+) -> Result<bool> {
+    validate_submodule_path(top, path)?;
+    let dir = top.join(path);
+    let Ok(sub) = gix::open(&dir) else { return Ok(false) };
+    for id in commits {
+        match sub.find_header(*id) {
+            Ok(header) if header.kind() == gix::object::Kind::Commit => {}
+            Ok(header) => {
+                return Err(die_now(&format!(
+                    "submodule entry '{path}' ({id}) is a {}, not a commit",
+                    header.kind()
+                )))
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+    let rev_list = |not: &str| -> Result<std::process::Output> {
+        let mut cp = submodule_child(&dir)?;
+        cp.args(["rev-list", "-n", "1"])
+            .args(commits.iter().map(|id| id.to_string()))
+            .args(["--not", not])
+            .stderr(std::process::Stdio::inherit());
+        Ok(cp.output()?)
+    };
+    let unreferenced = rev_list("--all")?;
+    if !unreferenced.status.success() || !unreferenced.stdout.is_empty() || !has_remote_ref(&sub) {
+        return Ok(false);
+    }
+    Ok(!rev_list("--remotes")?.stdout.is_empty())
+}
+
+/// `push_unpushed_submodules()` (submodule.c:1207-1256): `push-check` in every submodule,
+/// then a push in each. The remote and the refspecs are handed on only when the remote is
+/// a configured one. `false` when a push failed.
+fn push_unpushed_submodules(
+    repo: &gix::Repository,
+    f: &Flags,
+    remote_name: &str,
+    raw_refspecs: &[String],
+    needs_pushing: &std::collections::BTreeSet<String>,
+) -> Result<bool> {
+    let Some(top) = repo.workdir().filter(|_| !needs_pushing.is_empty()) else { return Ok(true) };
+    let configured = super::fetch::remote_is_configured(repo, remote_name);
+    if configured {
+        let head = repo
+            .head()?
+            .referent_name()
+            .map_or_else(|| "HEAD".to_string(), |name| name.as_bstr().to_string());
+        for path in needs_pushing {
+            validate_submodule_path(top, path)?;
+            let status = submodule_child(&top.join(path))?
+                .args(["submodule--helper", "push-check", &head, remote_name])
+                .args(raw_refspecs)
+                .stdout(std::process::Stdio::null())
+                .status()?;
+            if !status.success() {
+                return Err(die_now(&format!("process for submodule '{path}' failed")));
+            }
+        }
+    }
+    let mut all_pushed = true;
+    for path in needs_pushing {
+        crate::progress::write_stderr(format!("Pushing submodule '{path}'\n").as_bytes());
+        // `push_submodule()` (submodule.c:1123-1168).
+        validate_submodule_path(top, path)?;
+        let dir = top.join(path);
+        if !gix::open(&dir).is_ok_and(|sub| has_remote_ref(&sub)) {
+            continue;
+        }
+        let mut cp = submodule_child(&dir)?;
+        cp.args(["push", "--recurse-submodules=only-is-on-demand"]);
+        if f.dry_run {
+            cp.arg("--dry-run");
+        }
+        cp.args(f.push_options.iter().map(|option| format!("--push-option={option}")));
+        if configured {
+            cp.arg(remote_name).args(raw_refspecs);
+        }
+        if !cp.status()?.success() {
+            crate::progress::write_stderr(format!("Unable to push submodule '{path}'\n").as_bytes());
+            all_pushed = false;
+        }
+    }
+    Ok(all_pushed)
 }
 
 /// Whether `commit` is reachable from `tip` (git's `repo_in_merge_bases`): true

@@ -211,7 +211,7 @@ impl Operands {
 
     fn say(&self, line: std::fmt::Arguments<'_>) {
         if !self.silent {
-            eprintln!("{line}");
+            crate::progress::write_stderr(format!("{line}\n").as_bytes());
         }
     }
 
@@ -649,11 +649,19 @@ impl Operands {
 
     /// `repo_parse_commit()` (commit.c:600-660): whether it returned 0.
     pub fn parse_commit(&mut self, id: ObjectId) -> Result<bool, Died> {
+        self.parse_commit_gently(id, false)
+    }
+
+    /// `repo_parse_commit_gently()`, which says nothing of a commit that is not there
+    /// under `quiet_on_missing`.
+    pub fn parse_commit_gently(&mut self, id: ObjectId, quiet_on_missing: bool) -> Result<bool, Died> {
         if self.is_parsed(id) || self.parse_commit_in_graph(id) {
             return Ok(true);
         }
         let Some((kind, data)) = self.read(id)? else {
-            self.say(format_args!("error: Could not read {id}"));
+            if !quiet_on_missing {
+                self.say(format_args!("error: Could not read {id}"));
+            }
             return Ok(false);
         };
         if kind != Kind::Commit {
@@ -726,6 +734,23 @@ impl Operands {
             kind => self.set_parsed(id, kind, Vec::new(), None),
         }
         Ok(true)
+    }
+
+    /// `repo_parse_tree_gently(r, tree, 1)` of a tree that could not be read: nothing for
+    /// one that is not there, and the death of reading a corrupt loose object.
+    pub fn unread_tree(&mut self, id: ObjectId) -> Result<(), Died> {
+        self.read(id).map(drop)
+    }
+
+    /// What `process_tree()` dies of over a tree `repo_parse_tree_gently()` cannot
+    /// parse (list-objects.c:173-189, tree.c:185-210).
+    pub fn bad_tree(&mut self, id: ObjectId) -> Died {
+        match self.read(id) {
+            Err(died) => return died,
+            Ok(Some((kind, _))) if kind != Kind::Tree => self.say(format_args!("error: Object {id} not a tree")),
+            Ok(_) => {}
+        }
+        Died(format!("bad tree object {id}"))
     }
 
     /// `check_object_signature()` against `real`, and `hash mismatch` for `shown`.

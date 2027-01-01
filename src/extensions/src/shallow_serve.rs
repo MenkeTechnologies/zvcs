@@ -132,16 +132,6 @@ pub struct Boundary {
     pub unshallow: Vec<ObjectId>,
     /// Every commit inside the window, boundary included — the pack's commit set.
     pub commits: Vec<ObjectId>,
-    /// Whether a window was computed at all, and so whether the pack is cut to
-    /// [`Self::commits`].
-    ///
-    /// `get_shallow_commits()` (shallow.c:243-256) answers a `deepen-relative`
-    /// request with NULL *before walking* when there is no cutoff of the client's
-    /// below the wants to measure from. Nothing is flagged, so `send_shallow()`
-    /// and `send_unshallow()` both write nothing and the pack `upload-pack` goes
-    /// on to build is an ordinary one — bounded by the client's grafts, not by a
-    /// window this walk never produced.
-    pub windowed: bool,
 }
 
 /// A repository's own grafts, as a set. A commit in here is walked as if it had
@@ -361,7 +351,7 @@ pub fn compute(repo: &gix::Repository, wants: &[ObjectId], request: &Request) ->
         .filter(|id| inside.contains(id) && !boundary.contains(id))
         .collect();
 
-    Boundary { shallow, unshallow, commits: visited, windowed: true }
+    Boundary { shallow, unshallow, commits: visited }
 }
 
 /// The `^<ref>` half of a `deepen-not` request: every commit reachable from the
@@ -388,55 +378,6 @@ fn ancestors_of_refs(
         return HashSet::new();
     }
     walk_by_depth(repo, &tips, u32::MAX, grafts).visited.into_iter().collect()
-}
-
-/// The commits the client can be assumed to hold, given what it said it `have`s
-/// and where its own boundary is: the walk stops at a client cutoff, because the
-/// client has no parents behind one.
-pub fn client_side_commits(
-    repo: &gix::Repository,
-    haves: &[ObjectId],
-    client_shallow: &[ObjectId],
-) -> Vec<ObjectId> {
-    let mut grafts = server_grafts(repo);
-    grafts.extend(client_shallow.iter().copied());
-    let tips: Vec<ObjectId> = haves.iter().filter_map(|id| peel_to_commit(repo, *id)).collect();
-    if tips.is_empty() {
-        return Vec::new();
-    }
-    walk_by_depth(repo, &tips, u32::MAX, &grafts).visited
-}
-
-/// The pack for a shallow request: everything the window's commits name, minus
-/// everything the client's own bounded history already names.
-pub fn objects_within(
-    repo: &gix::Repository,
-    wants: &[ObjectId],
-    window: &[ObjectId],
-    haves: &[ObjectId],
-    client_shallow: &[ObjectId],
-) -> Vec<ObjectId> {
-    // The wants ride along unpeeled so a `want` naming a tag object packs the tag
-    // itself, as `reachable_objects` does for the ordinary path.
-    let mut roots: Vec<ObjectId> = window.to_vec();
-    roots.extend(wants.iter().copied().filter(|id| !window.contains(id)));
-    // Ordered, because this list *is* the pack: `pack_for_upload` writes the
-    // entries in the order it is handed them, so a `HashSet`'s iteration order became
-    // the pack's, and an unspecified order made every shallow clone of the same
-    // repository produce a different pack. Measured before the change:
-    // `clone --bare --no-local --depth=1 . c.git` run four times wrote four pack names
-    // (6ca62d08…, 4e031ab3…, 92619911…, 316c0ba7…) where stock wrote one
-    // (b8c43e57…) twice. `objects_to_send()` had the same defect on the non-shallow
-    // path and already carries the ordered form; this is the shallow half of it.
-    let want_closure = crate::porcelain::push_proto::expand_roots_ordered(repo, &roots);
-
-    let client = client_side_commits(repo, haves, client_shallow);
-    if client.is_empty() {
-        return want_closure;
-    }
-    // The `have` side is only ever asked "does it contain this", so it stays hashed.
-    let have_closure = crate::porcelain::push_proto::expand_roots(repo, &client);
-    want_closure.into_iter().filter(|id| !have_closure.contains(id)).collect()
 }
 
 #[cfg(test)]

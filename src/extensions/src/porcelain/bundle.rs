@@ -84,7 +84,7 @@
 //!          the rest) and keeps delta families contiguous. This module once
 //!          wrote in `HashSet<ObjectId>` iteration order, so the order was
 //!          neither git's nor stable between two runs. Closed by
-//!          `push_proto::objects_to_send()` returning the traversal's own order
+//!          `pack_objects::list_for_pack()` returning the traversal's own order
 //!          and by `pack_objects::compute_write_order()`.
 //!       2. *Deflate output.* zvcs compresses through `zlib-rs` where stock git
 //!          links zlib, so nothing pins the two together by construction. They
@@ -145,7 +145,7 @@
 //! `args` excludes the `bundle` verb itself: `dispatch::run` is handed
 //! `&argv[2..]` (see `lib.rs`), so `args[0]` is the subcommand.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::mem::ManuallyDrop;
@@ -257,7 +257,7 @@ fn need_file(usage: &str) -> ExitCode {
 pub(crate) struct Header {
     /// The value of the `@object-format` capability, or `sha1` when absent.
     /// Printed verbatim by `verify` as the hash algorithm.
-    hash: String,
+    pub(crate) hash: String,
     /// Prerequisite object ids (header lines starting with `-`). git prints the
     /// comment that follows them nowhere, so it is not retained.
     prereqs: Vec<ObjectId>,
@@ -834,7 +834,7 @@ fn create(args: &[String]) -> Result<ExitCode> {
         eprintln!("fatal: Need a repository to create a bundle.");
         return Ok(ExitCode::from(128));
     };
-    let Setup { pending, pathspecs, walk_args, unrecognized, diff, ages } =
+    let Setup { pending, pathspecs, walk_args, unrecognized, diff, ages, mut operands } =
         match resolve_revisions(&repo, &rev_args)? {
             Ok(setup) => setup,
             Err(code) => return Ok(code),
@@ -932,6 +932,7 @@ fn create(args: &[String]) -> Result<ExitCode> {
     // that peel a tag tip walks nothing at all, which is why
     // `git bundle create <file> v1 ^v1^` reported a complete history where stock
     // 2.55.0 lists three prerequisites.
+    let header_len = out.len();
     let want_objects: Vec<ObjectId> =
         pending.iter().filter(|p| !p.uninteresting).map(|p| p.id).collect();
     let excluded: Vec<ObjectId> =
@@ -947,6 +948,26 @@ fn create(args: &[String]) -> Result<ExitCode> {
     } else {
         super::log::ancestor_closure(&repo, &hidden)?
     };
+    // What the parent's own walk dies of (bundle.c:574-586), with the signature and the
+    // capabilities already written: a filter that cannot be set up, a commit that cannot
+    // be read. A limited walk reports its own.
+    let filter = match &filter {
+        Some(spec) => match super::list_objects_filter::gently_parse_list_objects_filter(spec.as_bytes(), false) {
+            Ok(parsed) => Some(parsed),
+            Err(message) => return die_after_header(file, &out[..header_len], &message),
+        },
+        None => None,
+    };
+    if walk_args.is_none() {
+        if let Err(message) = super::pack_objects::check_commit_walk(&repo, &mut operands, &want_objects, &excluded) {
+            return die_after_header(file, &out[..header_len], &message);
+        }
+    }
+    if let Some(Err(message)) =
+        filter.as_ref().map(|filter| super::list_objects_filter::Filter::init(&repo, filter, false))
+    {
+        return die_after_header(file, &out[..header_len], &message);
+    }
     // A limiting option or a pathspec makes `get_revision()` show fewer commits than
     // the closure of the tips, so the boundary and the shown set come from the walk
     // itself; without one the closure computed above is the whole answer.
@@ -1056,80 +1077,51 @@ fn create(args: &[String]) -> Result<ExitCode> {
     // tag; the haves are the peeled ones, because `pack-objects` peels a `^<tag>`
     // itself and a receiver that already has the commit is what the exclusion
     // means.
-    let mut haves = prereqs.clone();
-    haves.extend_from_slice(&hidden);
-    let mut objects = crate::porcelain::push_proto::objects_to_send(&repo, &want_objects, &haves);
-    // `pack-objects --filter=<spec>` is what `write_pack_data()` spawns when the
-    // revision walk carried one, so the same exemption applies here as there: the
-    // tips the user named are never filtered out, only the objects the walk
-    // reached through them.
-    if let Some(spec) = &filter {
-        let listing = super::list_objects_filter::gently_parse_list_objects_filter(spec.as_bytes(), false)
-            .and_then(|filter| super::pack_objects::filter_listing(&repo, &filter, &want_objects, &objects));
-        match listing {
-            Ok(shown) => objects = shown,
-            // `traverse_commit_list()` builds the filter in this process as well, for the prerequisites and
-            // ahead of the refs (bundle.c:574-589), so what it refuses never reaches `pack-objects`: only
-            // the signature and the capabilities have been written.
-            Err(message) => {
-                eprintln!("fatal: {message}");
-                if file == "-" {
-                    let header: Vec<u8> = out
-                        .split_inclusive(|b| *b == b'\n')
-                        .take_while(|line| line.starts_with(b"#") || line.starts_with(b"@"))
-                        .flatten()
-                        .copied()
-                        .collect();
-                    io::stdout().write_all(&header)?;
-                    io::stdout().flush()?;
+    //
+    // `UNINTERESTING` is the object's flag, so an entry the walk painted is a have
+    // whatever sense it was named in (bundle.c:360-366).
+    let (wants, mut haves): (Vec<ObjectId>, Vec<ObjectId>) = {
+        let (wants, haves): (Vec<&Pending>, Vec<&Pending>) =
+            pending.iter().partition(|p| !p.uninteresting && !excluded_closure.contains(&p.id));
+        (wants.iter().map(|p| p.id).collect(), haves.iter().map(|p| p.id).collect())
+    };
+    haves.extend_from_slice(&prereqs);
+    // The child reads its configuration before it lists anything, and its death at any
+    // point is reported by the parent as `error: pack-objects died` and ends the command
+    // at 1 (bundle.c:368-376). The header the parent streams as it builds it has reached
+    // a `-` destination by then, and a file is rolled back.
+    let packed = match super::pack_objects::child_config_dies(&repo) {
+        true => None,
+        false => {
+            let request = super::pack_objects::PackRequest {
+                wants: &wants,
+                haves: &haves,
+                filter: filter.as_ref(),
+                thin: true,
+                ..Default::default()
+            };
+            let packed = super::pack_objects::list_for_pack(&repo, &request)
+                .and_then(|listing| {
+                    super::pack_objects::pack_for_push(&listing, true, progress).map_err(|err| format!("{err:#}"))
+                });
+            match packed {
+                Ok(bytes) => Some(bytes),
+                Err(message) => {
+                    crate::fatal::write_report("fatal: ", &message);
+                    None
                 }
-                return Ok(ExitCode::from(128));
             }
         }
-    }
-    // The child's `get_object_list()` shows each object it adds as
-    // `Enumerating objects` (`add_object_entry()`, builtin/pack-objects.c:1875).
-    {
-        let mut enumerating = crate::progress::Meter::unknown("Enumerating objects", progress);
-        for _ in 0..objects.len() {
-            enumerating.tick();
-        }
-        enumerating.stop("done");
-    }
-    // The child reads its configuration before it packs anything. Its death is reported by the
-    // parent as `error: pack-objects died` and ends the command at 1; the header the parent
-    // streams as it builds it has reached a `-` destination by then, and a file is rolled back.
-    if super::pack_objects::child_config_dies(&repo) {
+    };
+    let Some(packed) = packed else {
         if file == "-" {
             io::stdout().write_all(&out)?;
             io::stdout().flush()?;
         }
         eprintln!("error: pack-objects died");
         return Ok(ExitCode::from(1));
-    }
-    // `write_pack_data()` spawns `pack-objects --stdout --thin --delta-base-offset`
-    // (bundle.c:333-336) — both flags are unconditional there, so a bundle's
-    // deltas are always `OBJ_OFS_DELTA` where the base is in the pack and
-    // `OBJ_REF_DELTA` where `--thin` put it outside. Passing `false` for the
-    // first wrote `OBJ_REF_DELTA` throughout, which is 18 bytes larger per delta
-    // and is not what any git bundle contains. `--stdout` is why the writing
-    // phase closes with a byte count and rate.
-    out.extend_from_slice(
-        &crate::porcelain::pack_objects::packed_for_thin(
-            &repo,
-            &objects,
-            crate::porcelain::pack_objects::WriteOptions {
-                allow_ofs_delta: true,
-                progress,
-                // The unconditional `--all-progress-implied` (builtin/bundle.c:94-96).
-                all_progress: true,
-                to_stdout: true,
-                ..Default::default()
-            },
-            &prereqs,
-        )?
-        .bytes,
-    );
+    };
+    out.extend_from_slice(&packed);
 
     if file == "-" {
         io::stdout().write_all(&out)?;
@@ -1142,6 +1134,17 @@ fn create(args: &[String]) -> Result<ExitCode> {
         std::fs::rename(&tmp, file)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// A `die()` of `create_bundle()` once `header` went out through `write_or_die()`: a `-`
+/// destination has it, a file is a lockfile that is rolled back.
+fn die_after_header(file: &str, header: &[u8], message: &str) -> Result<ExitCode> {
+    if file == "-" {
+        io::stdout().write_all(header)?;
+        io::stdout().flush()?;
+    }
+    crate::fatal::write_report("fatal: ", message);
+    Ok(ExitCode::from(128))
 }
 
 /// `--version=<n>`: git's `OPT_INTEGER` against a C `int`, so a non-numeric value
@@ -1401,6 +1404,8 @@ struct Setup {
     diff: super::diff_opt_parse::DiffOpts,
     /// `revs->max_age` and `revs->min_age`: `--since` / `--until` and their spellings.
     ages: crate::revopt::Ages,
+    /// The object table the operands were read through.
+    operands: super::revarg::Operands,
 }
 
 /// `is_tag_in_date_range()` (bundle.c:303-331): whether a tag's own date lies
@@ -1526,6 +1531,7 @@ fn resolve_revisions(
     args: &[&str],
 ) -> Result<std::result::Result<Setup, ExitCode>> {
     let mut pending = Vec::new();
+    let mut operands = super::revarg::Operands::new(repo);
     let mut counts = crate::revopt::Counts::default();
     let mut diff = super::diff_opt_parse::DiffOpts::default();
     let mut unrecognized: Option<String> = None;
@@ -1687,6 +1693,10 @@ fn resolve_revisions(
                     }
                     .unwrap_or(&full)
                     .to_string();
+                    // `handle_one_ref()` reads each through `get_reference()` (revision.c:1625-1644).
+                    if let Err(died) = operands.one_ref(&name, id, negate) {
+                        return Ok(Err(died.exit()));
+                    }
                     pending.push(Pending {
                         id,
                         name,
@@ -1697,6 +1707,9 @@ fn resolve_revisions(
             }
             if sel.head && !sel.excluded("HEAD") {
                 if let Ok(head) = repo.head_id() {
+                    if let Err(died) = operands.one_ref("HEAD", head.detach(), negate) {
+                        return Ok(Err(died.exit()));
+                    }
                     pending.push(Pending {
                         id: head.detach(),
                         name: "HEAD".into(),
@@ -1810,6 +1823,24 @@ fn resolve_revisions(
             items.truncate(i);
             break;
         }
+        // What a failed read decides is settled by the object table; an operand of
+        // sound objects is resolved below.
+        let flags = super::revarg::Flags { not: negate, cant_be_filename, committish: false };
+        let unresolved = match operands.revision_arg(a, flags) {
+            Err(died) => return Ok(Err(died.exit())),
+            Ok(super::revarg::Answer::Pended(pends)) => {
+                pending.extend(pends.into_iter().map(|pend| Pending {
+                    id: pend.id,
+                    display_ref: display_ref(repo, &pend.name),
+                    name: pend.name,
+                    uninteresting: pend.uninteresting,
+                }));
+                i += 1;
+                continue;
+            }
+            Ok(super::revarg::Answer::Unresolved) => true,
+            Ok(super::revarg::Answer::Sound) => false,
+        };
         // `handle_dotdot()`, which runs before the three-mark block below and is
         // the *whole* of the range rule: both endpoints through
         // `get_oid_with_context()`, `parse_object()` on each, and — for
@@ -1817,7 +1848,7 @@ fn resolve_revisions(
         // [`crate::objname`] rather than re-derived here, which is what brings
         // the symmetric form along: the `split_once("..")` that used to stand in
         // this spot read `<a>...<b>` as `<a>` against `.<b>` and could only fail.
-        let range = crate::objname::split_range(a).map(|r| {
+        let range = crate::objname::split_range(a).filter(|_| !unresolved).map(|r| {
             // The `warning: refname … is ambiguous.` half of those two
             // `get_oid_with_context()` calls. [`crate::objname::dotdot`] is quiet
             // by design — it is a classifier every caller asks more than once —
@@ -1863,9 +1894,19 @@ fn resolve_revisions(
                 // Each base is pended under `oid_to_hex()` rather than a name, so
                 // `repo_dwim_ref()` finds nothing for it and it never reaches the
                 // ref list — only the prerequisite walk.
-                for base in repo.merge_bases_many(a_oid, &[b_oid])? {
+                // A commit on the way that does not parse makes `handle_dotdot_1()`
+                // return -1 (revision.c:2039-2043): the operand is no revision.
+                let Some(bases) = operands.merge_bases(a_oid, b_oid) else {
+                    match from_stdin {
+                        true => crate::git_fatal!("bad revision '{a}'"),
+                        false => eprint!("{}", super::log::bad_revision_message_in(repo, a)),
+                    }
+                    return Ok(Err(ExitCode::from(128)));
+                };
+                for base in bases {
                     pending.push(Pending {
-                        id: base.detach(),
+                        id: base,
+
                         name: base.to_string(),
                         display_ref: None,
                         uninteresting: !negate,
@@ -1908,6 +1949,7 @@ fn resolve_revisions(
         // `write_bundle_refs()` write `<parent> HEAD` for `HEAD^@`: it dwims
         // `e->name`, not the object.
         let a: &str = match crate::objname::parents_only(a) {
+            _ if unresolved => a,
             // No mark, or a parent number `handle_revision_arg_1()` refused
             // before `add_parents_only()` was reached — both hand the operand on
             // exactly as typed, and a refused number then fails to resolve.
@@ -1957,9 +1999,13 @@ fn resolve_revisions(
             Some(rest) => (rest, !negate),
             None => (a, negate),
         };
-        match one_pending(repo, spec, uninteresting) {
-            Ok(p) => pending.push(p),
-            Err(_) => {
+        let resolved = match unresolved {
+            true => None,
+            false => one_pending(repo, spec, uninteresting).ok(),
+        };
+        match resolved {
+            Some(p) => pending.push(p),
+            None => {
                 // `read_revisions_from_stdin()` has its own refusal —
                 // `die("bad revision '%s'", sb.buf)` — so a line it read never
                 // reaches `setup_revisions()`' filename fallback and is named
@@ -2011,6 +2057,10 @@ fn resolve_revisions(
     // `if (revs->def && !revs->pending.nr && !got_rev_arg)`: `--default` stands in for a
     // command line that named no revision.
     if let (true, Some(def)) = (pending.is_empty(), default_rev.as_deref()) {
+        let flags = super::revarg::Flags { not: false, cant_be_filename: false, committish: false };
+        if let Err(died) = operands.revision_arg(def, flags) {
+            return Ok(Err(died.exit()));
+        }
         match one_pending(repo, def, false) {
             Ok(p) => {
                 pending.push(p);
@@ -2042,7 +2092,7 @@ fn resolve_revisions(
         }
         walk
     });
-    Ok(Ok(Setup { pending, pathspecs, walk_args, unrecognized, diff, ages: counts.ages() }))
+    Ok(Ok(Setup { pending, pathspecs, walk_args, unrecognized, diff, ages: counts.ages(), operands }))
 }
 
 /// git's `read_revisions_from_stdin()` (revision.c), the whole of it:

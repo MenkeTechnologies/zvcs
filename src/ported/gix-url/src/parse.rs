@@ -59,10 +59,23 @@ impl UrlKind {
 pub(crate) enum InputScheme {
     Url { protocol_end: usize },
     Scp { colon: usize },
+    /// `<helper>::<address>`, with the position of the first colon.
+    Helper { colon: usize },
     Local,
 }
 
 pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
+    // git's `transport_get()` looks for a remote helper's `<helper>::` ahead of anything
+    // else, so the address may well be a URL itself (transport.c:1247-1251).
+    let name = input
+        .iter()
+        .enumerate()
+        .take_while(|(at, b)| b.is_ascii_alphabetic() || (*at != 0 && (b.is_ascii_digit() || b"+-.".contains(b))))
+        .count();
+    if name != 0 && input[name..].starts_with(b"::") {
+        return InputScheme::Helper { colon: name };
+    }
+
     // TODO: url's may only contain `:/`, we should additionally check if the characters used for
     //       protocol are all valid
     if let Some(protocol_end) = input.find("://") {
@@ -97,6 +110,19 @@ pub(crate) fn find_scheme(input: &BStr) -> InputScheme {
     }
 
     InputScheme::Local
+}
+
+/// `<helper>::<address>`, whose address is the helper's own business and is kept as it is.
+pub(crate) fn helper(input: &BStr, colon: usize) -> crate::Url {
+    crate::Url {
+        serialize_alternative_form: true,
+        scheme: Scheme::Ext(input[..colon].to_str_lossy().into_owned()),
+        user: None,
+        password: None,
+        host: None,
+        port: None,
+        path: input[colon + 2..].into(),
+    }
 }
 
 pub(crate) fn url(input: &BStr, protocol_end: usize) -> Result<crate::Url, Error> {

@@ -559,7 +559,10 @@ pub fn clone(args: &[String]) -> Result<ExitCode> {
                 // `parse_list_objects_filter()` (list-objects-filter-options.c) ends on
                 // `die(_("invalid filter-spec '%s'"), arg)` — git's words at 128, not this
                 // port's at 1.
-                filter = Some(raw.parse().map_err(|e| crate::fatal::die(format!("{e}")))?);
+                filter = Some(
+                    gix::protocol::fetch::filter::Filter::from_spec_or_auto(&raw)
+                        .map_err(|e| crate::fatal::die(format!("{e}")))?,
+                );
             }
             "--no-filter" => filter = None,
             // `--also-filter-submodules`: apply the same filter to the submodules the clone recurses
@@ -1823,24 +1826,21 @@ pub fn clone(args: &[String]) -> Result<ExitCode> {
     // being created by this very clone, so only the command line can supply them.
     // Cloning a local path runs this binary's own `upload-pack` rather than
     // whatever `PATH` resolves the bare name to; see
-    // [`super::fetch::local_service_program`]. That makes the option set
-    // non-empty for every local clone, so the previous guard — which only
-    // applied connect options when the command line carried one — is gone.
+    // [`super::fetch::local_service_program`].
     let clone_upload_pack = super::fetch::local_service_program(
         Some(&url),
         upload_pack.as_deref().map(Into::into),
         "upload-pack",
     );
-    if clone_upload_pack.is_some() || address_family.is_some() {
-        prepare = prepare.with_connect_options(gix::remote::connect::Options {
-            upload_pack: clone_upload_pack.clone(),
-            address_family,
-            // `git clone` never connects for push.
-            receive_pack: None,
-            // clone records a local source absolute, so there is nothing relative to resolve.
-            current_dir: None,
-        });
-    }
+    prepare = prepare.with_connect_options(gix::remote::connect::Options {
+        open: Some(super::special_transport::open_helper),
+        upload_pack: clone_upload_pack.clone(),
+        address_family,
+        // `git clone` never connects for push.
+        receive_pack: None,
+        // clone records a local source absolute, so there is nothing relative to resolve.
+        current_dir: None,
+    });
     if !server_options.is_empty() {
         prepare = prepare.with_server_options(server_options.clone());
     }
@@ -1896,6 +1896,7 @@ pub fn clone(args: &[String]) -> Result<ExitCode> {
         let explicit_origin = origin.clone();
         let single_outcome = single_outcome.clone();
         let probe_connect = gix::remote::connect::Options {
+            open: Some(super::special_transport::open_helper),
             upload_pack: clone_upload_pack.clone(),
             address_family,
             // `git clone` never connects for push.
@@ -2281,7 +2282,8 @@ pub fn clone(args: &[String]) -> Result<ExitCode> {
             // understood the filter says nothing about it. The `--filter is ignored in local
             // clones` warning at the banner has already covered that case, and the filter was
             // never put on the wire here either (see `with_filter` above).
-            if filter.is_some() && !filter_supported && !is_local && !is_bundle {
+            // `auto` has become the filter it stands for by then, or none (fetch-pack.c:1704-1721).
+            if filter.as_ref().is_some_and(|filter| !filter.is_auto()) && !filter_supported && !is_local && !is_bundle {
                 eprintln!("warning: filtering not recognized by server, ignoring");
             }
         };
@@ -3823,7 +3825,7 @@ fn get_common_dir(gitdir: &str) -> String {
 /// `read_bundle_header_fd()` (`bundle.c`) accepts `# v2 git bundle` and `# v3 git bundle`; anything
 /// else is `error: '%s' does not look like a v2 or v3 bundle file`, which `transport_get()` prints
 /// through `is_bundle(url, 1)` before the transport is chosen.
-fn looks_like_bundle(path: &Path) -> bool {
+pub(super) fn looks_like_bundle(path: &Path) -> bool {
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };

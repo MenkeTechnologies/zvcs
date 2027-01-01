@@ -321,7 +321,15 @@ pub fn fmt_merge_msg(args: &[String]) -> Result<ExitCode> {
                     return Ok(ExitCode::from(128));
                 }
             };
-            file.read_to_end(&mut input)?;
+            if let Err(e) = file.read_to_end(&mut input) {
+                // `fopen()` refuses a directory itself (git_fopen(), compat/fopen.c).
+                let what = match e.kind() {
+                    std::io::ErrorKind::IsADirectory => format!("cannot open '{path}'"),
+                    _ => "could not read input file".to_string(),
+                };
+                eprintln!("fatal: {what}: {}", strerror(&e));
+                return Ok(ExitCode::from(128));
+            }
         }
         _ => {
             std::io::stdin().lock().read_to_end(&mut input)?;

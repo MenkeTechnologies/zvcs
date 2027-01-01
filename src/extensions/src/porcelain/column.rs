@@ -733,14 +733,17 @@ fn display_table(
         // arise from all-empty input with `--padding=0`, where git crashes.
         crate::git_fatal!("cannot lay out empty cells with --padding=0");
     }
-    let mut cols = (total_width - indent.len() as i64) / initial_width;
+    // `data->cols = (data->opts.width - strlen(data->opts.indent)) / *width` is `size_t` arithmetic
+    // stored in an `int` (column.c:47): a negative dividend is a huge one.
+    let free = (total_width as u64).wrapping_sub(indent.len() as u64);
+    let mut cols = i64::from((free / initial_width as u64) as i32);
     if cols == 0 {
         cols = 1;
     }
     let mut table = Table {
         len: &len,
         by_column: colopts & COL_LAYOUT_MASK == COL_COLUMN,
-        rows: div_round_up(nr, cols),
+        rows: div_round_up_size(nr, cols),
         cols,
         width: None,
     };
@@ -791,6 +794,12 @@ fn display_table(
         }
     }
     Ok(())
+}
+
+/// `DIV_ROUND_UP(data->list->nr, data->cols)` (column.c:51): `size_t` arithmetic, stored in an `int`.
+fn div_round_up_size(nr: i64, cols: i64) -> i64 {
+    let cols = cols as u64;
+    i64::from(((nr as u64).wrapping_add(cols).wrapping_sub(1) / cols) as i32)
 }
 
 /// git's `DIV_ROUND_UP`, including its truncation behaviour on negatives.

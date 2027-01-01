@@ -377,17 +377,15 @@ pub fn checkout_index(args: &[String]) -> Result<ExitCode> {
                 None => return die("line is badly quoted"),
             }
         } else {
-            files.iter().map(|f| BString::from(f.as_str())).collect()
+            files.iter().map(|f| BString::from(crate::rawarg::to_bytes(f).into_owned())).collect()
         };
         for raw in names {
-            let Some(name) = prefix_path(&ctx.workdir, &ctx.cwd_prefix, raw.as_bstr()) else {
-                std::io::stdout().write_all(&ctx.out)?;
-                let cwd = std::env::current_dir()?;
-                return die(&format!(
-                    "'{}' is outside repository at '{}'",
-                    raw.to_str_lossy(),
-                    cwd.display()
-                ));
+            let name = match crate::pathspec::prefix_path(&repo, raw.as_bstr()) {
+                Ok(name) => name,
+                Err(message) => {
+                    std::io::stdout().write_all(&ctx.out)?;
+                    return die(&message);
+                }
             };
             errs |= checkout_file(&mut ctx, &ents, name.as_bstr())?;
         }
@@ -515,7 +513,10 @@ fn checkout_file(ctx: &mut Ctx<'_>, ents: &[Ent], name: &BStr) -> Result<bool> {
         } else {
             "is unmerged".to_string()
         };
-        eprintln!("git checkout-index: {} {reason}", name.to_str_lossy());
+        let mut line = b"git checkout-index: ".to_vec();
+        line.extend_from_slice(name);
+        line.extend_from_slice(format!(" {reason}\n").as_bytes());
+        let _ = std::io::stderr().write_all(&line);
     }
     Ok(true)
 }
@@ -1011,33 +1012,6 @@ fn dest_path(ctx: &Ctx<'_>, path: &BString) -> PathBuf {
 /// relative to the worktree root (git runs with that as its current directory).
 fn display_path(ctx: &Ctx<'_>, path: &BString) -> String {
     format!("{}{}", ctx.opts.base_dir, path.to_str_lossy())
-}
-
-/// git's `prefix_path()`: resolve a command-line path against the repo-relative
-/// current directory. An absolute path is accepted only inside the worktree.
-/// `None` when the result escapes the repository, which git reports as fatal.
-fn prefix_path(workdir: &Path, cwd_prefix: &str, arg: &BStr) -> Option<BString> {
-    let arg = arg.to_str_lossy();
-    let joined = if arg.starts_with('/') {
-        let root = gix::path::into_bstr(workdir).to_str_lossy().into_owned();
-        let root = root.trim_end_matches('/');
-        let rest = arg.strip_prefix(root)?;
-        rest.trim_start_matches('/').to_string()
-    } else {
-        format!("{cwd_prefix}{arg}")
-    };
-
-    let mut parts: Vec<&str> = Vec::new();
-    for c in joined.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            c => parts.push(c),
-        }
-    }
-    Some(BString::from(parts.join("/")))
 }
 
 /// git's `relative_path()`: express the repo-relative `path` relative to the

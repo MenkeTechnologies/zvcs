@@ -1181,6 +1181,8 @@ fn annotate<W: Write>(
             }
         }
         raw.push(b'\n');
+        // `name_rev_line()` walks a C string, so a NUL drops the rest, the LF included.
+        raw.truncate(raw.iter().position(|&b| b == 0).unwrap_or(raw.len()));
 
         let mut counter = 0usize;
         let mut start = 0usize;

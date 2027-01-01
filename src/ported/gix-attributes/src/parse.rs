@@ -44,12 +44,17 @@ pub struct Lines<'a> {
 /// An iterator over attribute assignments in a single line.
 pub struct Iter<'a> {
     attrs: bstr::Fields<'a>,
+    /// Whether the assignments come from an attributes file, where `builtin_*` names are refused.
+    from_file: bool,
 }
 
 impl<'a> Iter<'a> {
     /// Create a new instance to parse attribute assignments from `input`.
     pub fn new(input: &'a BStr) -> Self {
-        Iter { attrs: input.fields() }
+        Iter {
+            attrs: input.fields(),
+            from_file: false,
+        }
     }
 
     fn parse_attr(&self, attr: &'a [u8]) -> Result<AssignmentRef<'a>, name::Error> {
@@ -63,8 +68,18 @@ impl<'a> Iter<'a> {
         } else {
             (attr, possibly_value.map_or(StateRef::Set, StateRef::from_bytes))
         };
-        Ok(AssignmentRef::new(check_attr(attr)?, state))
+        let name = check_attr(attr)?;
+        if self.from_file && attr_name_reserved(attr) {
+            return Err(name::Error { attribute: attr.into() });
+        }
+        Ok(AssignmentRef::new(name, state))
     }
+}
+
+/// `attr_name_reserved()` (attr.c:190-197): the names whose values git computes itself. An attributes
+/// file may not set them (attr.c:295, :359); a pathspec or `git check-attr` may ask for them.
+fn attr_name_reserved(attr: &BStr) -> bool {
+    attr.starts_with(b"builtin_")
 }
 
 fn check_attr(attr: &BStr) -> Result<NameRef<'_>, name::Error> {
@@ -168,6 +183,12 @@ fn parse_line(line: &BStr, line_number: usize, macros_ok: bool) -> Option<Result
     }
     let kind_res = match macro_name {
         Some(macro_name) => check_attr(macro_name.into())
+            .and_then(|name| {
+                if attr_name_reserved(name.as_str().into()) {
+                    return Err(name::Error { attribute: macro_name.into() });
+                }
+                Ok(name)
+            })
             .map_err(|err| Error::MacroName {
                 line_number,
                 macro_name: err.attribute,
@@ -189,7 +210,11 @@ fn parse_line(line: &BStr, line_number: usize, macros_ok: bool) -> Option<Result
         Ok(kind) => kind,
         Err(err) => return Some(Err(err)),
     };
-    Ok((kind, Iter::new(attrs), line_number)).into()
+    let attrs = Iter {
+        from_file: true,
+        ..Iter::new(attrs)
+    };
+    Ok((kind, attrs, line_number)).into()
 }
 
 const BLANKS: &[u8] = b" \t\r";

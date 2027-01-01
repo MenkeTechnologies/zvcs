@@ -183,7 +183,7 @@ pub fn check_mailmap(args: &[String]) -> Result<ExitCode> {
     let mut out = BufWriter::new(stdout.lock());
 
     for contact in &opts.contacts {
-        emit(&mut out, &map, contact.as_bytes())?;
+        emit(&mut out, &map, &crate::rawarg::to_bytes(contact))?;
     }
     // `maybe_flush_or_die(stdout, "stdout")` (builtin/check-mailmap.c:74).
     out.flush()?;

@@ -513,7 +513,16 @@ pub fn ls_tree(args: &[String]) -> Result<ExitCode> {
                 std::io::stdout().lock().write_all(&out)?;
                 Ok(code)
             }
-            Err(other) => Err(other),
+            Err(other) => match other.downcast::<UnreadableTree>() {
+                // `read_tree_at()` gives up with -1 after the error its `repo_parse_tree()` put up,
+                // and `cmd_ls_tree()` answers 1 with the earlier entries printed (tree.c:29-30).
+                Ok(UnreadableTree(msg)) => {
+                    eprintln!("error: {msg}");
+                    std::io::stdout().lock().write_all(&out)?;
+                    Ok(ExitCode::from(1))
+                }
+                Err(other) => Err(other),
+            },
         };
     }
     let stdout = std::io::stdout();
@@ -535,6 +544,18 @@ impl std::fmt::Display for BadFormat {
 }
 
 impl std::error::Error for BadFormat {}
+
+/// The `error()` of `repo_parse_tree_gently()` (tree.c:186-206) for a subtree the walk descends into.
+#[derive(Debug)]
+struct UnreadableTree(String);
+
+impl std::fmt::Display for UnreadableTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnreadableTree {}
 
 /// Apply an `OPT_CMDMODE`-style flag, rejecting a switch to a *different* mode.
 ///
@@ -606,7 +627,24 @@ fn walk(
                 write_entry(repo, out, mode, &oid, &name, opts)?;
             }
             if recurse {
-                let child = repo.find_object(oid)?.peel_to_tree()?;
+                let found = match repo.try_find_object(oid) {
+                    Ok(found) => found,
+                    Err(e) => match super::fsck::corrupt_loose_object(repo, oid) {
+                        Some(corrupt) => {
+                            for line in &corrupt.errors {
+                                eprintln!("{line}");
+                            }
+                            return Err(ObjectInfoFatal(corrupt.fatal).into());
+                        }
+                        None => return Err(e.into()),
+                    },
+                };
+                let Some(child) = found else {
+                    return Err(UnreadableTree(format!("Could not read {oid}")).into());
+                };
+                let Ok(child) = child.try_into_tree() else {
+                    return Err(UnreadableTree(format!("Object {oid} not a tree")).into());
+                };
                 let mut base = name.clone();
                 base.push(b'/');
                 walk(repo, child, &base, opts, out)?;
@@ -941,7 +979,7 @@ fn format_object_size(repo: &gix::Repository, mode: EntryMode, oid: &ObjectId) -
     }
 }
 
-/// `expand_objectsize()`'s `die()`, carried out of the walk so the lines
+/// The `die()` of `expand_objectsize()`, or of reading a corrupt subtree, carried out of the walk so the lines
 /// already written reach stdout before the `fatal:` ends the command.
 #[derive(Debug)]
 struct ObjectInfoFatal(String);

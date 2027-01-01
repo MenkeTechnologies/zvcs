@@ -26,8 +26,7 @@
 //!     against text the patch itself produced — apply.c:2650, :2969),
 //!     `--binary`/`--allow-binary-replacement` (accepted, no-op as in modern
 //!     git), `-v`/`-q` (git's `OPT__VERBOSITY` counter, so `-v -q` is silent and
-//!     `-q -v` is verbose), `--whitespace=<action>` (every action but `fix` under a
-//!     non-default `core.whitespace` — see below), `--recount`,
+//!     `-q -v` is verbose), `--whitespace=<action>`, `--recount`,
 //!     `--directory=<root>` (normalised as `strbuf_normalize_path()` does, so a root
 //!     that climbs above the worktree is a usage error before any patch is opened),
 //!     `--`, and the `--no-` form of each of git's negatable options
@@ -58,13 +57,7 @@
 //!
 //! Argument parsing covers git's whole `apply` option table, because git's own
 //! ordering makes that observable: it finishes parsing, runs its usage-level
-//! validations, *then* opens the patch files, *then* parses them. The one flag this
-//! port cannot honour (`--whitespace=fix` under a non-default `core.whitespace`) is
-//! therefore reported only once the input is known to contain at least one patch —
-//! the first moment ignoring it could change a result. Until then git has not
-//! consulted it either, so `git apply --stat missing-file` and `git apply --3way
-//! not-a-patch` report what git reports (`can't open patch` / `No valid patches in
-//! input`, exit 128) rather than a premature unsupported-flag error.
+//! validations, *then* opens the patch files, *then* parses them.
 //!
 //! `--index`/`--cached` update the index (`git apply`'s `update_index` path,
 //! served natively through the vendored `gix-index` writer, so tools on PATH — and
@@ -110,10 +103,9 @@
 //! `check_index` exactly as `check_apply_state()` does, so the result is staged;
 //! a merge that does not resolve writes `ll_merge`'s conflict markers, stages the
 //! base/ours/theirs trio, prints `U <path>`, and exits 1.
-//! `--ours`/`--theirs`/`--union` are `state->merge_variant`. Not ported inside
-//! this path: git's `direct_to_threeway`, the add/add case where a creation
-//! collides with an existing file — a creation therefore takes the direct route
-//! and reports what git reports without `--3way`.
+//! `--ours`/`--theirs`/`--union` are `state->merge_variant`. A creation that
+//! collides with an existing file takes git's `direct_to_threeway` route, merged from the
+//! empty blob or tree, and the conflicts are recorded by rerere unless `--cached`.
 //!
 //! Path validation is [`check_unsafe_path`] (apply.c:4036), decided per patch during
 //! the check and reported as `error: invalid path '<name>'` with exit 128 for the
@@ -213,21 +205,18 @@
 //! the file (apply.c:2847-2853). `Context reduced to (<a>/<b>) to apply fragment at
 //! <l>` follows it, and is printed without `-v`.
 //!
-//! `--whitespace=fix` is honoured for git's default rule set (`blank-at-eol`,
-//! `blank-at-eof`, `space-before-tab`): the trailing run goes and the spaces in front of
-//! a tab in the indent go. A repository whose `core.whitespace` asks for
-//! `indent-with-non-tab` or `tab-in-indent` keeps the refusal — those reshape the indent
-//! in ways this has not been verified against, and a guess would rewrite the user's
-//! bytes.
+//! `--whitespace=fix` is `ws_fix_copy()` (ws.c:288-) under the path's rule: added lines are
+//! corrected, context is matched with both sides corrected, and blank lines added at the end
+//! of the file are dropped.
 //!
 //! Whitespace errors are checked before anything is written, as `check_whitespace()`
-//! does: every added line goes through `ws_check()` under `core.whitespace`, and the
+//! does: every added line goes through `ws_check()` under the path's rule, and the
 //! first five offenders are reported as `<patch>:<line>: <error>.` followed by the
 //! line. `warn` (the default) then applies anyway, `nowarn` says nothing at all —
 //! `parse_fragment()` skips the check under it, so even the trailing summary is gone
 //! (apply.c:1867-1869) — and `error`/`error-all` refuse the whole patch with
-//! `error: <n> lines add whitespace errors.` and exit 128. A `whitespace` *attribute*
-//! would refine the rule per path; only the config is read.
+//! `error: <n> lines add whitespace errors.` and exit 128. The rule is
+//! `core.whitespace` refined by the path's `whitespace` attribute (`whitespace_rule()`).
 //!
 //! Three details of that carry the observable weight:
 //!
@@ -282,7 +271,7 @@
 //! all go through `error()`; exit codes are unaffected, and `fatal:` messages and
 //! usage errors are not silenced.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use gix::bstr::{BString, ByteSlice};
 use gix::hash::ObjectId;
 use gix::index::entry::{Flags, Mode as IndexMode, Stat};
@@ -292,7 +281,7 @@ use gix::merge::blob::builtin_driver::text::{
 };
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use super::{Arg, LongOpt};
@@ -437,13 +426,11 @@ pub(super) const USAGE_ALL: &str = r#"usage: git apply [<options>] [<patch>...]
 
 "#;
 
-// The reason quoted back by the one flag left that this port cannot honour.
-const R_WS: &str = "whitespace fixing is not implemented";
-
 /// How a `--whitespace`/`apply.whitespace` action classifies against the set
 /// git's `parse_whitespace_option` accepts.
+#[derive(Clone, Copy, PartialEq)]
 enum WsAction {
-    /// `nowarn`: the check runs but says nothing.
+    /// `nowarn`: added lines are not checked at all.
     Silent,
     /// `warn`: report each offending added line, then apply anyway.
     Warn,
@@ -470,9 +457,10 @@ fn classify_whitespace(v: &str) -> WsAction {
 /// Parsed command-line options for a single `apply` invocation. Only the flags
 /// this port honours get a field; the rest live in the `Unhonoured` list.
 struct Opts {
-    /// `--whitespace=<action>` / `apply.whitespace`, for the actions this port runs
-    /// itself. `fix`/`strip` never reach here — they are deferred as unsupported.
+    /// `--whitespace=<action>` / `apply.whitespace`.
     ws: WsAction,
+    /// `squelch_whitespace_errors`, which `error-all` clears.
+    squelch: usize,
     /// `state->whitespace_option || apply_default_whitespace` — whether the action
     /// above was *chosen* rather than defaulted. `set_default_whitespace_mode()`
     /// (apply.c:193-197) only reaches an unchosen one.
@@ -571,6 +559,7 @@ impl Default for Opts {
         Opts {
             // git's default is `warn`.
             ws: WsAction::Warn,
+            squelch: 5,
             ws_given: false,
             p_context: None,
             strip: 1,
@@ -814,6 +803,9 @@ fn parse_opts(
                         | WsAction::Warn
                         | WsAction::Error
                         | WsAction::Fix) => {
+                            if v == "error-all" {
+                                o.squelch = 0;
+                            }
                             o.ws = action;
                             o.ws_given = true;
                         }
@@ -1003,6 +995,9 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
         if let Some(v) = crate::config::config_get_string(Some(&repo), "apply.whitespace") {
             match classify_whitespace(&v) {
                 action @ (WsAction::Silent | WsAction::Warn | WsAction::Error | WsAction::Fix) => {
+                    if v == "error-all" {
+                        o.squelch = 0;
+                    }
                     o.ws = action;
                     o.ws_given = true;
                 }
@@ -1104,296 +1099,161 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
         }
     }
 
-    // `apply_all_patches()` (apply.c:5092-5190) hands every `<patch>` argument —
-    // standard input when there is none — to its own `apply_patch()`, which parses,
-    // checks, writes the worktree and stages into the in-core index before the next
-    // file is even opened. A negative result stops the run where it is (`goto end`),
-    // with the files already written left in place and the index never written; a
-    // positive one (a `--3way` conflict) is remembered and the run goes on. What
-    // outlives one input is this: the whitespace tally, the in-core index and its
-    // lock, and whether any input failed.
     let inputs: Vec<String> = if sources.is_empty() { vec!["-".to_string()] } else { sources.clone() };
-    // `state->whitespace_error` and `state->applied_after_fixing_ws`, summarised by
-    // `apply_all_patches()` once every input has been through `apply_patch()`
-    // (apply.c:5141-5171) — and not at all when a `goto end` skipped the tail.
-    let mut ws_errors = 0usize;
-    let mut applied_after_fixing_ws = 0usize;
-    // `errs |= res` over the inputs whose `apply_patch()` came back positive.
+    let quiet = o.quiet();
+    let mut ws = WsState {
+        action: o.ws,
+        squelch: o.squelch,
+        quiet,
+        errors: 0,
+        applied_after_fixing: 0,
+        stop_apply: false,
+    };
+    // `errs` of `apply_all_patches()`: an input that was left in conflict, though written.
     let mut errs = false;
-    // `state->repo->index` and `state->lock_file`: read and locked by the first
-    // `apply_patch()` that needs them, and held until the run ends.
+    // Repository + index + lock for the --index/--cached/--3way/--intent-to-add modes, opened by
+    // the first input that gets as far as `read_apply_cache()` and reused by the rest.
     let mut idx_repo: Option<gix::Repository> = None;
     let mut idx_index: Option<gix::index::File> = None;
     let mut _idx_lock: Option<crate::lock::RepoLock> = None;
-    // `state->update_index` as the last `apply_patch()` left it, and whether any
-    // input staged anything at all.
     let mut update_index = false;
     let mut index_touched = false;
+    // `state->repo`, for everything that does not need the index.
+    let found_repo = crate::setup::discover().ok();
 
     for input in &inputs {
-        // ---- read one patch input -----------------------------------------------
+        // `read_patch_file()` (apply.c:414-428).
         let mut buf: Vec<u8> = Vec::new();
-        let input_name = if input == "-" { "<stdin>".to_string() } else { input.clone() };
-        if input == "-" {
-            std::io::stdin().read_to_end(&mut buf)?;
+        let (input_name, read) = if input == "-" {
+            ("<stdin>".to_string(), std::io::stdin().read_to_end(&mut buf))
         } else {
-            match std::fs::read(input) {
-                Ok(b) => buf = b,
+            match std::fs::File::open(input) {
+                Ok(mut file) => (input.clone(), file.read_to_end(&mut buf)),
                 Err(e) => {
                     err(
-                        o.quiet(),
-                        &format!("error: can't open patch '{input}': {}", io_msg(&e)),
+                        quiet,
+                        &format!("error: can't open patch '{input}': {}", crate::external::strerror(&e)),
                     );
                     return Ok(ExitCode::from(128));
                 }
             }
+        };
+        if let Err(e) = read {
+            err(quiet, &format!("error: failed to read patch: {}", crate::external::strerror(&e)));
+            return Ok(ExitCode::from(128));
         }
-        // `state->patch_input_file` and a `state->linenr` that starts over per input.
+        const MAX_APPLY_SIZE: usize = 1024 * 1024 * 1023;
+        if buf.len() >= MAX_APPLY_SIZE {
+            err(quiet, "error: patch too large");
+            return Ok(ExitCode::from(128));
+        }
+
         let spans = InputSpans { spans: vec![(input_name, 0)] };
-        let mut patches = match parse_patches(
+        let (parsed, mut stop) = parse_chunks(
             &split_lines(&buf),
             o.strip,
             o.strip_explicit,
             &prefix,
             &apply_root,
             o.recount,
+            o.apply || o.check,
             &spans,
-        ) {
-            Ok(p) => p,
-            // apply.c reports a corrupt fragment through `error()` and unwinds to
-            // `git apply`'s exit 128, rather than dying with the crate's usual
-            // `zvcs: apply: …` prefix and exit 1.
-            Err(e) => {
-                let e = match e.downcast::<CorruptPatch>() {
-                    Ok(corrupt) => {
-                        err(o.quiet(), &format!("error: {corrupt}"));
-                        return Ok(ExitCode::from(128));
-                    }
-                    Err(e) => e,
-                };
-                let header = e.downcast::<HeaderError>()?;
-                err(o.quiet(), &format!("error: {header}"));
-                return Ok(ExitCode::from(128));
+        );
+        let partial = stop.as_mut().and_then(|stop| stop.partial.take());
+        let complete = parsed.len();
+        let mut patches: Vec<Patch> = Vec::with_capacity(complete);
+        // `patch->ws_rule`, per patch in `patches`.
+        let mut ws_rules: Vec<u32> = Vec::with_capacity(complete);
+        let mut rules = None;
+        for (nth, mut p) in parsed.into_iter().chain(partial).enumerate() {
+            if let Some(root) = &o.directory {
+                prefix_names(&mut p, root);
             }
-        };
-        if patches.is_empty() {
-            // `if (!list && !skipped_patch)`: with `--allow-empty` this input is simply
-            // done and the next one is read.
-            if o.allow_empty {
-                continue;
+            // `prefix_patch()` (apply.c:2203) — after `--directory`, before `-R` swaps the
+            // names and before the use_patch() filter below.
+            if !prefix.is_empty() {
+                prefix_patch(&mut p, &prefix);
             }
-            err(
-                o.quiet(),
-                "error: No valid patches in input (allow with \"--allow-empty\")",
-            );
-            return Ok(ExitCode::from(128));
-        }
-
-        if let Some(root) = &o.directory {
-            for p in &mut patches {
-                prefix_names(p, root);
-            }
-        }
-        // `prefix_patch()` (apply.c:2191), which `parse_chunk()` runs on every patch as
-        // it is parsed: a traditional diff's names were written relative to the
-        // invocation directory, so they gain the prefix. A `diff --git` patch is already
-        // root-relative and is left alone.
-        if !prefix.is_empty() {
-            for p in &mut patches {
-                prefix_patch(p, &prefix);
-            }
-        }
-        if o.reverse {
-            for p in &mut patches {
+            if o.reverse {
                 p.reverse();
             }
-        }
-
-        // `apply_patch()`'s parse loop (apply.c:4896-4930), in input order: keep only the
-        // patches whose (post-strip, post-prefix, post-reverse) name `use_patch()` admits,
-        // and say `Skipped patch '<name>'.` for every other one when verbose. An empty
-        // result is not an error — the input still held valid patches.
-        //
-        // `parse_chunk()` (apply.c:2262-2268) gives each admitted patch its `ws_rule` from
-        // `whitespace_rule()`, whose `git_check_attr()` (ws.c:90 → attr.c:1330) resolves
-        // the default attribute source before anything is checked or written — so an
-        // `--attr-source` / `GIT_ATTR_SOURCE` naming no tree-ish dies at the first admitted
-        // patch, under `--check` and `--stat` alike, and outside a repository names that
-        // instead (attr.c:1216-1226). Skipped patches before it have already been said.
-        let mut admitted: Vec<Patch> = Vec::with_capacity(patches.len());
-        for p in patches {
+            // `use_patch()`: the prefix gate, then the --include/--exclude rules. A patch it turns
+            // down has `ws_rule = 0` and is dropped.
             if !use_patch(&p, &prefix, &o.limits, o.has_include) {
-                if verbosity(&o).verbose {
+                if verbosity(&o).verbose && nth < complete {
                     eprintln!("Skipped patch '{}'.", say_patch_name(&p));
                 }
                 continue;
             }
-            if admitted.is_empty() {
-                let refusal = match crate::setup::discover() {
-                    Ok(repo) => super::pack_objects::bad_default_attr_source(&repo),
-                    Err(_) => std::env::var_os("GIT_ATTR_SOURCE")
+            if rules.is_none() {
+                // `parse_chunk()` asks `whitespace_rule()` about the first patch it admits
+                // (apply.c:2273-2280), and the first attribute lookup of the process is where a
+                // bad default attribute source dies (attr.c:1216-1226).
+                let refusal = match &found_repo {
+                    Some(repo) => super::pack_objects::bad_default_attr_source(repo),
+                    None => std::env::var_os("GIT_ATTR_SOURCE")
                         .map(|_| "cannot use --attr-source or GIT_ATTR_SOURCE without repo"),
                 };
                 if let Some(message) = refusal {
                     return Ok(die(message));
                 }
             }
-            admitted.push(p);
-        }
-        let mut patches = admitted;
-
-        // `apply_patch()` links each parsed patch onto the list it will walk, and under
-        // `-R` it *prepends* instead of appending: `if (!list || !state->apply_in_reverse)
-        // { *listp = patch; listp = &patch->next; } else { patch->next = list; list =
-        // patch; }` (apply.c:4908-4915). So a reversed run visits the patches in the
-        // opposite order to the one the input wrote them in — which is the order every
-        // per-patch diagnostic comes out in. `git apply -R --check` over a three-file
-        // patch reported `src/lib.rs`, `added.txt`, `README.md` where this printed
-        // `README.md`, `added.txt`, `src/lib.rs`.
-        if o.reverse {
-            patches.reverse();
-        }
-
-        // `patch->ws_rule` per patch, kept for `match_fragment()`'s `correct_ws_error`
-        // retry. `None` when the run is not fixing whitespace.
-        let mut fix_rules: Vec<Option<u32>> = vec![None; patches.len()];
-
-        // `check_whitespace()`: every added line is checked before anything is written,
-        // so `--whitespace=error` refuses the patch with the worktree untouched. The rule
-        // comes from `core.whitespace`; a `whitespace` attribute would refine it per path,
-        // which this pass does not read.
-        if !patches.is_empty() && !matches!(o.ws, WsAction::Invalid) {
-            let rule = crate::setup::discover()
-                .map(|repo| super::diff_color::whitespace_rule_cfg(&repo))
-                .unwrap_or(super::diff_color::WS_DEFAULT_RULE);
-            // `--whitespace=fix` reports the offending lines exactly as `warn` does, then
-            // rewrites them. Only the default rule set is reproduced byte-for-byte, so any
-            // other one keeps the honest refusal.
-            if matches!(o.ws, WsAction::Fix) && !ws_fix_supported(rule) {
-                bail!(
-                    "unsupported flag \"--whitespace=fix\": {R_WS} for a non-default \
-                     core.whitespace"
-                );
-            }
-            // `parse_fragment()` puts context lines under the check only when both hold
-            // (apply.c:1841-1842).
-            let context_ws = matches!(o.ws, WsAction::Fix) && !o.reverse;
-            let errors =
-                report_whitespace(&patches, &spans, rule, &o.ws, o.quiet(), context_ws, ws_errors);
-            if matches!(o.ws, WsAction::Fix) {
-                for (i, p) in patches.iter().enumerate() {
-                    fix_rules[i] = Some(patch_ws_rule(p, rule));
-                }
-                for p in &mut patches {
-                    let targets = ws_targets(p, rule, false);
-                    for (_, hunk_idx, _, post_idx, rule) in targets {
-                        if let Some(line) = p.hunks[hunk_idx].post.get_mut(post_idx) {
-                            if super::diff_files::ws_check(line, rule) != 0 {
-                                let (fixed_line, fixed) = ws_fix_default(line, rule);
-                                *line = fixed_line;
-                                if fixed {
-                                    applied_after_fixing_ws += 1;
-                                }
-                            }
-                        }
+            let rules = rules.get_or_insert_with(|| found_repo.as_ref().map(super::diff::WsRules::new));
+            let base = match rules {
+                Some(rules) => {
+                    let name = p.new_name.as_deref().or(p.old_name.as_deref()).unwrap_or_default();
+                    match rules.rule(name.as_bytes().as_bstr()) {
+                        Ok(rule) => rule,
+                        Err(message) => return Ok(die(&message)),
                     }
                 }
-            }
-            ws_errors += errors;
-            // `if (state->whitespace_error && ws_error_action == die_on_ws_error)
-            // state->apply = 0;` (apply.c:4942), inside `apply_patch()` and therefore
-            // *before* the check and the write. It clears `apply` and nothing else:
-            // `--check` keeps `state->check` set, so `check_patch_list()` (apply.c:4962)
-            // still runs and its refusal still wins. The summary line and the 128 come
-            // from `apply_all_patches()`'s tail (apply.c:5141-5158), which a failed
-            // check never reaches — `apply_patch()` returns -1 and apply.c:5129 jumps
-            // past it, so such a run exits 1 with the patch's own diagnostic and no
-            // whitespace verdict at all.
-            if ws_errors > 0 && matches!(o.ws, WsAction::Error) {
-                o.apply = false;
+                None => super::diff_color::WS_DEFAULT_RULE,
+            };
+            let rule = report_whitespace(&p, base, &spans, o.reverse, &mut ws);
+            if nth < complete {
+                patches.push(p);
+                ws_rules.push(rule);
             }
         }
-
-        // `apply_one_fragment()`'s `--inaccurate-eof` adjustment (apply.c:3099-3106),
-        // done once per hunk here because `patch->inaccurate_eof` never changes within a
-        // run: when both images end in a newline, take it off both. The pre-image's last
-        // line then matches a file that has no final newline (as a prefix — see
-        // [`matches_at`]), and the post-image is written without one, which is what makes
-        // the flag observable even on a patch that would otherwise apply.
-        //
-        // It runs after `-R`, because git reverses the fragments before placing them.
-        if o.inaccurate_eof {
-            for p in &mut patches {
-                for h in &mut p.hunks {
-                    let (Some(pre), Some(post)) = (h.pre.last(), h.post.last()) else {
-                        continue;
-                    };
-                    if pre.last() != Some(&b'\n') || post.last() != Some(&b'\n') {
-                        continue;
-                    }
-                    h.pre.last_mut().expect("checked above").pop();
-                    h.post.last_mut().expect("checked above").pop();
-                    // `--no-add` splices the context lines instead, and the last of them
-                    // is the same line when the hunk ends in context.
-                    if h.trailing > 0 {
-                        if let Some(ctx) = h.context.last_mut() {
-                            if ctx.last() == Some(&b'\n') {
-                                ctx.pop();
-                            }
-                        }
-                    }
-                    h.eof_fudge = true;
-                }
+        if let Some(ParseStop { error, .. }) = stop {
+            let ends_input_only = error.is::<BinaryError>();
+            if !ends_input_only && !error.is::<HeaderError>() && !error.is::<CorruptPatch>() {
+                return Err(error);
             }
-        }
-
-        // git prints its report modes in this fixed order — the scaled --stat graph,
-        // then the machine-readable --numstat records, then the --summary lines — and
-        // it prints them *last* (apply.c:4993-5000), after the check and the write.
-        // Every earlier failure reaches them through a `goto end` that skips them, so
-        // a patch that does not apply produces no report at all. Each of the three is
-        // also gated on `state->apply_verbosity > verbosity_silent` (apply.c:5007-5014),
-        // so `-q` silences the reports along with the diagnostics.
-        let reports = |patches: &[Patch]| {
-            if o.quiet() {
-                return;
-            }
-            if o.stat {
-                print!("{}", render_stat(patches));
-            }
-            if o.numstat {
-                print!("{}", render_numstat(patches, o.nul));
-            }
-            if o.summary {
-                print!("{}", render_summary(patches));
-            }
-        };
-        // apply.c:4987 — the fake ancestor is built at the end of `apply_patch()`,
-        // after any write and before the report modes, on every path that got that far.
-        let fake_ancestor = |patches: &[Patch]| -> Result<bool> {
-            match &o.fake_ancestor {
-                Some(path) => build_fake_ancestor(patches, path, o.quiet()),
-                None => Ok(true),
-            }
-        };
-        if !o.apply && !o.check {
-            if !fake_ancestor(&patches)? {
+            err(quiet, &format!("error: {error}"));
+            if !ends_input_only {
                 return Ok(ExitCode::from(128));
             }
-            reports(&patches);
-            continue;
+        }
+        if complete == 0 {
+            if o.allow_empty {
+                continue;
+            }
+            err(quiet, "error: No valid patches in input (allow with \"--allow-empty\")");
+            return Ok(ExitCode::from(128));
+        }
+        // `apply_patch()` prepends under `-R` (apply.c:4926-4927), so the later patches of the
+        // input are checked and undone first.
+        if o.reverse {
+            patches.reverse();
+            ws_rules.reverse();
         }
 
-        // ---- index substrate (only when --index/--cached) -----------------------
-        // Hold the repo lock across the whole run so the index we read pre-images from
-        // is the same one we mutate and write — no concurrent writer can slip in
-        // between, mirroring how git holds `lock_file` for the operation.
-        if (check_index || o.ita_only) && idx_repo.is_none() {
+        if o.inaccurate_eof {
+            for h in patches.iter_mut().flat_map(|p| &mut p.hunks) {
+                drop_inaccurate_eof(h);
+            }
+        }
+
+        if ws.errors > 0 && ws.action == WsAction::Error {
+            o.apply = false;
+        }
+        update_index = (check_index || o.ita_only) && o.apply;
+        if (check_index || update_index) && idx_repo.is_none() {
             let repo = crate::setup::discover()?;
             _idx_lock = Some(crate::lock::RepoLock::acquire(repo.git_dir()));
             idx_index = Some(match linked_index_file() {
-                // `read_index_from(state->repo->index, state->index_file, …)` (apply.c:4196-4200)
-                // over the scratch index `git am -3` names.
+                // `git am`'s scratch index (`state->index_file`), which may not exist yet.
                 Some(path) if path.exists() => gix::index::File::at_with_git_dir(
                     &path,
                     Some(repo.git_dir()),
@@ -1410,1071 +1270,337 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
             });
             idx_repo = Some(repo);
         }
-        // `update_index` gates the mutation itself: with `--check`/`--stat` (apply off)
-        // the pre-image still comes from the index, but nothing is written
-        // (apply.c:4945, `(check_index || ita_only) && apply`).
-        update_index = (check_index || o.ita_only) && o.apply;
 
-        // `prepare_symlink_changes()` (apply.c:3975-3987), run once over the whole
-        // patch list before any file is checked: which paths this run turns into a
-        // symlink and which paths stop being one. `path_is_beyond_symlink_1()` reads
-        // both (apply.c:3997-4004).
-        let mut kept_symlinks: HashSet<String> = HashSet::new();
-        let mut removed_symlinks: HashSet<String> = HashSet::new();
-        for p in &patches {
-            if let Some(old) = &p.old_name {
-                if is_symlink_mode(p.old_mode) && (p.is_rename || p.is_delete) {
-                    removed_symlinks.insert(old.clone());
-                }
-            }
-            if let Some(new) = &p.new_name {
-                if is_symlink_mode(p.new_mode) {
-                    kept_symlinks.insert(new.clone());
-                }
-            }
-        }
-
-        // `trust_executable_bit`, which `check_preimage()` consults when it works out
-        // the mode the pre-image actually has (apply.c:3896).
-        let trust_exec = trust_executable_bit(idx_repo.as_ref());
-        SYMLINKS_OFF.store(!has_symlinks(idx_repo.as_ref()), std::sync::atomic::Ordering::Relaxed);
-
-        // `read_old_data()` (apply.c:2401-2427) runs every pre-image it reads off disk through
-        // `convert_to_git()`, so a `clean` driver, a `working-tree-encoding`, `ident` and the
-        // `text`/`core.autocrlf` normalization all see the file the way the patch does. Without it a
-        // patch made against the normalized content misses every context line of a CRLF working copy.
-        //
-        // Discovery is best effort for the same reason the smudge side's is: `git apply` runs outside a
-        // repository, where there are no attributes and no configuration to convert by, and a command
-        // that worked there must not start failing.
-        let preimage_repo_owned = if idx_repo.is_none() {
-            crate::setup::discover().ok()
-        } else {
-            None
+        let repo = idx_repo.as_ref().or(found_repo.as_ref());
+        let checked = o.check || o.apply;
+        let symlinks = has_symlinks(repo);
+        let mut results: Vec<Option<Checked>> = Vec::with_capacity(patches.len());
+        let mut checker = Checker {
+            o: &o,
+            repo,
+            index: if check_index { idx_index.as_mut() } else { None },
+            worktree: Worktree { repo, symlinks, smudge: None },
+            trust_exec: trust_executable_bit(repo),
+            fn_table: HashMap::new(),
+            kept_symlinks: HashSet::new(),
+            removed_symlinks: HashSet::new(),
+            filters: [None, None],
+            spans: &spans,
         };
-        let preimage_repo = idx_repo
-            .as_ref()
-            .or(preimage_repo_owned.as_ref())
-            .filter(|repo| repo.workdir().is_some());
-        // One pipeline per `conv_flags` value `read_old_data()` can pass — `CONV_EOL_RENORMALIZE` and
-        // `CONV_EOL_KEEP_CRLF` (apply.c:2404-2405) — built when a patch first needs it.
-        let mut preimage_filters: [Option<super::convert_to_git::WorktreeFilter>; 2] = [None, None];
-
-        // ---- check phase: build every result in memory, touching nothing --------
-        let mut staged: HashMap<String, Option<Vec<u8>>> = HashMap::new();
-        // `previous->new_mode` for a path an earlier patch in this same run created
-        // (apply.c:3862); `staged` alone only records the bytes.
-        let mut staged_modes: HashMap<String, u32> = HashMap::new();
-        let mut ops: Vec<Op> = Vec::new();
-        let mut failed = false;
-        // `patch->conflicted_threeway`: paths whose 3-way merge left markers behind,
-        // with the stage 1/2/3 blobs `add_conflicted_stages_file()` records.
-        let mut conflicted: Vec<(String, u32, [Option<ObjectId>; 3])> = Vec::new();
-
-        for (patch_idx, p) in patches.iter().enumerate() {
-            // The name git reports progress and success against.
-            let name = p.new_name.clone().or_else(|| p.old_name.clone()).unwrap_or_default();
-            // The name git reports errors against: the pre-image path when there is
-            // one (`apply_fragments`), else the post-image path.
-            let label = p.old_name.clone().or_else(|| p.new_name.clone()).unwrap_or_default();
-
-            // `check_patch_list()` (apply.c:4172): `apply_verbosity > verbosity_normal`,
-            // which `--reject` reaches without `-v`.
-            if verbosity(&o).verbose {
-                eprintln!("Checking patch {}...", say_patch_name(p));
-            }
-
-            // A view of the index for this iteration; recomputed each time so no
-            // immutable borrow of `idx_index` is held into the mutable write phase.
-            // `-N` alone opens the index to *write* it, but git's `check_index` stays
-            // off there, so nothing on the read side may consult it.
-            let idx_view = if check_index {
-                idx_repo.as_ref().zip(idx_index.as_ref())
-            } else {
-                None
-            };
-
-            // `frag->rejected` per fragment; only `--reject` ever leaves a `false` here,
-            // because without it the first failure fails the whole patch.
-            let mut applied: Vec<bool> = Vec::new();
-            // The pre-image bytes, kept whole: a text patch works on its lines, a binary
-            // one on the bytes themselves.
-            let mut pre_bytes: Vec<u8> = Vec::new();
-            // `previous_patch()` (apply.c:3505-3520), read once for both the
-            // renamed/deleted refusal and `previous->new_mode`. A rename or a copy
-            // never consults it — "git patches do not depend on the order".
-            // `Some(None)` is `*gone`: the path is in the table but its content is
-            // gone. `Some(Some(mode))` is `previous->new_mode`.
-            let previous_entry: Option<Option<u32>> = if p.is_rename || p.is_copy {
-                None
-            } else {
-                p.old_name.as_deref().and_then(|old| match staged.get(old) {
-                    Some(Some(_)) => Some(Some(staged_modes.get(old).copied().unwrap_or(0))),
-                    Some(None) => Some(None),
-                    None => None,
-                })
-            };
-            // `check_preimage()` (apply.c:3859-3860): `*gone` is set when the path an
-            // earlier patch in this run already deleted is the one this patch wants.
-            if matches!(previous_entry, Some(None)) {
-                let old = p.old_name.as_deref().unwrap_or_default();
-                err(o.quiet(), &format!("error: path {old} has been renamed/deleted"));
-                failed = true;
-                continue;
-            }
-            let previous_mode: Option<u32> = previous_entry.flatten();
-            // `check_preimage()` (apply.c:3749-3752): with no earlier patch to read from
-            // and not `--cached`, the pre-image is `lstat()`ed first, and any failure but
-            // `ENOENT` is `error_errno()` on the spot — `-p0` on `a/a` where `a` is a file
-            // is `error: a/a: Not a directory`, not the missing-file refusal.
-            if previous_entry.is_none() && !o.cached && !p.is_new {
-                if let Some(old) = p.old_name.as_deref() {
-                    if let Err(e) = std::fs::symlink_metadata(old) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            err(o.quiet(), &format!("error: {old}: {}", crate::external::strerror(&e)));
-                            failed = true;
-                            continue;
-                        }
-                    }
+        if checked {
+            checker.prepare(&patches);
+            for (p, &rule) in patches.iter_mut().zip(&ws_rules) {
+                if verbosity(&o).verbose {
+                    eprintln!("Checking patch {}...", say_patch_name(p));
                 }
-            }
-
-            // `check_preimage()`'s `st_mode`: the mode the pre-image actually has
-            // right now, which the patch's own `old_mode` is then measured against.
-            let mut st_mode: Option<u32> = None;
-            let mut image: Vec<Vec<u8>> = if p.is_new {
-                Vec::new()
-            } else {
-                let old = p.old_name.as_deref().unwrap_or_default();
-                // `patch->crlf_in_old` (apply.c:1720): set while parsing, so it is settled for the
-                // whole patch before the first hunk is matched.
-                let keep_crlf = patch_ws_rule(p, 0) & super::diff_color::WS_CR_AT_EOL != 0;
-                let slot = &mut preimage_filters[usize::from(keep_crlf)];
-                let mut convert = |path: &str, bytes: Vec<u8>| -> Vec<u8> {
-                    let Some(repo) = preimage_repo else { return bytes };
-                    // `case S_IFLNK` returns the link target unconverted (apply.c:2407-2410).
-                    if std::fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
-                        return bytes;
-                    }
-                    let filter = match &mut *slot {
-                        Some(filter) => filter,
-                        none => {
-                            match super::convert_to_git::WorktreeFilter::for_apply_preimage(repo, keep_crlf)
-                            {
-                                Ok(filter) => none.insert(filter),
-                                // `convert_to_git()` cannot fail the command from here: `read_old_data()`
-                                // ignores its answer entirely (apply.c:2422-2423).
-                                Err(_) => return bytes,
-                            }
-                        }
-                    };
-                    let rela = std::path::Path::new(path);
-                    filter.convert(repo, rela, &bytes).unwrap_or(bytes)
-                };
-                match read_preimage(&staged, idx_view, o.cached, old, &mut convert, p.is_rename || p.is_copy) {
-                    PreRead::Found(bytes) => {
-                        // apply.c:3862 / :3884-3885 / :3892-3902, in that order: an
-                        // earlier patch's result, then the index entry under
-                        // `--cached`, then the file on disk — normalised through
-                        // `ce_mode_from_stat()`, which is `create_ce_mode()` wherever
-                        // `core.fileMode` is honoured.
-                        let ce_mode = idx_view.and_then(|(_, index)| {
-                            index.entry_by_path(old.as_bytes().as_bstr()).map(|e| e.mode.bits())
-                        });
-                        st_mode = if let Some(m) = previous_mode {
-                            Some(m)
-                        } else if o.cached {
-                            ce_mode
-                        } else {
-                            std::fs::symlink_metadata(old).ok().map(|md| {
-                                use std::os::unix::fs::MetadataExt;
-                                let raw = md.mode();
-                                if trust_exec || raw & S_IFMT != S_IFREG {
-                                    create_ce_mode(raw)
-                                } else {
-                                    ce_mode.unwrap_or_else(|| p.old_mode.unwrap_or(0))
-                                }
-                            })
-                        };
-                        pre_bytes = bytes.clone();
-                        split_lines(&bytes).into_iter().map(|l| l.to_vec()).collect()
-                    }
-                    PreRead::MissingWorktree => {
-                        err(o.quiet(), &format!("error: {old}: No such file or directory"));
-                        failed = true;
-                        continue;
-                    }
-                    PreRead::MissingIndex => {
-                        err(o.quiet(), &format!("error: {old}: does not exist in index"));
-                        failed = true;
-                        continue;
-                    }
-                    PreRead::Mismatch => {
-                        err(o.quiet(), &format!("error: {old}: does not match index"));
-                        failed = true;
-                        continue;
-                    }
-                    PreRead::CannotCheckout => {
-                        err(o.quiet(), &format!("error: cannot checkout {old}"));
-                        failed = true;
-                        continue;
-                    }
-                }
-            };
-
-            // The rest of `check_preimage()` (apply.c:3904-3914). The patch's header
-            // modes are defaults, not assertions: an absent `old mode` becomes what is
-            // there, a type change is refused outright, and a permission change is only
-            // reported. `new_mode` picking up `st_mode` is what keeps an executable
-            // file executable across a content-only patch.
-            let mut eff_old_mode = p.old_mode;
-            let mut eff_new_mode = p.new_mode;
-            if let Some(st) = st_mode {
-                let old = p.old_name.as_deref().unwrap_or_default();
-                if eff_old_mode.is_none() {
-                    eff_old_mode = Some(st);
-                }
-                let om = eff_old_mode.unwrap_or(0);
-                if (st ^ om) & S_IFMT != 0 {
-                    err(o.quiet(), &format!("error: {old}: wrong type"));
-                    failed = true;
-                    continue;
-                }
-                if st != om {
-                    err(o.quiet(), &format!("warning: {old} has type {st:o}, expected {om:o}"));
-                }
-                if eff_new_mode.is_none() && !p.is_delete {
-                    eff_new_mode = Some(st);
-                }
-            }
-
-            // `check_patch()` (apply.c): `check_preimage()` runs *first*, and only then
-            // `check_to_create()` for a path that must not already exist — a creation
-            // target, a rename destination or a copy destination. Reporting the
-            // create-block first inverted the two diagnostics for a reversed copy,
-            // where stock names the missing pre-image. git's `check_to_create` reports
-            // against the index when `--index`/`--cached`, otherwise the worktree.
-            if let Some(new) = &p.new_name {
-                if p.is_new || p.is_rename || p.is_copy {
-                    match create_block(&staged, idx_view, o.cached, new) {
-                        Some(Block::InIndex) => {
-                            err(o.quiet(), &format!("error: {new}: already exists in index"));
-                            failed = true;
-                            continue;
-                        }
-                        Some(Block::InWorktree) => {
-                            err(
-                                o.quiet(),
-                                &format!("error: {new}: already exists in working directory"),
-                            );
-                            failed = true;
-                            continue;
-                        }
-                        None => {}
-                    }
-                    // apply.c:4116-4121: a creation with no `new file mode` line is a
-                    // plain 0644 file; a rename or copy with none keeps the source's.
-                    if eff_new_mode.is_none() {
-                        eff_new_mode = Some(if p.is_new {
-                            S_IFREG | 0o644
-                        } else {
-                            eff_old_mode.unwrap_or(0)
-                        });
-                    }
-                }
-            }
-
-            // apply.c:4124-4140: with both names in hand the two modes must agree on
-            // the *type*. A patch that turns a regular file into a symlink (or the
-            // reverse) in one step is refused here — git only ever emits a type change
-            // as a deletion followed by a creation.
-            if let (Some(new), Some(old)) = (&p.new_name, &p.old_name) {
-                if eff_new_mode.is_none() {
-                    eff_new_mode = eff_old_mode;
-                }
-                let om = eff_old_mode.unwrap_or(0);
-                let nm = eff_new_mode.unwrap_or(0);
-                if (om ^ nm) & S_IFMT != 0 {
-                    let msg = if old == new {
-                        format!("error: new mode ({nm:o}) of {new} does not match old mode ({om:o})")
-                    } else {
-                        format!(
-                            "error: new mode ({nm:o}) of {new} does not match old mode ({om:o}) of {old}"
-                        )
-                    };
-                    err(o.quiet(), &msg);
-                    failed = true;
-                    continue;
-                }
-            }
-
-            // apply.c:4142 — `check_unsafe_path()`, after the pre-image and
-            // already-exists checks have had their say (so a missing out-of-tree file
-            // is still reported as missing) and before anything is applied. A refusal
-            // here is `-128`: it ends the whole run at once rather than marking this
-            // one patch failed, which is why `--reject` writes no `*.rej` for it.
-            if !o.unsafe_paths {
-                if let Some(bad) = check_unsafe_path(p) {
-                    err(o.quiet(), &format!("error: invalid path '{bad}'"));
-                    return Ok(ExitCode::from(128));
-                }
-            }
-
-            // apply.c:4154-4156. A deletion is left to `load_patch_target()`, which
-            // refuses to read through a symlink of its own accord; a result that would
-            // be *deposited* past one is stopped here, before anything is written.
-            if !p.is_delete {
-                if let Some(new) = &p.new_name {
-                    if path_is_beyond_symlink(new, &kept_symlinks, &removed_symlinks, idx_view) {
-                        err(
-                            o.quiet(),
-                            &format!("error: affected file '{new}' is beyond a symbolic link"),
-                        );
-                        failed = true;
-                        continue;
-                    }
-                }
-            }
-
-            // `apply_data()`: under `--3way` the merge is what applies the patch, and
-            // only a pre-image the object store cannot supply — or a patch that will
-            // not even apply to that pre-image — falls back to placing hunks.
-            let mut merged: Option<ThreeWay> = None;
-            if o.three_way {
-                let repo = idx_repo.as_ref().expect("--3way implies check_index");
-                match try_threeway(repo, p, &pre_bytes, &o)? {
-                    ThreeWayOutcome::Merged(tw) => {
-                        err(
-                            o.quiet(),
-                            &if tw.stages.is_some() {
-                                format!("Applied patch to '{}' with conflicts.", tw.path)
-                            } else {
-                                format!("Applied patch to '{}' cleanly.", tw.path)
-                            },
-                        );
-                        image = vec![tw.content.clone()];
-                        merged = Some(tw);
-                    }
-                    ThreeWayOutcome::Fallback(reason) => {
-                        if let Some(msg) = reason {
-                            err(o.quiet(), &format!("error: {msg}"));
-                        }
-                        err(o.quiet(), "Falling back to direct application...");
-                    }
-                }
-            }
-
-            // `apply_binary()`: the payload rebuilds the whole file, and both ends are
-            // checked against the ids the `index` line named.
-            if merged.is_some() {
-                // The merge already produced the whole post-image.
-            } else if p.binary {
-                match rebuild_binary(p, &pre_bytes, o.reverse) {
-                    // An empty post-image is no line at all, so a binary deletion leaves nothing
-                    // behind for `apply_data`'s removal check to trip over.
-                    Ok(bytes) => image = if bytes.is_empty() { Vec::new() } else { vec![bytes] },
-                    Err(msg) => {
-                        // `apply_binary()` fails `apply_data()`, so `check_patch()`
-                        // (apply.c:4158) adds its own line under git's message.
-                        err(o.quiet(), &format!("error: {msg}"));
-                        err(o.quiet(), &format!("error: {label}: patch does not apply"));
-                        failed = true;
-                        continue;
-                    }
-                }
-            } else {
-                match apply_hunks(
-                    &mut image,
-                    p,
-                    o.unidiff_zero,
-                    o.no_add,
-                    o.p_context,
-                    o.ignore_ws,
-                    fix_rules[patch_idx],
-                    o.allow_overlap,
-                    verbosity(&o),
-                    o.reject,
-                    &label,
-                ) {
-                    Ok(a) => applied = a,
-                    Err(_) => {
-                        // `apply_fragments()` returned -1, so `apply_data()` failed and
-                        // `check_patch()` (apply.c:4158) adds its own line under it.
-                        err(o.quiet(), &format!("error: {label}: patch does not apply"));
-                        failed = true;
-                        continue;
-                    }
-                }
-            }
-
-            if p.is_delete {
-                if !image.is_empty() {
-                    // Also an `apply_data()` failure (apply.c:3826), so `check_patch()`
-                    // appends its line.
-                    err(o.quiet(), "error: removal patch leaves file contents");
-                    err(o.quiet(), &format!("error: {label}: patch does not apply"));
-                    failed = true;
-                    continue;
-                }
-                let old = p.old_name.clone().unwrap_or_default();
-                staged.insert(old.clone(), None);
-                ops.push(Op {
-                    name,
-                    said: say_patch_name(p),
-                    remove: Some(old),
-                    prune_dirs: true,
-                    create: None,
-                    is_new: false,
-                    applied,
-                    rej_body: Vec::new(),
+                results.push(match checker.check_patch(p, rule, &mut ws) {
+                    Ok(result) => Some(result),
+                    Err(Refusal::Rejected) => None,
+                    Err(Refusal::Fatal) => return Ok(ExitCode::from(128)),
+                    Err(Refusal::Die(e)) => return Err(e),
                 });
-                continue;
             }
-
-            let new = p.new_name.clone().unwrap_or_default();
-            let data: Vec<u8> = image.concat();
-            // `patch->new_mode` as `check_preimage()` and `check_patch()` left it: a
-            // modification with no mode line carries the pre-image's mode, so an
-            // executable file stays executable, and a creation with none is 0644.
-            let mode = eff_new_mode.unwrap_or(S_IFREG | 0o644);
-            // A rename removes its source; a copy does not.
-            if let Some(old) = &p.old_name {
-                if old != &new && !p.is_copy {
-                    staged.insert(old.clone(), None);
-                }
-            }
-            staged.insert(new.clone(), Some(data.clone()));
-            // `add_to_fn_table()` records the whole patch, so a later `previous_patch()`
-            // reads this result's mode (apply.c:3862).
-            staged_modes.insert(new.clone(), mode);
-            if let Some(stages) = merged.and_then(|tw| tw.stages) {
-                conflicted.push((new.clone(), mode, stages));
-            }
-            // `write_out_one_reject()` writes the fragments that did not land verbatim,
-            // each newline-terminated (apply.c:4794-4796).
-            let mut rej_body: Vec<u8> = Vec::new();
-            for (idx, ok) in applied.iter().enumerate() {
-                if !*ok {
-                    let raw = &p.hunks[idx].raw;
-                    rej_body.extend_from_slice(raw);
-                    if raw.last() != Some(&b'\n') {
-                        rej_body.push(b'\n');
-                    }
-                }
-            }
-            ops.push(Op {
-                name,
-                said: say_patch_name(p),
-                remove: if p.is_copy { None } else { p.old_name.clone() },
-                prune_dirs: p.is_rename,
-                create: Some((new, mode, data)),
-                is_new: p.is_new,
-                applied,
-                rej_body,
-            });
         }
-
-        // apply.c:4968 — `check_patch_list()`'s failure ends the run only without
-        // `--reject`; with it, the patches that did check out are still written and the
-        // refused ones are simply skipped.
+        let failed = results.iter().any(Option::is_none);
+        // With `--reject` a patch that cannot be checked does not hold the others back.
         if failed && !o.reject {
             return Ok(ExitCode::from(1));
         }
-        if !o.apply {
-            if !fake_ancestor(&patches)? {
-                return Ok(ExitCode::from(128));
-            }
-            reports(&patches);
-            continue;
+        let Checker { kept_symlinks, removed_symlinks, .. } = checker;
+        if ws.stop_apply {
+            o.apply = false;
         }
 
-        // ---- write phase: nothing here may fail on a well-formed patch ----------
-        // `try_create_file()` does not write the patch result verbatim:
-        //
-        // ```c
-        // if (convert_to_working_tree(state->repo->index, path, buf, size, &nbuf, NULL)) {
-        //         size = nbuf.len;
-        //         buf  = nbuf.buf;
-        // }
-        // res = write_in_full(fd, buf, size) < 0;
-        // ```
-        //
-        // (apply.c:4524-4529.) The *worktree* copy is smudged — `core.autocrlf`, `text`/`eol`,
-        // `ident`, a smudge driver — while the blob `add_index_file()` records stays the
-        // canonical content the patch produced. Writing raw made `git -c core.autocrlf=true am`
-        // leave an LF file where stock leaves CRLF, which the next `status` calls modified and
-        // this one did not. The two arms `try_create_file()` returns from before the conversion —
-        // a gitlink and a symlink — are excluded below, exactly as they are there.
-        //
-        // The pipeline needs a repository, and `--index`/`-N` is the only reason one has been
-        // opened so far; a plain `git apply` inside a repository is smudged just the same, so it
-        // is discovered here. Outside a repository there is nothing to configure a filter from
-        // and the content is written as it stands.
-        let mut smudge_repo = None;
-        if o.apply && !o.cached && idx_repo.is_none() {
-            smudge_repo = crate::setup::discover().ok();
-        }
-        //
-        // Built without `?`: `convert_to_working_tree()` cannot fail the command in git — it
-        // answers "no conversion" and the raw bytes are written — so neither may a repository
-        // this command did not otherwise need. Without `--index` the index is opened here and
-        // nowhere else, and a `git apply` that worked before must not start failing on it.
-        let mut smudge = idx_repo.as_ref().or(smudge_repo.as_ref()).and_then(|repo| {
-            // `convert_attrs()` runs under the default `GIT_ATTR_CHECKIN` direction — apply never
-            // calls `git_attr_set_direction()` — which is the worktree's `.gitattributes` first
-            // and the index's only where there is no file (attr.c:`read_attr`).
-            repo.workdir()?;
-            let index = crate::index_open::or_empty(repo).ok()?;
-            let cache = repo
-                .attributes_only(
-                    &index,
-                    gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-                )
-                .ok()?;
-            gix::filter::Pipeline::new(repo, cache.detach()).ok()
-        });
-
-        // Index mutations are accumulated by path and replayed once at the end (git's
-        // `remove_file`/`add_index_file`); `--cached` skips every worktree touch.
-        let mut idx_remove: Vec<BString> = Vec::new();
-        let mut idx_add: Vec<(BString, ObjectId, IndexMode, Stat, Flags)> = Vec::new();
-
-        // `write_out_results()` walks the whole list twice (apply.c:4817): every removal
-        // happens in phase 0 and every creation in phase 1, so a swap-rename between two
-        // paths cannot have one side's creation clobber the other side's pre-image.
-        for op in &ops {
-            let Some(old) = &op.remove else { continue };
-            if !o.cached {
-                let _ = std::fs::remove_file(old);
-                if op.prune_dirs {
-                    prune_empty_parents(Path::new(old));
+        if o.apply {
+            // `write_out_results()` (apply.c:4823-4872): phase zero removes, phase one creates.
+            let mut idx_remove: Vec<BString> = Vec::new();
+            let mut idx_add: Vec<(BString, ObjectId, IndexMode, Stat, Flags)> = Vec::new();
+            let mut conflicted: Vec<(String, IndexMode, Stages)> = Vec::new();
+            for (p, _) in patches.iter().zip(&results).filter(|(_, result)| result.is_some()) {
+                let Some(old) = p.old_name.as_deref().filter(|_| !p.is_new && !p.is_copy) else {
+                    continue;
+                };
+                if update_index && !o.ita_only {
+                    idx_remove.push(old.into());
                 }
-            }
-            // `remove_file()` (apply.c:4431) drops the index entry only when this is
-            // a real index update; under `-N` alone the entry is deliberately left
-            // standing, so a deletion shows up as an unstaged removal.
-            if update_index && !o.ita_only {
-                idx_remove.push(old.clone().into_bytes().into());
-            }
-        }
-
-        // `create_file()` (apply.c:4683-4686) branches: a `conflicted_threeway` path goes
-        // to `add_conflicted_stages_file()` and to nothing else, so its merged content
-        // reaches the worktree and **never becomes an object**. Staging it first and
-        // replacing the entry afterwards left the marked-up text behind as a loose blob
-        // stock never writes.
-        let conflicted_stage0: HashSet<String> =
-            conflicted.iter().map(|(path, _, _)| path.clone()).collect();
-
-        // `write_out_one_reject()` returns non-zero for every patch that left a `*.rej`,
-        // which is what makes the run exit 1.
-        let mut any_reject = false;
-        for op in ops {
-            if let Some((path, mode, data)) = op.create {
                 if !o.cached {
-                    // `convert_to_working_tree()`, on the regular-file arm only: `try_create_file()`
-                    // returns from the gitlink and symlink branches above it (apply.c:4508-4517).
-                    let is_special = mode & 0o170000 == 0o120000 || mode & 0o170000 == 0o160000;
-                    // `--unsafe-paths` waives `check_unsafe_path()`, so a patch may name a
-                    // path OUTSIDE the working tree — and `convert_to_working_tree()` still
-                    // runs there, looking up attributes that cannot match a name no
-                    // `.gitattributes` can address. gix refuses such a name instead:
-                    // priming the attribute stack wants a repo-relative path and answers
-                    // `Input path "../outside/t.txt" contains relative or absolute
-                    // components`, which turned stock's silent exit 0 into `zvcs: apply:`
-                    // and exit 1 with the file never written.
-                    //
-                    // A path that escapes gets the bytes as they are, which is what the
-                    // identity conversion produces anyway.
-                    let escapes = path.starts_with('/')
-                        || path.split('/').any(|component| component == "..");
-                    let wt_data = match (&mut smudge, is_special || escapes) {
-                        (Some(pipeline), false) => {
-                            let mut converted = pipeline.convert_to_worktree(
-                                &data,
-                                gix::bstr::BStr::new(path.as_bytes()),
-                                gix::filter::plumbing::driver::apply::Delay::Forbid,
-                            )?;
-                            let mut buf = Vec::new();
-                            std::io::copy(&mut converted, &mut buf)?;
-                            drop(converted);
-                            std::borrow::Cow::Owned(buf)
-                        }
-                        _ => std::borrow::Cow::Borrowed(&data[..]),
-                    };
-                    // `create_file()`'s `error_errno()` (apply.c) unwinds to `git
-                    // apply`'s exit 128, not to the crate's `zvcs: apply: …` exit 1.
-                    if let Err(e) = create_one_file(Path::new(&path), mode, &wt_data) {
-                        err(o.quiet(), &format!("error: {e}"));
-                        return Ok(ExitCode::from(128));
-                    }
+                    let cwd = prefix.trim_end_matches('/');
+                    remove_worktree_file(old, p.old_mode.unwrap_or(0), p.is_delete || p.is_rename, cwd, quiet);
                 }
-                // `create_file()` (apply.c:4685): `check_index` stages every result,
-                // `ita_only` stages only the paths the patch creates — and a conflicted
-                // three-way result takes neither branch.
-                if update_index && (check_index || op.is_new) && !conflicted_stage0.contains(&path) {
-                    let repo = idx_repo.as_ref().expect("repo present when update_index");
-                    let (id, stat, flags) = if o.ita_only {
-                        // `set_object_name_for_intent_to_add_entry()` (read-cache.c:704):
-                        // the entry names the empty blob, and `make_empty_cache_entry`
-                        // leaves its stat zeroed so it can never look up to date.
-                        // `EXTENDED` is what makes the index writer emit the v3 entry
-                        // that carries `CE_INTENT_TO_ADD` at rest.
-                        (
-                            repo.write_blob([])?.detach(),
-                            Stat::default(),
-                            Flags::EXTENDED | Flags::INTENT_TO_ADD,
-                        )
-                    } else {
-                        // `add_index_file()` (apply.c:4479-4484): the odb's own `error()`
-                        // line, then this one, and the run ends with 128.
-                        let id = match crate::odb_write::write_object(repo, gix::object::Kind::Blob, &data) {
-                            Ok(id) => id,
-                            Err(e) => {
-                                err(o.quiet(), &format!("error: {e}"));
-                                err(
-                                    o.quiet(),
-                                    &format!("error: unable to create backing store for newly created file {path}"),
-                                );
+            }
+            if let (false, Some(index)) = (idx_remove.is_empty(), idx_index.as_mut()) {
+                let removed: HashSet<&BString> = idx_remove.iter().collect();
+                index.remove_entries(|_, path, _| removed.contains(&path.to_owned()));
+            }
+
+            // The attributes the removals leave are the ones the new files are converted by.
+            let mut worktree = Worktree { repo, symlinks, smudge: None };
+            let mut any_reject = false;
+            for (p, result) in patches.iter().zip(&results) {
+                let Some(result) = result else { continue };
+                let rejects = result.applied.iter().any(|ok| !ok);
+                if let Some(path) = p.new_name.as_deref().filter(|_| !p.is_delete) {
+                    // `create_file()` (apply.c:4684-4701).
+                    let mode = p.new_mode.filter(|&mode| mode != 0).unwrap_or(S_IFREG | 0o644);
+                    let check_view = idx_index.as_ref().filter(|_| check_index);
+                    if !o.cached {
+                        // The up-front check may not have seen a symlink an earlier patch created.
+                        let failure = if path_is_beyond_symlink(path, &kept_symlinks, &removed_symlinks, check_view) {
+                            Some(format!("affected file '{path}' is beyond a symbolic link"))
+                        } else {
+                            worktree.create_one_file(path, mode, &result.data)?.err()
+                        };
+                        if let Some(message) = failure {
+                            err(quiet, &format!("error: {message}"));
+                            return Ok(ExitCode::from(128));
+                        }
+                    }
+                    let index_mode = to_index_mode(create_ce_mode(mode));
+                    if let Some(stages) = result.stages {
+                        conflicted.push((path.to_string(), index_mode, stages));
+                    } else if check_index || (update_index && p.is_new) {
+                        let repo = idx_repo.as_ref().expect("opened above for both");
+                        let index = idx_index.as_ref().expect("opened above for both");
+                        match index_file(repo, index, &idx_add, path, mode, &result.data, &o)? {
+                            Ok((id, stat, flags)) => idx_add.push((path.into(), id, index_mode, stat, flags)),
+                            Err(messages) => {
+                                for message in messages {
+                                    err(quiet, &format!("error: {message}"));
+                                }
                                 return Ok(ExitCode::from(128));
                             }
-                        };
-                        // For `--index` the entry's stat comes from the file just written
-                        // (git's `fill_stat_cache_info`); `--cached` writes no file, so the
-                        // stat is zeroed, exactly as `make_empty_cache_entry` leaves it.
-                        let (stat, flags) = if o.cached {
-                            (Stat::default(), Flags::empty())
-                        } else {
-                            let md = gix::index::fs::Metadata::from_path_no_follow(Path::new(&path))?;
-                            (Stat::from_fs(&md)?, crate::default_config::stat_cache_flags())
-                        };
-                        (id, stat, flags)
-                    };
-                    // `add_index_file()` (apply.c:4488) writes the blob *first* and
-                    // only then calls `add_index_entry()`, so a refusal below still
-                    // leaves the object in the store — which is what stock does.
-                    //
-                    // `add_index_entry_with_check()` (read-cache.c:1287) checks the
-                    // name on the way in, and `add_index_file()` adds its own line
-                    // under it. `--unsafe-paths` waived the earlier gate but not this
-                    // one, so `-N` on a patch that writes outside the tree ends here —
-                    // with the file already written, as in git.
-                    if !verify_path(&path, mode) {
-                        err(o.quiet(), &format!("error: invalid path '{path}'"));
-                        err(o.quiet(), &format!("error: unable to add cache entry for {path}"));
-                        return Ok(ExitCode::from(128));
+                        }
                     }
-                    // `has_dir_name()` (read-cache.c): `add_index_entry()` is called
-                    // without `ADD_CACHE_OK_TO_REPLACE`, so a file entry whose name is
-                    // an existing entry's *directory* prefix is refused rather than
-                    // taking its place.
-                    let dir_prefix = format!("{path}/");
-                    let clashes = idx_index.as_ref().is_some_and(|index| {
-                        index
-                            .entries()
-                            .iter()
-                            .any(|e| e.path(index).starts_with(dir_prefix.as_bytes()))
-                    }) || idx_add.iter().any(|(p, ..): &(gix::bstr::BString, _, _, _, _)| {
-                        p.starts_with(dir_prefix.as_bytes())
-                    });
-                    if clashes {
-                        err(
-                            o.quiet(),
-                            &format!("error: '{path}' appears as both a file and as a directory"),
-                        );
-                        err(o.quiet(), &format!("error: unable to add cache entry for {path}"));
-                        return Ok(ExitCode::from(128));
-                    }
-                    idx_add.push((
-                        path.clone().into_bytes().into(),
-                        id,
-                        to_index_mode(mode),
-                        stat,
-                        flags,
-                    ));
+                }
+                if rejects {
+                    any_reject = true;
+                    write_out_one_reject(p, &result.applied, quiet);
+                } else if verbosity(&o).verbose {
+                    eprintln!("Applied patch {} cleanly.", say_patch_name(p));
                 }
             }
-            // `write_out_one_reject()` (apply.c:4716), which runs for every patch in
-            // phase 1 — that is where `Applied patch <name> cleanly.` comes from, both
-            // with and without `--reject`.
-            let nrej = op.applied.iter().filter(|a| !**a).count();
-            if nrej == 0 {
-                if verbosity(&o).verbose {
-                    eprintln!("Applied patch {} cleanly.", op.said);
+
+            // With `--reject`, anything rejected rolls the index back: `apply_patch()` answers -1
+            // and `apply_all_patches()` leaves without `write_locked_index()` (apply.c:4994-4998).
+            if failed || any_reject {
+                return Ok(ExitCode::from(1));
+            }
+            if update_index && !(idx_add.is_empty() && idx_remove.is_empty() && conflicted.is_empty()) {
+                let index = idx_index.as_mut().expect("index present when update_index");
+                // A path two patches wrote has one entry, the last one's.
+                idx_add.reverse();
+                let mut seen: HashSet<BString> = HashSet::new();
+                idx_add.retain(|(path, ..)| seen.insert(path.clone()));
+                let touched: HashSet<BString> = idx_remove
+                    .into_iter()
+                    .chain(idx_add.iter().map(|(path, ..)| path.clone()))
+                    .chain(conflicted.iter().map(|(path, ..)| path.as_str().into()))
+                    .collect();
+                index.remove_entries(|_, path, _| touched.contains(&path.to_owned()));
+                for (path, id, mode, stat, flags) in &idx_add {
+                    index.dangerously_push_entry(*stat, *id, *flags, *mode, path.as_ref());
                 }
+                // `add_conflicted_stages_file()` (apply.c:4652-4682).
+                for (path, mode, stages) in &conflicted {
+                    use gix::index::entry::Stage;
+                    for (stage, id) in [Stage::Base, Stage::Ours, Stage::Theirs].into_iter().zip(stages) {
+                        let Some(id) = id else { continue };
+                        let flags = Flags::from_stage(stage);
+                        index.dangerously_push_entry(Stat::default(), *id, flags, *mode, path.as_bytes().as_bstr());
+                    }
+                }
+                index.sort_entries();
+                // `add_index_entry()`/`remove_file_from_index()` invalidate the cache-tree along each
+                // path they touch and keep the rest of it.
+                for path in &touched {
+                    index.invalidate_path_in_tree(path.as_ref());
+                    // `write_out_one_result()` removes the old entry in phase zero and adds a new
+                    // one in phase one (apply.c:4718-4725), so none keeps its shared position.
+                    index.unshare_path(path.as_ref());
+                }
+                index_touched = true;
+            }
+            if !conflicted.is_empty() {
+                let mut names: Vec<&str> = conflicted.iter().map(|(path, ..)| path.as_str()).collect();
+                names.sort_unstable();
+                for name in names {
+                    err(quiet, &format!("U {name}"));
+                }
+                // "rerere relies on the partially merged result being in the working tree with
+                // conflict markers, but that isn't written with --cached." It finds the conflicts
+                // in the index, which git still has in memory.
+                if !o.cached {
+                    let repo = idx_repo.as_ref().expect("--3way opened it");
+                    write_index(repo, idx_index.as_mut().expect("--3way opened it"))?;
+                    super::rerere::repo_rerere(repo, None)?;
+                }
+                errs = true;
                 continue;
             }
-            any_reject = true;
-            // "Say this even without --verbose".
-            err(
-                o.quiet(),
-                &format!(
-                    "Applying patch {} with {nrej} {}...",
-                    op.said,
-                    if nrej == 1 { "reject" } else { "rejects" }
-                ),
-            );
-            for (idx, ok) in op.applied.iter().enumerate() {
-                err(
-                    o.quiet(),
-                    &if *ok {
-                        format!("Hunk #{} applied cleanly.", idx + 1)
-                    } else {
-                        format!("Rejected hunk #{}.", idx + 1)
-                    },
-                );
-            }
-            // git names both sides of the banner with `patch->new_name` (apply.c:4782).
-            let rej = format!("{}.rej", op.name);
-            std::fs::write(
-                &rej,
-                [
-                    format!("diff a/{0} b/{0}\t(rejected hunks)\n", op.name).as_bytes(),
-                    &op.rej_body,
-                ]
-                .concat(),
-            )?;
         }
 
-        // An update that would touch nothing is skipped outright: git's
-        // `write_locked_index` rewrites the same bytes in that case, while rebuilding
-        // it here would drop the cached-tree extension for no reason. This is what
-        // `-N` on a patch that creates nothing hits.
-        // `apply_all_patches()` writes the index only when `apply_patch()` came back
-        // non-negative (apply.c:5129, :5173), and `--reject` turns any rejected hunk —
-        // or any patch the check refused — into `-1`. So a `--reject` run that rejected
-        // anything rolls the whole index update back, including the paths that did
-        // apply cleanly. Everything already written to the worktree stays.
-        let roll_back_index = o.reject && (failed || any_reject);
-        if update_index
-            && !roll_back_index
-            && !(idx_add.is_empty() && idx_remove.is_empty() && conflicted.is_empty())
-        {
-            let index = idx_index.as_mut().expect("index present when update_index");
-            // If two patches in one input touched the same path, keep only the last
-            // add for it — git's `add_index_entry` replaces in place, so the final
-            // state wins. Reverse, keep first-seen (= original last), let the later
-            // `sort_entries` re-order.
-            idx_add.reverse();
-            let mut seen: HashSet<BString> = HashSet::new();
-            idx_add.retain(|(p, _, _, _, _)| seen.insert(p.clone()));
-            // Every touched path is dropped (any prior stage) before its fresh stage-0
-            // entry is pushed; a pure deletion contributes only a removal.
-            // `add_conflicted_stages_file()` opens with
-            // `remove_file_from_index(state->repo->index, patch->new_name)`
-            // (apply.c:4655), so a conflicted path's stage-0 entry goes even though it
-            // contributes no `idx_add` row of its own.
-            let drop_set: HashSet<BString> = idx_remove
-                .iter()
-                .cloned()
-                .chain(idx_add.iter().map(|(p, _, _, _, _)| p.clone()))
-                .chain(
-                    conflicted
-                        .iter()
-                        .map(|(p, _, _)| BString::from(p.clone().into_bytes())),
-                )
-                .collect();
-            index.remove_entries(|_, path, _| drop_set.contains(&path.to_owned()));
-            // `add_conflicted_stages_file()` replaces a conflicted path's stage-0
-            // entry with the base/ours/theirs trio, so the path reads as unmerged.
-            let conflicted_paths: HashSet<BString> = conflicted
-                .iter()
-                .map(|(p, _, _)| BString::from(p.clone().into_bytes()))
-                .collect();
-            for (path, id, mode, stat, flags) in &idx_add {
-                if conflicted_paths.contains(path) {
-                    continue;
-                }
-                index.dangerously_push_entry(*stat, *id, *flags, *mode, path.as_ref());
+        if let Some(path) = &o.fake_ancestor {
+            if !build_fake_ancestor(&patches, path, o.reverse, quiet)? {
+                return Ok(ExitCode::from(128));
             }
-            for (path, mode, stages) in &conflicted {
-                let path = BString::from(path.clone().into_bytes());
-                for (n, id) in stages.iter().enumerate() {
-                    let Some(id) = id else { continue };
-                    index.dangerously_push_entry(
-                        Stat::default(),
-                        *id,
-                        Flags::from_stage(match n {
-                            0 => gix::index::entry::Stage::Base,
-                            1 => gix::index::entry::Stage::Ours,
-                            _ => gix::index::entry::Stage::Theirs,
-                        }),
-                        to_index_mode(*mode),
-                        path.as_ref(),
-                    );
-                }
+        }
+        if !quiet {
+            if o.stat {
+                print!("{}", render_stat(&patches));
             }
-            index.sort_entries();
-            // `git apply` is **not** an `unpack_trees()` verb, and repairing here wrote a fully
-            // valid cache-tree where git leaves a partly invalidated one — 38 bytes longer than
-            // stock's on `--index`, `--cached` and `--3way` alike.
-            //
-            // `apply_patch()` stages one entry at a time: `add_index_file()` ends in
-            // `add_index_entry(state->repo->index, ce, ADD_CACHE_OK_TO_ADD)` (apply.c:4499),
-            // `remove_file()` in `remove_file_from_index(state->repo->index, patch->old_name)`
-            // (apply.c:4445), and a conflicted `--3way` path goes through both
-            // (`add_conflicted_stages_file()`, apply.c:4664-4674). Each of those invalidates the
-            // path it touches and every directory above it — `cache_tree_invalidate_path()` from
-            // `add_index_entry_with_check()` (read-cache.c:1273-1274) and from
-            // `remove_file_from_index()` (read-cache.c:627-637). `apply_all_patches()` then
-            // finishes with a plain `write_locked_index()` (apply.c:5188) and repairs nothing.
-            //
-            // So the shape is the one every entry-mutating verb leaves: the root and the patched
-            // directories marked `-1`, and a directory no hunk reached still naming its tree.
-            // `drop_set` is exactly the set of paths that went through one of those two calls.
-            for path in &drop_set {
-                index.invalidate_path_in_tree(path.as_ref());
-                // `write_out_one_result()` removes the old entry in phase zero and adds a new
-                // one in phase one (apply.c:4718-4725), so none keeps its shared position.
-                index.unshare_path(path.as_ref());
+            if o.numstat {
+                print!("{}", render_numstat(&patches, o.nul));
             }
-            index_touched = true;
-        }
-
-        // `write_out_results()`: the conflicted paths are named once every write is
-        // done, in sorted order. That is `apply_patch()`'s positive result: this input
-        // skips its reports, the run goes on, and it ends in exit 1 with the index —
-        // conflict stages and all — still written.
-        if !conflicted.is_empty() {
-            let mut names: Vec<&str> = conflicted.iter().map(|(p, _, _)| p.as_str()).collect();
-            names.sort_unstable();
-            for name in names {
-                err(o.quiet(), &format!("U {name}"));
+            if o.summary {
+                print!("{}", render_summary(&patches, checked));
             }
-            errs = true;
-            continue;
         }
-
-        // `write_out_results()` returning non-zero is a `goto end` in `apply_patch()`,
-        // so a run that rejected anything prints no report and exits 1.
-        if failed || any_reject {
-            return Ok(ExitCode::from(1));
-        }
-
-        if !fake_ancestor(&patches)? {
-            return Ok(ExitCode::from(128));
-        }
-        reports(&patches);
     }
 
-    // `apply_all_patches()`'s tail (apply.c:5141-5181): the whitespace summary, the
-    // 128 `--whitespace=error` turns it into — before the index is written — then
-    // `write_locked_index()`, and `!!errs`. Only a run whose every `apply_patch()`
-    // returned zero or one reaches it; a negative one jumped past all of it above.
-    ws_summary(ws_errors, &o.ws, o.apply, applied_after_fixing_ws, o.quiet());
-    if ws_errors > 0 && matches!(o.ws, WsAction::Error) {
+    ws_summary(&ws, o.apply);
+    if ws.errors > 0 && ws.action == WsAction::Error {
         return Ok(ExitCode::from(128));
     }
     if update_index && index_touched {
         let repo = idx_repo.as_ref().expect("repo present when update_index");
-        let index = idx_index.as_mut().expect("index present when update_index");
-        super::write_tree::prepare_offset_table(repo, index);
-        // `write_locked_index()` (apply.c:5174) is `do_write_index()` like every other
-        // writer, racy-clean smudge included (read-cache.c:2902-2903).
-        crate::index_racy::write_with(repo, index, crate::config::index_write_options(repo))?;
+        write_index(repo, idx_index.as_mut().expect("index present when update_index"))?;
     }
     Ok(if errs { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
-/// The outcome of `try_threeway()`: either the merge produced the post-image, or
-/// the caller must fall back to placing the patch's hunks directly.
-enum ThreeWayOutcome {
-    Merged(ThreeWay),
-    /// `try_threeway()` returned `< 0`. The payload is the `error()` git printed
-    /// on the way out, when it printed one.
-    Fallback(Option<String>),
+/// `write_locked_index()`, which smudges the racily clean entries first and honours the configured
+/// index format.
+fn write_index(repo: &gix::Repository, index: &mut gix::index::File) -> Result<()> {
+    super::write_tree::prepare_offset_table(repo, index);
+    crate::index_racy::write_with(repo, index, crate::config::index_write_options(repo))?;
+    Ok(())
 }
 
-/// A completed 3-way merge.
-struct ThreeWay {
-    /// `patch->new_name`, the path git names in its report.
-    path: String,
-    /// The merged post-image.
-    content: Vec<u8>,
-    /// `patch->threeway_stage`, set only when the merge did not resolve: the
-    /// pre-image (absent for a creation), ours, and theirs.
-    stages: Option<[Option<ObjectId>; 3]>,
-}
-
-/// Port of `try_threeway()` (apply.c): rebuild the post-image the patch was
-/// written to produce, then merge it into the current contents using the blob the
-/// patch names as the common ancestor.
-///
-/// `ours` is the pre-image the caller already read — git's `load_preimage()`
-/// result, which is the index blob under `check_index` and the worktree file
-/// otherwise.
-fn try_threeway(
-    repo: &gix::Repository,
-    p: &Patch,
-    ours: &[u8],
-    o: &Opts,
-) -> Result<ThreeWayOutcome> {
-    // "No point falling back to 3-way merge in these cases". A creation is on
-    // the list too: git only merges one through `direct_to_threeway`, the
-    // add/add path this port does not build.
-    let gitlink = |m: Option<u32>| m.is_some_and(|m| m & 0o170000 == 0o160000);
-    if p.is_delete
-        || p.is_new
-        || gitlink(p.old_mode)
-        || gitlink(p.new_mode)
-        || (p.is_rename && p.added == 0 && p.deleted == 0)
-    {
-        return Ok(ThreeWayOutcome::Fallback(None));
+/// `--inaccurate-eof` (apply.c:3111-3118): the last newline of both images goes, when both have one.
+fn drop_inaccurate_eof(h: &mut Hunk) {
+    let (Some(pre), Some(post)) = (h.pre.last_mut(), h.post.last_mut()) else {
+        return;
+    };
+    if pre.last() != Some(&b'\n') || post.last() != Some(&b'\n') {
+        return;
     }
+    pre.pop();
+    post.pop();
+    // With trailing context the two last lines are the same context line, which `--no-add`
+    // replaces the preimage with.
+    if h.trailing > 0 {
+        drop_newline(h.context.last_mut());
+    }
+    h.eof_fudge = true;
+}
 
-    let path = p
-        .new_name
-        .clone()
-        .or_else(|| p.old_name.clone())
-        .unwrap_or_default();
-    let missing_blob =
-        || Ok(ThreeWayOutcome::Fallback(Some(
-            "repository lacks the necessary blob to perform 3-way merge.".to_string(),
-        )));
-
-    // "Preimage the patch was prepared for": the `index <old>..` id, read as a blob.
-    let Some(pre_hex) = p.preimage_id(o.reverse) else {
-        return missing_blob();
-    };
-    let Ok(pre_id) = repo.rev_parse_single(pre_hex.as_bytes().as_bstr()) else {
-        return missing_blob();
-    };
-    let Some(pre_bytes) = repo
-        .find_object(pre_id)
-        .ok()
-        .and_then(|obj| obj.try_into_blob().ok())
-        .map(|blob| blob.data.clone())
-    else {
-        return missing_blob();
-    };
-    let pre_id = pre_id.detach();
-
-    // "Apply the patch to get the post image" — against that pre-image, not
-    // against what is on disk. `apply_fragments()` (apply.c) dispatches to
-    // `apply_binary()` first for a binary patch, so `--3way` rebuilds a binary
-    // post-image here exactly as the direct path would.
-    if p.binary {
-        let post_bytes = match rebuild_binary(p, &pre_bytes, o.reverse) {
-            Ok(bytes) => bytes,
-            // `apply_binary()` reports with `error()` before `try_threeway()`
-            // returns -1, so the direct attempt that follows repeats the line.
-            Err(msg) => {
-                err(o.quiet(), &format!("error: {msg}"));
-                return Ok(ThreeWayOutcome::Fallback(None));
+/// `add_index_file()` (apply.c:4456-4505) up to the entry itself: its id, stat data and flags, or
+/// what it is refused for. `added` are the entries this input has queued for `index` so far.
+#[allow(clippy::type_complexity)]
+fn index_file(
+    repo: &gix::Repository,
+    index: &gix::index::File,
+    added: &[(BString, ObjectId, IndexMode, Stat, Flags)],
+    path: &str,
+    mode: u32,
+    data: &[u8],
+    o: &Opts,
+) -> Result<std::result::Result<(ObjectId, Stat, Flags), Vec<String>>> {
+    let entry = if o.ita_only {
+        // `set_object_name_for_intent_to_add_entry()`: the empty blob.
+        let id = repo.write_blob([])?.detach();
+        (id, Stat::default(), Flags::EXTENDED | Flags::INTENT_TO_ADD)
+    } else if mode & S_IFMT == S_IFGITLINK {
+        let id = data
+            .strip_prefix(b"Subproject commit ")
+            .and_then(|rest| ObjectId::from_hex(rest.get(..repo.object_hash().len_in_hex())?).ok());
+        match id {
+            Some(id) => (id, Stat::default(), Flags::empty()),
+            None => return Ok(Err(vec![format!("corrupt patch for submodule {path}")])),
+        }
+    } else {
+        // With `--cached` there is no worktree file to take the stat from.
+        let (stat, flags) = if o.cached {
+            (Stat::default(), Flags::empty())
+        } else {
+            if let Err(e) = std::fs::symlink_metadata(path) {
+                let why = crate::external::strerror(&e);
+                return Ok(Err(vec![format!("unable to stat newly created file '{path}': {why}")]));
             }
+            let meta = gix::index::fs::Metadata::from_path_no_follow(Path::new(path))?;
+            (Stat::from_fs(&meta)?, crate::default_config::stat_cache_flags())
         };
-        return finish_threeway(repo, path, pre_id, post_bytes, ours, o);
-    }
-    let mut post: Vec<Vec<u8>> = split_lines(&pre_bytes)
-        .into_iter()
-        .map(<[u8]>::to_vec)
-        .collect();
-    if apply_hunks(
-        &mut post,
-        p,
-        o.unidiff_zero,
-        o.no_add,
-        o.p_context,
-        o.ignore_ws,
-        // `try_threeway()` rebuilds the patch's own post-image against the blob the
-        // patch names, where no whitespace correction is in play.
-        None,
-        o.allow_overlap,
-        verbosity(o),
-        // `try_threeway()` builds the patch's own post-image, which either applies
-        // to the blob it was made against or does not; `--reject` has no say here.
-        false,
-        p.old_name.as_deref().or(p.new_name.as_deref()).unwrap_or_default(),
-    )
-    .is_err()
-    {
-        return Ok(ThreeWayOutcome::Fallback(None));
-    }
-    let post_bytes: Vec<u8> = post.concat();
-    finish_threeway(repo, path, pre_id, post_bytes, ours, o)
+        match crate::odb_write::write_object(repo, gix::object::Kind::Blob, data) {
+            Ok(id) => (id, stat, flags),
+            Err(e) => {
+                return Ok(Err(vec![
+                    e.to_string(),
+                    format!("unable to create backing store for newly created file {path}"),
+                ]))
+            }
+        }
+    };
+    // `add_index_entry(…, ADD_CACHE_OK_TO_ADD)`, which does not replace (read-cache.c:1198-1226).
+    let refused = if !verify_path(path, mode) {
+        format!("invalid path '{path}'")
+    } else if clashes(index, added, path) {
+        format!("'{path}' appears as both a file and as a directory")
+    } else {
+        return Ok(Ok(entry));
+    };
+    Ok(Err(vec![refused, format!("unable to add cache entry for {path}")]))
 }
 
-/// The half of `try_threeway()` (apply.c:3753-3800) that runs once the patch's own
-/// post-image is in hand: write the three blobs, merge, and report.
-fn finish_threeway(
-    repo: &gix::Repository,
-    path: String,
-    pre_id: ObjectId,
-    post_bytes: Vec<u8>,
-    ours: &[u8],
-    o: &Opts,
-) -> Result<ThreeWayOutcome> {
-    // `odb_write_object()` for theirs and ours (apply.c:3749-3751, :3764-3765):
-    // the return value is ignored, so a failed write prints its `error()` and the
-    // computed id is used regardless — and read back below, where it dies.
-    let write_keep_id = |data: &[u8]| {
-        crate::odb_write::write_object(repo, gix::object::Kind::Blob, data).unwrap_or_else(|e| {
-            err(o.quiet(), &format!("error: {e}"));
-            e.id
-        })
-    };
-    let post_id = write_keep_id(&post_bytes);
-    let our_id = write_keep_id(ours);
+/// `check_file_directory_conflict()` against the index and the entries about to join it.
+fn clashes(index: &gix::index::File, added: &[(BString, ObjectId, IndexMode, Stat, Flags)], path: &str) -> bool {
+    let below = |dir: &[u8], name: &[u8]| name.starts_with(dir) && name.get(dir.len()) == Some(&b'/');
+    let bytes = path.as_bytes();
+    let stage = gix::index::entry::Stage::Unconflicted;
+    !super::update_index::file_directory_conflicts(index, bytes.as_bstr(), stage).is_empty()
+        || added.iter().any(|(name, ..)| below(bytes, name) || below(name, bytes))
+}
 
-    // `three_way_merge()`'s trivial resolutions, which never reach the merge
-    // driver: one side did not move, so `resolve_to()` (apply.c:3612-3626) reads
-    // the other side back out of the object database.
+/// `three_way_merge()` (apply.c:3640-3682): the merged contents, and whether they merged cleanly.
+fn three_way_merge(
+    repo: &gix::Repository,
+    path: &str,
+    pre_id: ObjectId,
+    our_id: ObjectId,
+    post_id: ObjectId,
+    o: &Opts,
+) -> std::result::Result<(Vec<u8>, bool), Refusal> {
+    // "resolve trivial cases first"
     if pre_id == our_id {
-        return Ok(ThreeWayOutcome::Merged(ThreeWay {
-            path,
-            content: read_blob_or_die(repo, post_id)?,
-            stages: None,
-        }));
+        return Ok((read_blob_or_die(repo, post_id)?, true));
     }
     if pre_id == post_id || our_id == post_id {
-        return Ok(ThreeWayOutcome::Merged(ThreeWay {
-            path,
-            content: read_blob_or_die(repo, our_id)?,
-            stages: None,
-        }));
+        return Ok((read_blob_or_die(repo, our_id)?, true));
     }
 
-    // `read_mmblob()` for base, ours and theirs, in that order (apply.c:3645-3647):
-    // the merge reads its inputs from the object database, not from memory.
+    // `read_mmblob()` of the three, so the files are merged as the object database holds them.
     let base_bytes = read_blob_or_die(repo, pre_id)?;
     let our_bytes = read_blob_or_die(repo, our_id)?;
     let their_bytes = read_blob_or_die(repo, post_id)?;
 
-    // `ll_xdl_merge()` (merge-ll.c:117-129): a NUL in the first 8000 bytes of any
-    // of the three inputs — or an input over `MAX_XDIFF_SIZE` — never reaches xdiff
-    // at all. `ll_binary_merge()` (merge-ll.c:58-101) takes one whole side instead:
-    // "theirs" under `--theirs`, "ours" otherwise, and only the two explicit
-    // one-side variants call the result clean. `--union` is not one of its cases,
-    // so it falls through the `default` arm and conflicts like a plain run.
+    // `ll_binary_merge()` (merge-ll.c:50-84): one side wins outright under `--ours` or `--theirs`,
+    // and anything else is a conflict that keeps ours.
     if [&base_bytes, &our_bytes, &their_bytes].iter().any(|b| buffer_is_binary(b)) {
-        let (content, clean) = match o.merge_variant {
+        return Ok(match o.merge_variant {
             Some(MergeVariant::Ours) => (our_bytes, true),
             Some(MergeVariant::Theirs) => (their_bytes, true),
             _ => {
-                // `three_way_merge()` (apply.c:3656-3658) turns
-                // `LL_MERGE_BINARY_CONFLICT` into this, ahead of try_threeway's own
-                // "with conflicts" line. The two names are literals there.
                 err(
                     o.quiet(),
                     &format!("warning: Cannot merge binary files: {path} (ours vs. theirs)"),
                 );
                 (our_bytes, false)
             }
-        };
-        return Ok(ThreeWayOutcome::Merged(ThreeWay {
-            path,
-            content,
-            stages: (!clean).then_some([Some(pre_id), Some(our_id), Some(post_id)]),
-        }));
+        });
     }
 
-    // `ll_merge()` with `LL_MERGE_OPTIONS_INIT`: `XDL_MERGE_ZEALOUS`, the
-    // configured conflict style, and git's fixed base/ours/theirs labels.
-    let style = match super::merge_file::conflict_style_config(Some(repo)) {
-        Ok(s) => s,
-        Err(code) => return Ok(ThreeWayOutcome::Fallback(Some(format!(
-            "merge.conflictStyle is unusable (exit {code:?})"
-        )))),
+    let Ok(style) = super::merge_file::conflict_style_config(Some(repo)) else {
+        err(o.quiet(), "Failed to perform three-way merge...");
+        return Err(Refusal::Rejected);
     };
     let conflict = match o.merge_variant {
         Some(MergeVariant::Ours) => MergeConflict::ResolveWithOurs,
@@ -2508,12 +1634,7 @@ fn finish_threeway(
             marker_size: Some(7),
         },
     );
-
-    Ok(ThreeWayOutcome::Merged(ThreeWay {
-        path,
-        content,
-        stages: (conflicts > 0).then_some([Some(pre_id), Some(our_id), Some(post_id)]),
-    }))
+    Ok((content, conflicts == 0))
 }
 
 /// `resolve_to()` / `read_mmblob()` (apply.c:3620-3622, xdiff-interface.c:191-193):
@@ -2522,184 +1643,6 @@ fn read_blob_or_die(repo: &gix::Repository, id: ObjectId) -> Result<Vec<u8>> {
     match repo.find_object(id).ok().filter(|obj| obj.kind == gix::object::Kind::Blob) {
         Some(obj) => Ok(obj.detach().data),
         None => Err(crate::fatal::Fatal(format!("unable to read blob object {id}")).into()),
-    }
-}
-
-/// Whether a creation/rename target is already taken, and where. git's
-/// `check_to_create`: under `--index`/`--cached` the index is consulted first, then
-/// (unless `--cached`) the worktree; without index mode only the worktree.
-enum Block {
-    InIndex,
-    InWorktree,
-}
-
-fn create_block(
-    staged: &HashMap<String, Option<Vec<u8>>>,
-    idx: Option<(&gix::Repository, &gix::index::File)>,
-    cached: bool,
-    new: &str,
-) -> Option<Block> {
-    // An in-run result (a previous patch in this same invocation) wins first.
-    match staged.get(new) {
-        Some(Some(_)) => {
-            return Some(if idx.is_some() {
-                Block::InIndex
-            } else {
-                Block::InWorktree
-            })
-        }
-        Some(None) => return None, // deleted earlier this run: the path is free
-        None => {}
-    }
-    // `check_to_create()` (apply.c): `if (S_ISDIR(nst.st_mode) || ok_if_exists) return 0;`
-    // — a *directory* standing where the patch wants a file is not a create-block.
-    // git lets the check pass and fails later, in `create_file()`, with
-    // `unable to write file '<path>' mode <mode>: Is a directory`.
-    let blocked_on_disk = || match std::fs::symlink_metadata(new) {
-        Ok(meta) => !meta.is_dir(),
-        Err(_) => false,
-    };
-    match idx {
-        Some((_, index)) => {
-            if index.entry_by_path(new.as_bytes().as_bstr()).is_some() {
-                return Some(Block::InIndex);
-            }
-            if !cached && blocked_on_disk() {
-                return Some(Block::InWorktree);
-            }
-            None
-        }
-        None if blocked_on_disk() => Some(Block::InWorktree),
-        None => None,
-    }
-}
-
-/// An empty stand-in for the in-flight results, for the reads that must not see them.
-static EMPTY_STAGED: std::sync::LazyLock<HashMap<String, Option<Vec<u8>>>> =
-    std::sync::LazyLock::new(HashMap::new);
-
-/// The outcome of reading a patch's pre-image.
-enum PreRead {
-    Found(Vec<u8>),
-    MissingWorktree,
-    MissingIndex,
-    Mismatch,
-    /// `checkout_target()` (apply.c:3485) could not write the file back out:
-    /// `error(_("cannot checkout %s"), ce->name)`.
-    CannotCheckout,
-}
-
-/// `checkout_target()` (apply.c:3485). `check_preimage()` reaches it when
-/// `--index` is on and `lstat()` of the pre-image path failed (apply.c:3878-3881):
-/// the index entry is written back into the working tree so the patch has something
-/// to apply to, and only then does `verify_index_match()` get a say.
-///
-/// It runs under `--check` too — `check_preimage()` is part of the check pass — so
-/// `git apply --check --index` on a path whose file was deleted recreates the file
-/// (and its leading directories) as a side effect, which stock does and this
-/// reproduces.
-fn checkout_target(path: &str, mode: u32, data: &[u8]) -> bool {
-    let p = Path::new(path);
-    if create_leading_dirs(p).is_err() {
-        return false;
-    }
-    write_created(p, mode, data).is_ok()
-}
-
-/// Load a patch's pre-image, from an earlier in-run result if present, else from
-/// the index blob (git's `load_patch_target` when `check_index`) or the worktree.
-/// Under `--index` (not `--cached`) the worktree content is verified against the
-/// index blob — git's `verify_index_match` — refusing on any divergence. A file that
-/// is *absent* is not a divergence: git checks it out of the index first
-/// ([`checkout_target`]), and so does this.
-fn read_preimage(
-    staged: &HashMap<String, Option<Vec<u8>>>,
-    idx: Option<(&gix::Repository, &gix::index::File)>,
-    cached: bool,
-    old: &str,
-    // `read_old_data()`'s `convert_to_git()` (apply.c:2422), applied to the bytes it just read
-    // off disk. Only that branch converts: `--cached`/`--index` take their pre-image from the
-    // index, where the content is already in git's representation.
-    convert: &mut dyn FnMut(&str, Vec<u8>) -> Vec<u8>,
-    // `previous_patch()` (apply.c:3505) returns NULL outright for a rename or copy —
-    // "git patches do not depend on the order" — so those read their pre-image from
-    // the worktree or the index as it stands, never from an earlier patch's result.
-    // A three-way swap-rename therefore fails on the middle name in git, and does
-    // here too.
-    // A copy whose source an earlier patch in the run modifies copies the
-    // original, so the caller passes `is_rename || is_copy`.
-    is_rename: bool,
-) -> PreRead {
-    let staged = if is_rename { &EMPTY_STAGED } else { staged };
-    if let Some(entry) = staged.get(old) {
-        return match entry {
-            Some(bytes) => PreRead::Found(bytes.clone()),
-            None => PreRead::MissingWorktree,
-        };
-    }
-    match idx {
-        Some((repo, index)) => {
-            let Some(ce) = index.entry_by_path(old.as_bytes().as_bstr()) else {
-                return PreRead::MissingIndex;
-            };
-            let bytes = match repo.find_object(ce.id) {
-                Ok(obj) => obj.data.clone(),
-                Err(_) => return PreRead::MissingIndex,
-            };
-            if !cached {
-                let empty = HashMap::new();
-                match read_current(&empty, old) {
-                    Some(wt) => {
-                        match gix::objs::compute_hash(
-                            repo.object_hash(),
-                            gix::objs::Kind::Blob,
-                            &wt,
-                        ) {
-                            Ok(h) if h == ce.id => {}
-                            _ => return PreRead::Mismatch,
-                        }
-                        // `verify_index_match()`'s ie_match_stat(): for a regular
-                        // entry, a flipped owner x bit is MODE_CHANGED when
-                        // core.fileMode is trusted (read-cache.c:316-324).
-                        let ce_mode = ce.mode.bits();
-                        if ce_mode & S_IFMT == 0o100000 && trust_executable_bit(Some(repo)) {
-                            use std::os::unix::fs::MetadataExt;
-                            if let Ok(md) = std::fs::symlink_metadata(old) {
-                                if md.file_type().is_file() && (ce_mode ^ md.mode()) & 0o100 != 0 {
-                                    return PreRead::Mismatch;
-                                }
-                            }
-                        }
-                    }
-                    // `stat_ret < 0` in `check_preimage()`: the file is not there at
-                    // all, so git checks it out of the index rather than refusing.
-                    // `verify_index_match()` then trivially agrees, because the bytes
-                    // just written *are* the index blob.
-                    //
-                    // A gitlink is left out of that: `checkout_entry()` would create
-                    // the submodule *directory* and `verify_index_match()` only asks
-                    // whether the path is one (apply.c:3525-3528), so writing the
-                    // commit id out as a file would satisfy neither. An absent
-                    // submodule keeps the refusal it had.
-                    None if ce.mode.bits() & 0o170000 == 0o160000 => {
-                        return PreRead::Mismatch;
-                    }
-                    None => {
-                        if !checkout_target(old, ce.mode.bits(), &bytes) {
-                            return PreRead::CannotCheckout;
-                        }
-                    }
-                }
-            }
-            PreRead::Found(bytes)
-        }
-        None => match read_current(staged, old) {
-            // An image an earlier patch in this run left behind is already converted, so only
-            // a genuine read from the working tree goes through `read_old_data()`.
-            Some(bytes) if staged.contains_key(old) => PreRead::Found(bytes),
-            Some(bytes) => PreRead::Found(convert(old, bytes)),
-            None => PreRead::MissingWorktree,
-        },
     }
 }
 
@@ -2737,14 +1680,6 @@ fn create_ce_mode(mode: u32) -> u32 {
     S_IFREG | if mode & 0o100 != 0 { 0o755 } else { 0o644 }
 }
 
-/// `trust_executable_bit`, which is `core.fileMode` and defaults to on where the
-/// filesystem carries the bit (environment.c). `check_preimage()` reads it at
-/// apply.c:3896 to decide whether the pre-image's mode comes from the file or
-/// from the index entry that shadows it.
-/// `core.symlinks=false`: the file system cannot hold links, so a symlink the patch creates is
-/// written as a regular file whose content is the link target (what a checkout does too).
-static SYMLINKS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// `has_symlinks` (environment.c): `core.symlinks`, true unless configured off.
 fn has_symlinks(repo: Option<&gix::Repository>) -> bool {
     fn read(r: Option<&gix::Repository>) -> bool {
@@ -2779,7 +1714,7 @@ fn path_is_beyond_symlink(
     name: &str,
     kept: &HashSet<String>,
     removed: &HashSet<String>,
-    idx: Option<(&gix::Repository, &gix::index::File)>,
+    index: Option<&gix::index::File>,
 ) -> bool {
     let bytes = name.as_bytes();
     let mut len = bytes.len();
@@ -2804,9 +1739,9 @@ fn path_is_beyond_symlink(
         if removed.contains(prefix) {
             continue;
         }
-        let is_link = match idx {
+        let is_link = match index {
             // `index_file_exists()` (apply.c:4010-4013).
-            Some((_, index)) => index
+            Some(index) => index
                 .entry_by_path(prefix.as_bytes().as_bstr())
                 .is_some_and(|e| e.mode.bits() & S_IFMT == S_IFLNK),
             // `lstat()` (apply.c:4015-4017).
@@ -2831,30 +1766,780 @@ fn to_index_mode(mode: u32) -> IndexMode {
     }
 }
 
-/// One file's worth of work, resolved during the check phase and replayed
-/// verbatim during the write phase (git's `write_out_one_result`: remove the
-/// pre-image path, then create the post-image path).
-struct Op {
-    /// The post-image path, raw: what `write_out_one_reject()` names the `.rej` file
-    /// and its `diff a/<name> b/<name>` header after.
-    name: String,
-    /// `say_patch_name()`'s rendering, for `Applied patch %s cleanly.` and
-    /// `Applying patch %s with N reject(s)...` (apply.c:4732, 4749).
-    said: String,
-    remove: Option<String>,
-    prune_dirs: bool,
-    create: Option<(String, u32, Vec<u8>)>,
-    /// `0 < patch->is_new`, the condition `create_file()` tests before recording an
-    /// intent-to-add entry for the path (apply.c:4685).
-    is_new: bool,
-    /// `frag->rejected` for each of the patch's fragments, in order — only filled
-    /// under `--reject`, where a hunk that did not land is recorded instead of
-    /// failing the patch. Empty means there is nothing for
-    /// `write_out_one_reject()` to say beyond `Applied patch <name> cleanly.`.
+/// Why `check_patch()` gave up on a patch.
+enum Refusal {
+    /// -1: reported, and the remaining patches are still looked at.
+    Rejected,
+    /// -128: reported, and the run ends there.
+    Fatal,
+    /// A `die()`.
+    Die(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Refusal {
+    fn from(e: anyhow::Error) -> Self {
+        Refusal::Die(e)
+    }
+}
+
+/// A path's entry in `state->fn_table` (apply.c:3419-3495).
+enum FnEntry {
+    /// `PATH_TO_BE_DELETED`: a patch of this input deletes it or renames it away.
+    ToBeDeleted,
+    /// `PATH_WAS_DELETED`: that patch has been checked.
+    WasDeleted,
+    /// A patch already checked leaves these contents there.
+    Patched { data: Vec<u8>, mode: u32 },
+}
+
+/// The stages of a path `--3way` left in conflict (`patch->threeway_stage`).
+type Stages = [Option<ObjectId>; 3];
+
+/// What `check_patch()` leaves in a patch it accepts, for `write_out_results()`.
+struct Checked {
+    data: Vec<u8>,
+    /// Per hunk, whether it applied; only `--reject` leaves a `false` here.
     applied: Vec<bool>,
-    /// The verbatim text of the fragments that were rejected, already in the order
-    /// and shape `<name>.rej` wants them.
-    rej_body: Vec<u8>,
+    stages: Option<Stages>,
+}
+
+/// The index entry and the worktree file `check_preimage()` found for the old name.
+#[derive(Default)]
+struct Preimage {
+    entry: Option<(u32, ObjectId)>,
+    meta: Option<std::fs::Metadata>,
+}
+
+/// The worktree as `try_create_file()` writes it.
+struct Worktree<'a> {
+    repo: Option<&'a gix::Repository>,
+    /// `core.symlinks`.
+    symlinks: bool,
+    /// Built by the first file that needs it; `Some(None)` outside a work tree.
+    smudge: Option<Option<gix::filter::Pipeline<'a>>>,
+}
+
+/// How `try_create_file()` fails: 1 with `errno` set, or -1 once it has reported why.
+enum CreateError {
+    Errno(std::io::Error),
+    Reported(String),
+}
+
+impl Worktree<'_> {
+    /// `convert_to_working_tree()`: eol, working-tree-encoding and the smudge filter.
+    fn convert(&mut self, path: &str, data: &[u8]) -> Result<Option<Vec<u8>>> {
+        // git has no attributes for a path outside the worktree.
+        if path.starts_with('/') || path.split('/').any(|component| component == "..") {
+            return Ok(None);
+        }
+        let repo = self.repo;
+        let pipeline = self.smudge.get_or_insert_with(|| {
+            let repo = repo?;
+            repo.workdir()?;
+            let index = crate::index_open::or_empty(repo).ok()?;
+            let source = gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping;
+            let cache = repo.attributes_only(&index, source).ok()?;
+            gix::filter::Pipeline::new(repo, cache.detach()).ok()
+        });
+        let Some(pipeline) = pipeline else { return Ok(None) };
+        let mut converted = pipeline.convert_to_worktree(
+            data,
+            path.as_bytes().as_bstr(),
+            gix::filter::plumbing::driver::apply::Delay::Forbid,
+        )?;
+        let mut buf = Vec::new();
+        std::io::copy(&mut converted, &mut buf)?;
+        Ok(Some(buf))
+    }
+
+    /// `try_create_file()` (apply.c:4513-4551).
+    fn try_create_file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<std::result::Result<(), CreateError>> {
+        use std::io::Write;
+        let errno = |r: std::io::Result<()>| Ok(r.map_err(CreateError::Errno));
+        if mode & S_IFMT == S_IFGITLINK {
+            if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                return Ok(Ok(()));
+            }
+            return errno(std::fs::create_dir(path));
+        }
+        #[cfg(unix)]
+        if self.symlinks && mode & S_IFMT == S_IFLNK {
+            // The target is a C string.
+            let target = data.split(|&b| b == 0).next().unwrap_or_default();
+            return errno(std::os::unix::fs::symlink(gix::path::from_byte_slice(target), path));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, if mode & 0o100 != 0 { 0o777 } else { 0o666 });
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(e) => return errno(Err(e)),
+        };
+        let converted = self.convert(path, data)?;
+        Ok(file.write_all(converted.as_deref().unwrap_or(data)).map_err(|e| {
+            CreateError::Reported(format!("failed to write to '{path}': {}", crate::external::strerror(&e)))
+        }))
+    }
+
+    /// `create_one_file()` (apply.c:4562-4650). The inner `Err` is the message it fails with.
+    ///
+    /// "We optimistically assume that the directories exist"; when something sits at the path, the
+    /// file is written beside it as `<path>~<pid>` and renamed over it.
+    fn create_one_file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<std::result::Result<(), String>> {
+        use std::io::ErrorKind;
+        let mut errno = match self.try_create_file(path, mode, data)? {
+            Ok(()) => return Ok(Ok(())),
+            Err(CreateError::Reported(message)) => return Ok(Err(message)),
+            Err(CreateError::Errno(e)) => e,
+        };
+        if errno.kind() == ErrorKind::NotFound {
+            // "if (safe_create_leading_directories_no_share(path)) return 0;"
+            if crate::path::safe_create_leading_directories(path).is_err() {
+                return Ok(Ok(()));
+            }
+            errno = match self.try_create_file(path, mode, data)? {
+                Ok(()) => return Ok(Ok(())),
+                Err(CreateError::Reported(message)) => return Ok(Err(message)),
+                Err(CreateError::Errno(e)) => e,
+            };
+        }
+        let mut exists = errno.kind() == ErrorKind::AlreadyExists;
+        if exists || errno.raw_os_error() == Some(libc::EACCES) {
+            // "We may be trying to create a file where a directory used to be." A call that
+            // fails here leaves its own errno behind.
+            let gone = std::fs::symlink_metadata(path)
+                .and_then(|meta| if meta.is_dir() { std::fs::remove_dir(path) } else { Ok(()) });
+            match gone {
+                Ok(()) => exists = true,
+                Err(e) => {
+                    exists = e.kind() == ErrorKind::AlreadyExists;
+                    errno = e;
+                }
+            }
+        }
+        if exists {
+            for nr in std::process::id().. {
+                let beside = format!("{path}~{nr}");
+                match self.try_create_file(&beside, mode, data)? {
+                    Ok(()) => match std::fs::rename(&beside, path) {
+                        Ok(()) => return Ok(Ok(())),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&beside);
+                            errno = e;
+                            break;
+                        }
+                    },
+                    Err(CreateError::Reported(message)) => return Ok(Err(message)),
+                    Err(CreateError::Errno(e)) if e.kind() == ErrorKind::AlreadyExists => {}
+                    Err(CreateError::Errno(e)) => {
+                        errno = e;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(Err(format!(
+            "unable to write file '{path}' mode {mode:o}: {}",
+            crate::external::strerror(&errno)
+        )))
+    }
+}
+
+/// `is_missing_file_error()`: nothing is there, or a leading component is not a directory.
+fn is_missing_file_error(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+}
+
+/// The worktree half of `remove_file()` (apply.c:4448-4452): `remove_or_warn()`, and when it took
+/// the file away and `rmdir_empty` asks for it, `remove_path()`'s removal of the directories that
+/// leaves empty, up to the one the command was started in (dir.c:3525-3545).
+fn remove_worktree_file(path: &str, mode: u32, rmdir_empty: bool, original_cwd: &str, quiet: bool) {
+    let (op, removed) = if mode & S_IFMT == S_IFGITLINK {
+        ("rmdir", std::fs::remove_dir(path))
+    } else {
+        ("unlink", std::fs::remove_file(path))
+    };
+    if let Err(e) = removed {
+        if !is_missing_file_error(&e) {
+            err(quiet, &format!("warning: unable to {op} '{path}': {}", crate::external::strerror(&e)));
+        }
+        return;
+    }
+    let mut dir = path;
+    while let Some((parent, _)) = dir.rsplit_once('/').filter(|_| rmdir_empty) {
+        if parent == original_cwd || std::fs::remove_dir(parent).is_err() {
+            break;
+        }
+        dir = parent;
+    }
+}
+
+/// `check_to_create()`'s answers (apply.c:3937-3939).
+#[derive(Clone, Copy)]
+enum Exists {
+    InIndex,
+    InIndexAsIta,
+    InWorktree,
+}
+
+/// `check_patch_list()` (apply.c:4176-4194) and everything below it: the state one input's patches
+/// share while they are checked and applied in core.
+struct Checker<'a> {
+    o: &'a Opts,
+    repo: Option<&'a gix::Repository>,
+    /// `state->repo->index`, under `state->check_index`.
+    index: Option<&'a mut gix::index::File>,
+    worktree: Worktree<'a>,
+    trust_exec: bool,
+    fn_table: HashMap<String, FnEntry>,
+    kept_symlinks: HashSet<String>,
+    removed_symlinks: HashSet<String>,
+    /// `convert_to_git()` for a worktree preimage, built on demand: an `autocrlf` rule depends on
+    /// whether the patch's own preimage is CRLF (`CONV_EOL_KEEP_CRLF` against `CONV_EOL_RENORMALIZE`).
+    filters: [Option<super::convert_to_git::WorktreeFilter>; 2],
+    spans: &'a InputSpans,
+}
+
+impl Checker<'_> {
+    /// `return error(...)`.
+    fn refuse<T>(&self, message: std::fmt::Arguments<'_>) -> std::result::Result<T, Refusal> {
+        err(self.o.quiet(), &format!("error: {message}"));
+        Err(Refusal::Rejected)
+    }
+
+    /// `prepare_symlink_changes()` and `prepare_fn_table()`.
+    fn prepare(&mut self, patches: &[Patch]) {
+        for p in patches {
+            if let Some(old) = &p.old_name {
+                if is_symlink_mode(p.old_mode) && (p.is_rename || p.is_delete || maybe_delete(p)) {
+                    self.removed_symlinks.insert(old.clone());
+                }
+                if p.new_name.is_none() || p.is_rename {
+                    self.fn_table.insert(old.clone(), FnEntry::ToBeDeleted);
+                }
+            }
+            if let Some(new) = p.new_name.as_ref().filter(|_| is_symlink_mode(p.new_mode)) {
+                self.kept_symlinks.insert(new.clone());
+            }
+        }
+    }
+
+    /// `previous_patch()` (apply.c:3510-3531): what an earlier patch of this input made of the old
+    /// name. A rename or copy does not depend on the order, so it never asks.
+    fn previous(&self, p: &Patch) -> std::result::Result<Option<(&[u8], u32)>, Refusal> {
+        let Some(old) = p.old_name.as_deref().filter(|_| !p.is_copy && !p.is_rename) else {
+            return Ok(None);
+        };
+        match self.fn_table.get(old) {
+            None | Some(FnEntry::ToBeDeleted) => Ok(None),
+            Some(FnEntry::WasDeleted) => self.refuse(format_args!("path {old} has been renamed/deleted")),
+            Some(FnEntry::Patched { data, mode }) => Ok(Some((data, *mode))),
+        }
+    }
+
+    fn entry_position(&self, path: &str) -> Option<usize> {
+        self.index
+            .as_deref()?
+            .entry_index_by_path_and_stage(path.as_bytes().as_bstr(), gix::index::entry::Stage::Unconflicted)
+    }
+
+    fn entry_at(&self, pos: usize) -> (u32, ObjectId) {
+        let entry = &self.index.as_deref().expect("a position came from the index").entries()[pos];
+        (entry.mode.bits(), entry.id)
+    }
+
+    /// `checkout_target()` (apply.c:3497-3508): write the entry out, and take its stat data.
+    fn checkout_target(&mut self, pos: usize, path: &str) -> std::result::Result<std::fs::Metadata, Refusal> {
+        let (mode, id) = self.entry_at(pos);
+        let data = self.read_blob_object(mode, id).unwrap_or_default();
+        let _ = crate::path::safe_create_leading_directories(path);
+        let written = self.worktree.try_create_file(path, mode, &data)?;
+        let meta = std::fs::symlink_metadata(path);
+        let stat = gix::index::fs::Metadata::from_path_no_follow(Path::new(path))
+            .ok()
+            .and_then(|meta| Stat::from_fs(&meta).ok());
+        match (written, meta, stat) {
+            (Ok(()), Ok(meta), Some(stat)) => {
+                let index = self.index.as_deref_mut().expect("a position came from the index");
+                index.entries_mut()[pos].stat = stat;
+                Ok(meta)
+            }
+            _ => self.refuse(format_args!("cannot checkout {path}")),
+        }
+    }
+
+    /// `verify_index_match()` (apply.c:3533-3544): `ie_match_stat()`, so a file whose stat data is
+    /// not the entry's does not match whatever it contains.
+    fn index_matches(&self, pos: usize, path: &str, meta: &std::fs::Metadata) -> bool {
+        let index = self.index.as_deref().expect("a position came from the index");
+        let entry = &index.entries()[pos];
+        if entry.mode.bits() & S_IFMT == S_IFGITLINK {
+            return meta.is_dir();
+        }
+        crate::index_racy::ie_match_stat_unchanged_ignoring_valid(
+            index,
+            entry,
+            Path::new(path),
+            self.repo.and_then(|repo| repo.stat_options().ok()).unwrap_or_default(),
+            self.trust_exec,
+            self.worktree.symlinks,
+        )
+    }
+
+    /// `check_preimage()` (apply.c:3855-3934): find what the patch modifies or deletes, refuse
+    /// local modifications to it, and settle the modes. A traditional patch that may be a creation
+    /// becomes one when there is nothing at the name.
+    fn check_preimage(&mut self, p: &mut Patch) -> std::result::Result<Preimage, Refusal> {
+        let Some(old) = p.old_name.clone() else {
+            return Ok(Preimage::default());
+        };
+        let maybe_new = maybe_new(p);
+        let previous = self.previous(p)?.map(|(_, mode)| mode);
+        let mut meta = None;
+        if previous.is_none() && !self.o.cached {
+            match std::fs::symlink_metadata(&old) {
+                Ok(found) => meta = Some(found),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return self.refuse(format_args!("{old}: {}", crate::external::strerror(&e))),
+            }
+        }
+        let missing = previous.is_none() && !self.o.cached && meta.is_none();
+        let is_new = |p: &mut Patch| {
+            p.is_new = true;
+            p.old_name = None;
+            Ok(Preimage::default())
+        };
+        let mut entry = None;
+        if self.index.is_some() && previous.is_none() {
+            let Some(pos) = self.entry_position(&old) else {
+                if maybe_new {
+                    return is_new(p);
+                }
+                return self.refuse(format_args!("{old}: does not exist in index"));
+            };
+            if missing {
+                meta = Some(self.checkout_target(pos, &old)?);
+            }
+            if meta.as_ref().is_some_and(|meta| !self.index_matches(pos, &old, meta)) {
+                return self.refuse(format_args!("{old}: does not match index"));
+            }
+            entry = Some(self.entry_at(pos));
+        } else if missing {
+            if maybe_new {
+                return is_new(p);
+            }
+            return self.refuse(format_args!("{old}: No such file or directory"));
+        }
+
+        let entry_mode = entry.map(|(mode, _)| mode);
+        let st_mode = match (previous, &meta) {
+            (Some(mode), _) => mode,
+            (None, None) => entry_mode.unwrap_or(0),
+            (None, Some(meta)) => {
+                use std::os::unix::fs::MetadataExt;
+                let raw = meta.mode();
+                match entry_mode {
+                    _ if raw & S_IFMT != S_IFREG => create_ce_mode(raw),
+                    // `ce_mode_from_stat()` without `core.symlinks`.
+                    Some(mode) if !self.worktree.symlinks && mode & S_IFMT == S_IFLNK => mode,
+                    _ if self.trust_exec => create_ce_mode(raw),
+                    Some(mode) => mode,
+                    None => p.old_mode.unwrap_or(0),
+                }
+            }
+        };
+        let old_mode = *p.old_mode.get_or_insert(st_mode);
+        if (st_mode ^ old_mode) & S_IFMT != 0 {
+            return self.refuse(format_args!("{old}: wrong type"));
+        }
+        if st_mode != old_mode {
+            err(self.o.quiet(), &format!("warning: {old} has type {st_mode:o}, expected {old_mode:o}"));
+        }
+        if p.new_mode.is_none() && !p.is_delete && !maybe_delete(p) {
+            p.new_mode = Some(st_mode);
+        }
+        Ok(Preimage { entry, meta })
+    }
+
+    /// `check_to_create()` (apply.c:3941-3985): what stands in the way of a path the patch creates.
+    fn check_to_create(&self, new: &str, ok_if_exists: bool) -> std::result::Result<Option<Exists>, Refusal> {
+        if !ok_if_exists || !self.o.cached {
+            if let Some(pos) = self.entry_position(new) {
+                let index = self.index.as_deref().expect("a position came from the index");
+                let ita = index.entries()[pos].flags.contains(Flags::INTENT_TO_ADD);
+                // "allow ITA, as they do not yet exist in the index"
+                if !ok_if_exists && !ita {
+                    return Ok(Some(Exists::InIndex));
+                }
+                // "ITA entries can never match working tree files"
+                if !self.o.cached && ita {
+                    return Ok(Some(Exists::InIndexAsIta));
+                }
+            }
+        }
+        if self.o.cached {
+            return Ok(None);
+        }
+        match std::fs::symlink_metadata(new) {
+            Ok(meta) if meta.is_dir() || ok_if_exists => Ok(None),
+            // A leading symlink this patch removes may still point at a place that has the path.
+            Ok(_) if beyond_worktree_symlink(new) => Ok(None),
+            Ok(_) => Ok(Some(Exists::InWorktree)),
+            Err(e) if is_missing_file_error(&e) => Ok(None),
+            Err(e) => self.refuse(format_args!("{new}: {}", crate::external::strerror(&e))),
+        }
+    }
+
+    /// `read_blob_object()` (apply.c:3392-3410).
+    fn read_blob_object(&self, mode: u32, id: ObjectId) -> Option<Vec<u8>> {
+        if mode & S_IFMT == S_IFGITLINK {
+            return Some(format!("Subproject commit {id}\n").into_bytes());
+        }
+        Some(self.repo?.find_object(id).ok()?.detach().data)
+    }
+
+    /// `read_old_data()` (apply.c:2413-2439).
+    fn read_old_data(&mut self, p: &Patch, name: &str, meta: &std::fs::Metadata) -> std::result::Result<Vec<u8>, Refusal> {
+        if meta.file_type().is_symlink() {
+            return match std::fs::read_link(name) {
+                Ok(target) => Ok(gix::path::into_bstr(target).into_owned().into()),
+                Err(_) => self.refuse(format_args!("unable to read symlink {name}")),
+            };
+        }
+        if !meta.is_file() {
+            return Err(Refusal::Rejected);
+        }
+        let Ok(bytes) = std::fs::read(name) else {
+            return self.refuse(format_args!("unable to open or read {name}"));
+        };
+        let Some(repo) = self.repo.filter(|repo| repo.workdir().is_some()) else {
+            return Ok(bytes);
+        };
+        // `patch->crlf_in_old`.
+        let keep_crlf = patch_ws_rule(p, 0) & super::diff_color::WS_CR_AT_EOL != 0;
+        let slot = &mut self.filters[usize::from(keep_crlf)];
+        if slot.is_none() {
+            *slot = super::convert_to_git::WorktreeFilter::for_apply_preimage(repo, keep_crlf).ok();
+        }
+        let converted = slot.as_mut().and_then(|filter| filter.convert(repo, Path::new(name), &bytes).ok());
+        Ok(converted.unwrap_or(bytes))
+    }
+
+    /// `load_patch_target()` (apply.c:3548-3573). `None` is `SUBMODULE_PATCH_WITHOUT_INDEX`.
+    fn load_patch_target(
+        &mut self,
+        p: &Patch,
+        pre: &Preimage,
+        name: Option<&str>,
+        expected_mode: u32,
+    ) -> std::result::Result<Option<Vec<u8>>, Refusal> {
+        if self.index.is_some() {
+            let Some((mode, id)) = pre.entry else {
+                return Ok(Some(Vec::new()));
+            };
+            return match self.read_blob_object(mode, id) {
+                Some(data) => Ok(Some(data)),
+                None => self.refuse(format_args!("failed to read {}", name.unwrap_or("(null)"))),
+            };
+        }
+        let (Some(name), Some(meta)) = (name, &pre.meta) else {
+            return Ok(Some(Vec::new()));
+        };
+        if expected_mode & S_IFMT == S_IFGITLINK {
+            return Ok(None);
+        }
+        if beyond_worktree_symlink(name) {
+            return self.refuse(format_args!("reading from '{name}' beyond a symbolic link"));
+        }
+        match self.read_old_data(p, name, meta) {
+            Err(Refusal::Rejected) => self.refuse(format_args!("failed to read {name}")),
+            read => read.map(Some),
+        }
+    }
+
+    /// `load_preimage()` (apply.c:3582-3622).
+    fn load_preimage(&mut self, p: &mut Patch, pre: &Preimage) -> std::result::Result<Vec<u8>, Refusal> {
+        if let Some((data, _)) = self.previous(p)? {
+            return Ok(data.to_vec());
+        }
+        match self.load_patch_target(p, pre, p.old_name.as_deref(), p.old_mode.unwrap_or(0))? {
+            Some(data) => Ok(data),
+            // "There is no way to apply subproject patch without looking at the index."
+            None => {
+                p.hunks.clear();
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// `load_current()` (apply.c:3689-3726): what is now at the name an add/add merge creates.
+    fn load_current(&mut self, p: &Patch, new: &str) -> std::result::Result<Vec<u8>, Refusal> {
+        let Some(pos) = self.entry_position(new) else {
+            return self.refuse(format_args!("{new}: does not exist in index"));
+        };
+        let meta = match std::fs::symlink_metadata(new) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.checkout_target(pos, new)?,
+            Err(e) => return self.refuse(format_args!("{new}: {}", crate::external::strerror(&e))),
+        };
+        if !self.index_matches(pos, new, &meta) {
+            return self.refuse(format_args!("{new}: does not match index"));
+        }
+        let current = Preimage { entry: Some(self.entry_at(pos)), meta: Some(meta) };
+        let loaded = self.load_patch_target(p, &current, Some(new), p.new_mode.unwrap_or(0))?;
+        loaded.ok_or(Refusal::Rejected)
+    }
+
+    /// `apply_fragments()` (apply.c:3368-3390).
+    fn apply_fragments(
+        &self,
+        image: Vec<u8>,
+        p: &Patch,
+        rule: u32,
+        ws: &mut WsState,
+    ) -> std::result::Result<(Vec<u8>, Vec<bool>), Refusal> {
+        if p.binary {
+            return match rebuild_binary(self.repo, p, &image, self.o.reverse) {
+                Ok(data) => Ok((data, Vec::new())),
+                Err(message) => self.refuse(format_args!("{message}")),
+            };
+        }
+        let label = p.old_name.as_deref().or(p.new_name.as_deref()).unwrap_or_default();
+        let mut lines: Vec<Vec<u8>> = split_lines(&image).into_iter().map(<[u8]>::to_vec).collect();
+        match apply_hunks(&mut lines, p, rule, label, self.spans, ws, self.o) {
+            Ok(applied) => Ok((lines.concat(), applied)),
+            Err(()) => Err(Refusal::Rejected),
+        }
+    }
+
+    /// `try_threeway()` (apply.c:3728-3813): merge the file the patch was made for, patched, with
+    /// the file there is. `direct` is `patch->direct_to_threeway`, an add/add.
+    fn try_threeway(
+        &mut self,
+        p: &mut Patch,
+        pre: &Preimage,
+        direct: bool,
+        rule: u32,
+        ws: &mut WsState,
+    ) -> std::result::Result<(Vec<u8>, Option<Stages>), Refusal> {
+        let gitlink = |m: Option<u32>| m.is_some_and(|m| m & S_IFMT == S_IFGITLINK);
+        // "No point falling back to 3-way merge in these cases"
+        if p.is_delete
+            || maybe_delete(p)
+            || gitlink(p.old_mode)
+            || gitlink(p.new_mode)
+            || (p.is_new && !direct)
+            || (p.is_rename && p.added == 0 && p.deleted == 0)
+        {
+            return Err(Refusal::Rejected);
+        }
+        let quiet = self.o.quiet();
+        let repo = self.repo.expect("--3way needs a repository");
+        // A failed write is reported and goes on with the id, as the C ignores what
+        // `odb_write_object()` returns here.
+        let write_keep_id = |data: &[u8]| {
+            crate::odb_write::write_object(repo, gix::object::Kind::Blob, data).unwrap_or_else(|e| {
+                err(quiet, &format!("error: {e}"));
+                e.id
+            })
+        };
+        // "Preimage the patch was prepared for"
+        let (pre_id, pre_data) = if p.is_new {
+            (write_keep_id(b""), Vec::new())
+        } else {
+            let found = p
+                .preimage_id(self.o.reverse)
+                .and_then(|hex| repo.rev_parse_single(hex.as_bytes().as_bstr()).ok())
+                .and_then(|id| Some((id.detach(), id.object().ok()?.detach().data)));
+            match found {
+                Some(found) => found,
+                None => {
+                    return self.refuse(format_args!("repository lacks the necessary blob to perform 3-way merge."))
+                }
+            }
+        };
+        if direct {
+            err(quiet, "Performing three-way merge...");
+        }
+        let (post_data, _) = self.apply_fragments(pre_data, p, rule, ws)?;
+        let post_id = write_keep_id(&post_data);
+        let (name, ours) = if p.is_new {
+            let new = p.new_name.clone().unwrap_or_default();
+            let ours = self.load_current(p, &new);
+            (new, ours)
+        } else {
+            (p.old_name.clone().unwrap_or_default(), self.load_preimage(p, pre))
+        };
+        let ours = match ours {
+            Ok(ours) => ours,
+            Err(Refusal::Rejected) => {
+                return self.refuse(format_args!("cannot read the current contents of '{name}'"))
+            }
+            Err(refusal) => return Err(refusal),
+        };
+        let our_id = write_keep_id(&ours);
+        let path = p.new_name.clone().unwrap_or_default();
+        let (data, clean) = three_way_merge(repo, &path, pre_id, our_id, post_id, self.o)?;
+        let how = if clean { "cleanly" } else { "with conflicts" };
+        err(quiet, &format!("Applied patch to '{path}' {how}."));
+        let base = (!p.is_new).then_some(pre_id);
+        Ok((data, (!clean).then_some([base, Some(our_id), Some(post_id)])))
+    }
+
+    /// `check_patch()` (apply.c:4070-4174), with `apply_data()` (apply.c:3815-3842): check and
+    /// apply the patch in core.
+    fn check_patch(&mut self, p: &mut Patch, rule: u32, ws: &mut WsState) -> std::result::Result<Checked, Refusal> {
+        let name = p.old_name.clone().or_else(|| p.new_name.clone()).unwrap_or_default();
+        let pre = self.check_preimage(p)?;
+
+        // A path an earlier patch deleted, or a later one will, may still be there.
+        let ok_if_exists = p
+            .new_name
+            .as_ref()
+            .and_then(|new| self.fn_table.get(new))
+            .is_some_and(|entry| matches!(entry, FnEntry::WasDeleted | FnEntry::ToBeDeleted));
+        let mut direct = false;
+        if let Some(new) = p.new_name.clone().filter(|_| p.is_new || p.is_rename || p.is_copy) {
+            match self.check_to_create(&new, ok_if_exists) {
+                Ok(None) => {}
+                Err(Refusal::Rejected) | Ok(Some(_)) if self.o.three_way => direct = true,
+                Ok(Some(Exists::InIndex)) => return self.refuse(format_args!("{new}: already exists in index")),
+                Ok(Some(Exists::InIndexAsIta)) => return self.refuse(format_args!("{new}: does not match index")),
+                Ok(Some(Exists::InWorktree)) => {
+                    return self.refuse(format_args!("{new}: already exists in working directory"))
+                }
+                Err(refusal) => return Err(refusal),
+            }
+            if p.new_mode.is_none() {
+                p.new_mode = if p.is_new { Some(S_IFREG | 0o644) } else { p.old_mode };
+            }
+        }
+        if let (Some(new), Some(old)) = (&p.new_name, &p.old_name) {
+            let old_mode = p.old_mode.unwrap_or(0);
+            let new_mode = *p.new_mode.get_or_insert(old_mode);
+            if (old_mode ^ new_mode) & S_IFMT != 0 {
+                let of = if old == new { String::new() } else { format!(" of {old}") };
+                return self.refuse(format_args!(
+                    "new mode ({new_mode:o}) of {new} does not match old mode ({old_mode:o}){of}"
+                ));
+            }
+        }
+
+        if !self.o.unsafe_paths {
+            if let Some(bad) = check_unsafe_path(p) {
+                err(self.o.quiet(), &format!("error: invalid path '{bad}'"));
+                return Err(Refusal::Fatal);
+            }
+        }
+
+        // Reading or deleting beyond a symlink is `load_patch_target()`'s to refuse; this keeps
+        // the result from being deposited there.
+        if let Some(new) = p.new_name.as_deref().filter(|_| !p.is_delete && !maybe_delete(p)) {
+            if self.is_beyond_symlink(new) {
+                return self.refuse(format_args!("affected file '{new}' is beyond a symbolic link"));
+            }
+        }
+
+        match self.apply_data(p, &pre, direct, rule, ws) {
+            Err(Refusal::Rejected) => self.refuse(format_args!("{name}: patch does not apply")),
+            applied => applied,
+        }
+    }
+
+    fn apply_data(
+        &mut self,
+        p: &mut Patch,
+        pre: &Preimage,
+        direct: bool,
+        rule: u32,
+        ws: &mut WsState,
+    ) -> std::result::Result<Checked, Refusal> {
+        let image = self.load_preimage(p, pre)?;
+        let merged = if self.o.three_way {
+            match self.try_threeway(p, pre, direct, rule, ws) {
+                Err(Refusal::Rejected) if direct => return Err(Refusal::Rejected),
+                Err(Refusal::Rejected) => {
+                    err(self.o.quiet(), "Falling back to direct application...");
+                    None
+                }
+                merged => Some(merged?),
+            }
+        } else {
+            None
+        };
+        let checked = match merged {
+            Some((data, stages)) => Checked { data, applied: Vec::new(), stages },
+            None => {
+                let (data, applied) = self.apply_fragments(image, p, rule, ws)?;
+                Checked { data, applied, stages: None }
+            }
+        };
+
+        // `add_to_fn_table()`.
+        if let Some(new) = &p.new_name {
+            let patched = FnEntry::Patched { data: checked.data.clone(), mode: p.new_mode.unwrap_or(0) };
+            self.fn_table.insert(new.clone(), patched);
+        }
+        if let Some(old) = p.old_name.as_ref().filter(|_| p.new_name.is_none() || p.is_rename) {
+            self.fn_table.insert(old.clone(), FnEntry::WasDeleted);
+        }
+        if p.is_delete && !checked.data.is_empty() {
+            return self.refuse(format_args!("removal patch leaves file contents"));
+        }
+        Ok(checked)
+    }
+
+    fn is_beyond_symlink(&self, path: &str) -> bool {
+        path_is_beyond_symlink(path, &self.kept_symlinks, &self.removed_symlinks, self.index.as_deref())
+    }
+}
+
+/// `has_symlink_leading_path()` from the top of the worktree, which is the current directory.
+fn beyond_worktree_symlink(path: &str) -> bool {
+    super::check_ignore::has_symlink_leading_path(Path::new(""), path.as_bytes().as_bstr())
+}
+
+/// `write_out_one_reject()` (apply.c:4729-4815) for a patch some hunk of which was rejected: say
+/// which, and leave those in `<path>.rej`.
+fn write_out_one_reject(p: &Patch, applied: &[bool], quiet: bool) {
+    use std::io::Write;
+    let rejects = applied.iter().filter(|&&ok| !ok).count();
+    let noun = if rejects == 1 { "reject" } else { "rejects" };
+    err(quiet, &format!("Applying patch {} with {rejects} {noun}...", say_patch_name(p)));
+
+    let new = p.new_name.as_deref().unwrap_or_default();
+    let name = format!("{new}.rej");
+    let create = || std::fs::OpenOptions::new().write(true).create_new(true).open(&name);
+    let cannot = |what: &str, e: std::io::Error| {
+        err(quiet, &format!("error: cannot {what}: {}", crate::external::strerror(&e)));
+    };
+    let mut file = match create() {
+        Ok(file) => file,
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return cannot(&format!("open {name}"), e),
+        Err(_) => {
+            if let Err(e) = std::fs::remove_file(&name) {
+                return cannot(&format!("unlink '{name}'"), e);
+            }
+            match create() {
+                Ok(file) => file,
+                Err(e) => return cannot(&format!("open {name}"), e),
+            }
+        }
+    };
+    let mut body = format!("diff a/{new} b/{new}\t(rejected hunks)\n").into_bytes();
+    for (nth, (hunk, ok)) in p.hunks.iter().zip(applied).enumerate() {
+        if *ok {
+            err(quiet, &format!("Hunk #{} applied cleanly.", nth + 1));
+            continue;
+        }
+        err(quiet, &format!("Rejected hunk #{}.", nth + 1));
+        body.extend_from_slice(&hunk.raw);
+        if hunk.raw.last() != Some(&b'\n') {
+            body.push(b'\n');
+        }
+    }
+    let _ = file.write_all(&body);
 }
 
 /// A single file's patch: the extended header facts plus its hunks.
@@ -2985,52 +2670,49 @@ struct Hunk {
 // hunk placement — port of apply.c:find_pos / match_fragment
 // ---------------------------------------------------------------------------
 
-/// Apply every hunk of `p` to `image` in order. On failure returns the index of
-/// the failing hunk (the caller reads its `old_pos`/`pre` for git's
-/// `patch failed: <path>:<n>` and verbose `while searching for:` diagnostics).
-/// With `no_add`, the post-image drops the added lines, leaving only context.
+/// `apply_fragments()` (apply.c:3368-3390) for a text patch: place every hunk of `p` in `image`.
+/// `label` is the name the diagnostics use, `rule` the patch's whitespace rule. The result says per
+/// hunk whether it applied, which only `--reject` ever sees as `false`; `Err` is a hunk that did
+/// not apply without it.
+#[allow(clippy::too_many_arguments)]
 fn apply_hunks(
     image: &mut Vec<Vec<u8>>,
     p: &Patch,
-    unidiff_zero: bool,
-    no_add: bool,
-    // `-C<n>`: the fewest context lines a hunk may be reduced to before it is called
-    // a failure. `None` keeps every context line, which is git's default.
-    p_context: Option<usize>,
-    // `state->ws_ignore_action == ignore_ws_change`.
-    ignore_ws: bool,
-    // `Some(patch->ws_rule)` when `state->ws_error_action == correct_ws_error`, which
-    // is what lets `match_fragment()` retry a failed placement after fixing the
-    // whitespace on both sides (apply.c:2705-2806).
-    ws_fix: Option<u32>,
-    // `state->allow_overlap`: do not mark the lines a fragment wrote as `LINE_PATCHED`,
-    // so a later fragment of the same patch may match against them.
-    allow_overlap: bool,
-    v: Verbosity,
-    // `state->apply_with_reject`: a fragment that will not land is recorded and the
-    // rest are still tried, instead of failing the whole patch at the first one.
-    reject: bool,
-    // The name a failure is reported against (`apply_fragments()`' `name`).
+    rule: u32,
     label: &str,
-) -> Result<Vec<bool>, usize> {
+    spans: &InputSpans,
+    ws: &mut WsState,
+    o: &Opts,
+) -> Result<Vec<bool>, ()> {
+    use super::diff_color::WS_BLANK_AT_EOF;
+    let v = verbosity(o);
+    let fix = ws.action == WsAction::Fix;
     let mut applied = Vec::with_capacity(p.hunks.len());
-    // `img->line[].flag`, carrying `LINE_PATCHED` for every line an earlier fragment
-    // of this patch has already written (apply.c:2969-2971). It keeps the second hunk
-    // of a patch from matching against the first hunk's own output; `--allow-overlap`
-    // is precisely "stop setting this".
+    // `LINE_PATCHED`: an image line an earlier hunk of this patch wrote, which no
+    // later hunk may match unless `--allow-overlap` is given.
     let mut patched: Vec<bool> = vec![false; image.len()];
     for (idx, h) in p.hunks.iter().enumerate() {
-        let Some(placed) = place_with_context(
+        let (new_blank_lines, first_blank) = new_blank_lines_at_end(h, o.no_add);
+        let mut h = h.clone();
+        if fix && ws.errors > 0 && !o.no_add {
+            for (line, _) in h.post.iter_mut().zip(&h.post_common).filter(|(_, &common)| !common) {
+                let (fixed_line, fixed) = ws_fix_copy(line, rule);
+                *line = fixed_line;
+                ws.applied_after_fixing += usize::from(fixed);
+            }
+        }
+        let Some(mut placed) = place_hunk(
             image.as_slice(),
             &patched,
-            h,
-            unidiff_zero,
-            p_context,
-            ignore_ws,
-            ws_fix,
+            &h,
+            o.unidiff_zero,
+            o.p_context,
+            o.ignore_ws,
+            fix.then_some(rule),
+            o.allow_overlap,
         ) else {
-            // apply.c:3369-3374 — the diagnostics come first either way; only what
-            // happens next differs.
+            // `error(_("while searching for:\n%.*s"))` is a `verbosity > normal`
+            // line, and it is the preimage the placement scan was looking for.
             if v.verbose {
                 let pre: Vec<u8> = h.pre.concat();
                 err(
@@ -3039,24 +2721,62 @@ fn apply_hunks(
                 );
             }
             err(v.quiet, &format!("error: patch failed: {label}:{}", h.old_pos));
-            if !reject {
-                return Err(idx);
+            if !o.reject {
+                return Err(());
             }
             applied.push(false);
             continue;
         };
+        let mut hunk = placed.hunk.take().unwrap_or(h);
+        // apply.c:3185-3204: blank lines the hunk leaves at the end of the file.
+        if new_blank_lines > 0
+            && hunk.pre.len() + placed.at >= image.len()
+            && rule & WS_BLANK_AT_EOF != 0
+            && ws.action != WsAction::Silent
+        {
+            ws.record(WS_BLANK_AT_EOF, b"+", spans.location(first_blank));
+            if fix {
+                hunk.post.truncate(hunk.post.len().saturating_sub(new_blank_lines));
+                hunk.post_common.truncate(hunk.post.len());
+            }
+            ws.stop_apply |= ws.action == WsAction::Error;
+        }
         placed.report(idx + 1, v);
-        let hunk = placed.hunk.as_ref().unwrap_or(h);
-        let repl = replacement(image.as_slice(), placed.at, hunk, no_add, ignore_ws);
+        let repl = replacement(image.as_slice(), placed.at, &hunk, o.no_add, o.ignore_ws);
         let written = repl.len();
-        image.splice(placed.at..placed.at + hunk.pre.len(), repl);
-        patched.splice(
-            placed.at..placed.at + hunk.pre.len(),
-            std::iter::repeat_n(!allow_overlap, written),
-        );
+        // `update_image()`: a preimage of blank lines may reach past the end of the file.
+        let end = image.len().min(placed.at + hunk.pre.len());
+        image.splice(placed.at..end, repl);
+        patched.splice(placed.at..end, std::iter::repeat_n(!o.allow_overlap, written));
         applied.push(true);
     }
     Ok(applied)
+}
+
+/// `new_blank_lines_at_end` and `found_new_blank_lines_at_end` of `apply_one_fragment()`
+/// (apply.c:3014-3110): how many blank lines the hunk adds after its last non-blank one, and the
+/// input line of the first. Blank context between them does not end the run; the marker line of an
+/// incomplete line does.
+fn new_blank_lines_at_end(h: &Hunk, no_add: bool) -> (usize, usize) {
+    let (mut count, mut first) = (0, 0);
+    for &(input_idx, marker, idx) in &h.body {
+        let Some(line) = (if marker == b'+' { h.post.get(idx) } else { h.pre.get(idx) }) else {
+            continue;
+        };
+        let blank = super::diff_color::ws_blank_line(line);
+        if marker == b'+' && blank && !no_add {
+            if count == 0 {
+                first = input_idx;
+            }
+            count += 1;
+        } else if !(marker == b' ' && blank && !line.is_empty()) {
+            count = 0;
+        }
+        if line.last() != Some(&b'\n') && !h.eof_fudge {
+            count = 0;
+        }
+    }
+    (count, first)
 }
 
 /// `state->apply_verbosity` for this run.
@@ -3176,7 +2896,8 @@ fn replacement(
 /// takes the front, and the separate `trailing > leading` test then takes the back
 /// off the already-shortened form), which is why the counts it reports can drop by
 /// two at a time.
-fn place_with_context(
+#[allow(clippy::too_many_arguments)]
+fn place_hunk(
     image: &[Vec<u8>],
     patched: &[bool],
     h: &Hunk,
@@ -3184,6 +2905,7 @@ fn place_with_context(
     p_context: Option<usize>,
     ignore_ws: bool,
     ws_fix: Option<u32>,
+    allow_overlap: bool,
 ) -> Option<Placed> {
     let mut cur = h.clone();
     // apply.c:3134 — `pos = frag->newpos ? (frag->newpos - 1) : 0`, which the
@@ -3202,12 +2924,14 @@ fn place_with_context(
     // satisfied at once and no reduction happens unless `-C<n>` asked for one.
     let floor = p_context.unwrap_or(usize::MAX);
     loop {
+        // "trust `match_end` more than `match_beginning`" under --allow-overlap (apply.c:2839-2847).
+        let at_start = match_beginning && !(allow_overlap && match_end && image.len() != cur.pre.len());
         if let Some((at, fixed)) = find_pos(
             image,
             patched,
             &cur.pre,
             expected,
-            match_beginning,
+            at_start,
             match_end,
             ignore_ws,
             ws_fix,
@@ -3262,6 +2986,20 @@ fn place_with_context(
             cur.eof_fudge = false;
         }
     }
+}
+
+/// [`place_hunk`] without `--allow-overlap`.
+#[cfg(test)]
+fn place_with_context(
+    image: &[Vec<u8>],
+    patched: &[bool],
+    h: &Hunk,
+    unidiff_zero: bool,
+    p_context: Option<usize>,
+    ignore_ws: bool,
+    ws_fix: Option<u32>,
+) -> Option<Placed> {
+    place_hunk(image, patched, h, unidiff_zero, p_context, ignore_ws, ws_fix, false)
 }
 
 /// `update_pre_post_images()` (apply.c:2433-2494) for the `correct_ws_error` retry:
@@ -3389,23 +3127,34 @@ fn matches_at(
     ws_fix: Option<u32>,
     eof_fudge: bool,
 ) -> Option<Option<Vec<Vec<u8>>>> {
-    if at + pre.len() > image.len() {
+    // `preimage_limit`: how much of the preimage has to lie in the file. Only when blank lines at
+    // the end of the file are being removed may the rest of it reach past the end (apply.c:2626-2653).
+    let limit = if at + pre.len() <= image.len() {
+        if match_end && at + pre.len() != image.len() {
+            return None;
+        }
+        pre.len()
+    } else if ws_fix.is_some_and(|rule| rule & super::diff_color::WS_BLANK_AT_EOF != 0) {
+        image.len() - at
+    } else {
+        return None;
+    };
+    if match_beginning && at != 0 {
         return None;
     }
     // "Quick hash check" (apply.c:2648-2655): a line an earlier fragment of this same
     // patch already wrote is off limits, so a hunk cannot match text the patch itself
     // produced. `--allow-overlap` is the flag that stops the marking in the first
     // place (apply.c:2969), which is why nothing here consults it.
-    if patched[at..at + pre.len()].iter().any(|&p| p) {
+    if patched[at..at + limit].iter().any(|&p| p) {
         return None;
     }
-    if match_end && at + pre.len() != image.len() {
-        return None;
-    }
-    if match_beginning && at != 0 {
-        return None;
-    }
-    if eof_fudge && !pre.is_empty() {
+    if limit < pre.len() {
+        // "There must be one non-blank context line that match a line before the end of img."
+        if pre[..limit].iter().all(|line| super::diff_color::ws_blank_line(line)) {
+            return None;
+        }
+    } else if eof_fudge && !pre.is_empty() {
         let last = pre.len() - 1;
         let ends_the_file = !match_end || image[at + last].len() == pre[last].len();
         if ends_the_file && image[at..at + last] == pre[..last] && image[at + last].starts_with(&pre[last]) {
@@ -3414,31 +3163,27 @@ fn matches_at(
     } else if image[at..at + pre.len()] == *pre {
         return Some(None);
     }
-    // `match_fragment()` tries the byte-exact comparison first and only then, under
-    // `--ignore-whitespace`, `line_by_line_fuzzy_match()`. Its trailing check that
-    // whatever of the pre-image runs past EOF is blank cannot fire here: the
-    // pre-image is only allowed to overrun the file under `--whitespace=fix`
-    // (`correct_ws_error`), and the length test above has already ruled it out.
+    // `line_by_line_fuzzy_match()`: every line of the preimage in the file has to match with its
+    // whitespace runs collapsed, and what lies past the end has to be blank. It decides on its own;
+    // the whitespace correction below is not consulted.
     if ignore_ws {
-        return image[at..at + pre.len()]
-            .iter()
-            .zip(pre)
-            .all(|(a, b)| fuzzy_matchlines(a, b))
-            .then_some(None);
+        return (image[at..at + limit].iter().zip(pre).all(|(a, b)| fuzzy_matchlines(a, b))
+            && pre[limit..].iter().all(|line| super::diff_color::ws_blank_line(line)))
+        .then_some(None);
     }
-    // "The hunk does not apply byte-by-byte, but the hash says it might with
-    // whitespace fuzz. We weren't asked to ignore whitespace, we were asked to
-    // correct whitespace errors, so let's try matching after whitespace correction."
-    // (apply.c:2711-2718.) Both sides go through `ws_fix_copy()` and must come out
-    // equal; what the hunk then applies is the **fixed pre-image**, which
-    // `update_pre_post_images()` (apply.c:2433-2494) installs over the pre-image and
-    // over the post-image's context lines.
+
+    // apply.c:2724-2818: the preimage was based on a version before or after the tree had its
+    // whitespace fixed, so compare the two with both corrected.
     let rule = ws_fix?;
     let mut fixed: Vec<Vec<u8>> = Vec::with_capacity(pre.len());
-    for (want, have) in pre.iter().zip(&image[at..at + pre.len()]) {
-        let (want_fixed, _) = ws_fix_default(want, rule);
-        let (have_fixed, _) = ws_fix_default(have, rule);
-        if want_fixed != have_fixed {
+    for (j, want) in pre.iter().enumerate() {
+        let (want_fixed, _) = ws_fix_copy(want, rule);
+        let matches = if j < limit {
+            want_fixed == ws_fix_copy(&image[at + j], rule).0
+        } else {
+            super::diff_color::ws_blank_line(&want_fixed)
+        };
+        if !matches {
             return None;
         }
         fixed.push(want_fixed);
@@ -3513,6 +3258,26 @@ impl std::error::Error for CorruptPatch {}
 /// `error()` and unwound to exit 128 exactly as a corrupt fragment is.
 #[derive(Debug)]
 struct HeaderError(String);
+
+/// A binary hunk that does not parse. Unlike [`HeaderError`] it only ends the input: what was
+/// read before it is still applied (`parse_chunk()` returning -1, apply.c:2301-2302, :4910-4916).
+#[derive(Debug)]
+struct BinaryError(String);
+
+impl std::fmt::Display for BinaryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BinaryError {}
+
+/// What ended the parse of an input before its last line, and as much of the patch it happened in
+/// as had been read, whose whitespace errors are reported ahead of it.
+struct ParseStop {
+    error: anyhow::Error,
+    partial: Option<Patch>,
+}
 
 impl std::fmt::Display for HeaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3590,79 +3355,106 @@ fn txt(line: &[u8]) -> String {
     String::from_utf8_lossy(&line[..end]).into_owned()
 }
 
-/// Scan the whole input for patch headers, skipping any surrounding prose
-/// (commit messages, mail headers) as git does.
+/// [`parse_chunks`] for a well-formed input, whose patches are not required to change anything.
+#[cfg(test)]
 fn parse_patches(
     lines: &[&[u8]],
     strip: usize,
-    // `state->p_value_known`: `-p<n>` was given, so no traditional patch may infer
-    // its own value.
     strip_explicit: bool,
-    // The invocation prefix, which `guess_p_value()` matches names against, and
-    // `--directory=<root>` (slash-terminated), which it prepends first.
     prefix: &str,
     root: &str,
     recount: bool,
     spans: &InputSpans,
 ) -> Result<Vec<Patch>> {
+    match parse_chunks(lines, strip, strip_explicit, prefix, root, recount, false, spans) {
+        (_, Some(stop)) => Err(stop.error),
+        (patches, None) => Ok(patches),
+    }
+}
+
+/// `apply_patch()`'s loop over `parse_chunk()` (apply.c:4901-4945, :2263-2340): every patch of one
+/// input, and what stopped it early if anything did. `demand_change` is `state->apply ||
+/// state->check`, under which a text patch has to have a hunk or change some metadata.
+#[allow(clippy::too_many_arguments)]
+fn parse_chunks(
+    lines: &[&[u8]],
+    strip: usize,
+    // `state->p_value_known`: an explicit `-p` (even `-p1`) turns the guessing off.
+    strip_explicit: bool,
+    prefix: &str,
+    root: &str,
+    recount: bool,
+    demand_change: bool,
+    spans: &InputSpans,
+) -> (Vec<Patch>, Option<ParseStop>) {
     let mut out = Vec::new();
-    // `state->p_value` / `state->p_value_known`: the running pair
-    // `parse_traditional_patch()` fixes on the first traditional patch whose two
-    // name lines agree, and every later patch in the same input then reuses.
+    // `state->p_value` / `state->p_value_known`: a guess that both sides of one
+    // traditional patch agree on settles the value for the rest of the input.
     let mut strip = strip;
     let mut known = strip_explicit;
+    let mut left: usize = lines.iter().map(|l| l.len()).sum();
     let mut i = 0;
+    let stop = |error: anyhow::Error, partial| Some(ParseStop { error, partial });
     while i < lines.len() {
-        let l = txt(lines[i]);
-        if l.starts_with("diff --git ") {
-            let (p, next) = parse_one(lines, i, strip, true, recount, spans)?;
-            i = next;
-            out.push(p);
-        } else if l.starts_with("--- ")
-            && lines.get(i + 1).map(|n| txt(n).starts_with("+++ ")) == Some(true)
-        {
-            if !known {
-                // `parse_traditional_patch()` (apply-lib.c:865): guess from both
-                // sides, let a `/dev/null` side defer to the other, and adopt the
-                // value only when the two agree.
-                let p = guess_p_value(&txt(lines[i])[4..], root, prefix);
-                let q = guess_p_value(&txt(lines[i + 1])[4..], root, prefix);
-                let p = p.or(q);
-                if let (Some(p), Some(q)) = (p, q) {
-                    if p == q {
-                        strip = p;
-                        known = true;
-                    }
-                }
-            }
-            let (p, next) = parse_one(lines, i, strip, false, recount, spans)?;
-            i = next;
-            out.push(p);
-        } else if lines[i].len() >= 6
-            && lines[i].starts_with(b"@@ -")
-            && lines[i].ends_with(b"\n")
-            && hunk_range(&l).is_some()
-        {
-            // `find_header()` (apply.c:1616-1628): a well-formed fragment header
-            // met while looking for a file header is "a sign that we didn't find a
-            // header, and that a patch has become corrupted/broken up".
+        let line = lines[i];
+        if line.len() >= 6 && line.starts_with(b"@@ -") && line.ends_with(b"\n") && hunk_range(&txt(line)).is_some() {
+            // "Make sure we don't find any unconnected patch fragments" (apply.c:1624).
             let (name, linenr) = spans.location(i);
-            let shown = &lines[i][..lines[i].len() - 1];
-            return Err(anyhow::Error::new(HeaderError(format!(
+            let shown = &line[..line.len() - 1];
+            let error = HeaderError(format!(
                 "patch fragment without header at {name}:{linenr}: {}",
                 shown.to_str_lossy()
-            ))));
-        } else {
-            i += 1;
+            ));
+            return (out, stop(error.into(), None));
         }
+        if line.len() >= 6 && left < line.len() + 6 {
+            break;
+        }
+        let git_style = line.len() >= 11 && line.starts_with(b"diff --git ");
+        // "--- followed by +++ ?", and by at least the start of a hunk (apply.c:1660-1671).
+        let traditional = !git_style
+            && line.len() >= 6
+            && line.starts_with(b"--- ")
+            && lines.get(i + 1).is_some_and(|next| {
+                next.starts_with(b"+++ ")
+                    && left >= next.len() + 14
+                    && lines.get(i + 2).is_some_and(|hunk| hunk.starts_with(b"@@ -"))
+            });
+        if traditional && !known {
+            // parse_traditional_patch() (apply.c:877-886): guess from both sides,
+            // the first falling back to the second, and only believe the guess
+            // when they agree.
+            let q = guess_p_value(&txt(lines[i + 1])[4..], root, prefix);
+            let p = guess_p_value(&txt(line)[4..], root, prefix).or(q);
+            if let (Some(p), Some(q)) = (p, q) {
+                if p == q {
+                    strip = p;
+                    known = true;
+                }
+            }
+        }
+        let mut next = i + 1;
+        if git_style || traditional {
+            let mut partial = None;
+            match parse_one(lines, i, strip, git_style, recount, spans, &mut partial) {
+                Ok(Some((p, end))) => {
+                    next = end;
+                    if demand_change && p.hunks.is_empty() && !p.binary && !metadata_changes(&p) {
+                        let (name, linenr) = spans.location(next);
+                        let error = HeaderError(format!("patch with only garbage at {name}:{linenr}"));
+                        return (out, stop(error.into(), None));
+                    }
+                    out.push(p);
+                }
+                // "if (git_hdr_len <= len) continue;" (apply.c:1654-1655).
+                Ok(None) => {}
+                Err(error) => return (out, stop(error, partial)),
+            }
+        }
+        left -= lines[i..next].iter().map(|l| l.len()).sum::<usize>();
+        i = next;
     }
-    // "Empty patch cannot be applied if it is a text patch without metadata
-    // change" (apply.c): a header with no fragments, no binary payload and nothing
-    // `metadata_changes()` recognises leaves nothing to do, and git's list never
-    // gets it — which is what turns a lone `diff --git a/x b/x` into
-    // `No valid patches in input`.
-    out.retain(|p| !p.hunks.is_empty() || p.binary || metadata_changes(p));
-    Ok(out)
+    (out, None)
 }
 
 /// `metadata_changes()` (apply.c): whether a fragment-less patch still says
@@ -3675,6 +3467,22 @@ fn metadata_changes(p: &Patch) -> bool {
         || matches!((p.old_mode, p.new_mode), (Some(a), Some(b)) if a != b)
 }
 
+/// Is `patch->is_new` still -1 (apply.c:1610, :1972-1974)? A traditional patch names no file as
+/// created, so one whose only hunk has no old lines may be either a creation or an addition to an
+/// empty file, which `check_preimage()` decides.
+fn maybe_new(p: &Patch) -> bool {
+    undecided(p) && p.hunks.iter().all(|h| h.pre.is_empty())
+}
+
+/// Is `patch->is_delete` still -1 (apply.c:1975-1977)? Nothing decides that one later.
+fn maybe_delete(p: &Patch) -> bool {
+    undecided(p) && p.hunks.iter().all(|h| h.post.is_empty())
+}
+
+fn undecided(p: &Patch) -> bool {
+    !p.is_toplevel_relative && !p.is_new && !p.is_delete && p.hunks.len() <= 1
+}
+
 /// Parse one file's patch beginning at `start`, returning it and the index of
 /// the first line after it.
 fn parse_one(
@@ -3684,7 +3492,8 @@ fn parse_one(
     git_style: bool,
     recount: bool,
     spans: &InputSpans,
-) -> Result<(Patch, usize)> {
+    partial: &mut Option<Patch>,
+) -> Result<Option<(Patch, usize)>> {
     let mut p = Patch {
         old_name: None,
         new_name: None,
@@ -3710,9 +3519,8 @@ fn parse_one(
     // the two together in `parse_traditional_patch()` rather than one at a time,
     // so the pair is only usable once both have been read.
     let (mut trad_old, mut trad_new) = (None, None);
-    // `parse_chunk()`'s handover to `parse_binary()`: `(line the header parse
-    // stopped at, first line after the binary section)`.
-    let mut binary_stop: Option<(usize, usize)> = None;
+    // `patch->extension_linenr`.
+    let mut extension_line = 0;
 
     // `patch->def_name` (apply.c): the name off the `diff --git` line is only a
     // *fallback*. `parse_git_diff_header()` installs it after the extended-header
@@ -3731,14 +3539,18 @@ fn parse_one(
     // Extended headers, then the `---`/`+++` pair, in whatever order they appear.
     while i < lines.len() {
         let l = txt(lines[i]);
-        // `parse_mode_line()` (apply.c): a mode `strtoul` cannot consume whole is
-        // `error("invalid mode at %s:%d: %s")` over the rest of the line — newline
-        // included, which is why the diagnostic is followed by a blank one — and
-        // unwinds to `git apply`'s exit 128.
+        if git_style && lines[i].last() != Some(&b'\n') {
+            break;
+        }
+        // The message quotes the rest of the input, not just the line (apply.c:1013-1017).
         let mode = |rest: &str| -> Result<u32> {
-            octal(rest).map_err(|_| {
+            parse_mode(rest).ok_or_else(|| {
                 let (file, line) = spans.location(i);
-                anyhow::Error::new(HeaderError(format!("invalid mode at {file}:{line}: {rest}\n")))
+                let following = lines[i + 1..].concat();
+                anyhow::Error::new(HeaderError(format!(
+                    "invalid mode at {file}:{line}: {rest}\n{}",
+                    String::from_utf8_lossy(&following)
+                )))
             })
         };
         // `gitdiff_newfile()` / `gitdiff_delete()` (apply.c:1027-1045): the side that
@@ -3761,10 +3573,10 @@ fn parse_one(
         } else if let Some(rest) = l.strip_prefix("old mode ") {
             // The pre-image mode drives the summary's `mode change` line.
             p.old_mode = Some(mode(rest)?);
-        } else if let Some(rest) = l.strip_prefix("rename from ") {
+        } else if let Some(rest) = l.strip_prefix("rename from ").or_else(|| l.strip_prefix("rename old ")) {
             p.is_rename = true;
             p.old_name = rename_path(rest, strip)?;
-        } else if let Some(rest) = l.strip_prefix("rename to ") {
+        } else if let Some(rest) = l.strip_prefix("rename to ").or_else(|| l.strip_prefix("rename new ")) {
             p.is_rename = true;
             p.new_name = rename_path(rest, strip)?;
         } else if let Some(rest) = l.strip_prefix("copy from ") {
@@ -3815,56 +3627,27 @@ fn parse_one(
             } else {
                 trad_new = Some(rest.to_string());
             }
-        } else if l.starts_with("GIT binary patch") || l.starts_with("Binary files ") {
-            p.binary = true;
-            let stop = i;
-            i += 1;
-            // `parse_binary()`: the forward payload, then the reverse one when the
-            // patch was written with `--binary`. A missing reverse half is not an
-            // error; a *corrupt* one is, and so is a corrupt forward half — both
-            // stop the parse with git's own `corrupt binary patch at <file>:<line>: `.
-            let corrupt = |idx: usize| -> anyhow::Error {
-                let (name, line) = spans.location(idx);
-                anyhow::Error::new(HeaderError(format!(
-                    "corrupt binary patch at {name}:{line}: "
-                )))
-            };
-            match parse_binary_block(lines, i) {
-                Err(at) => return Err(corrupt(at)),
-                Ok(Some((forward, next))) => {
-                    p.binary_forward = Some(forward);
-                    i = next;
-                    match parse_binary_block(lines, i) {
-                        Err(at) => return Err(corrupt(at)),
-                        Ok(Some((reverse, next))) => {
-                            p.binary_reverse = Some(reverse);
-                            i = next;
-                        }
-                        Ok(None) => {}
-                    }
-                }
-                Ok(None) => {}
-            }
-            // Consume whatever is left of the section.
-            while i < lines.len() {
-                let n = txt(lines[i]);
-                if n.starts_with("diff --git ") || n.starts_with("--- ") {
-                    break;
-                }
-                i += 1;
-            }
-            binary_stop = Some((stop, i));
-            break;
         } else {
             break;
+        }
+        if git_style {
+            // `check_header_line()` (apply.c:1342-1352).
+            let linenr = spans.location(i).1;
+            let extensions = [p.is_delete, p.is_new, p.is_rename, p.is_copy];
+            match extensions.iter().filter(|&&set| set).count() {
+                0 => {}
+                1 if extension_line == 0 => extension_line = linenr,
+                1 => {}
+                _ => {
+                    return Err(anyhow::Error::new(HeaderError(format!(
+                        "inconsistent header lines {extension_line} and {linenr}"
+                    ))))
+                }
+            }
         }
         i += 1;
     }
 
-    // `parse_git_diff_header()`'s `done:` (apply.c:1425), which every exit from the
-    // header table reaches: the line the parse stopped at is the one both
-    // filename diagnostics report.
-    let hdr_stop = binary_stop.map_or(i, |(stop, _)| stop);
     if !git_style {
         resolve_traditional(&mut p, trad_old.as_deref(), trad_new.as_deref(), strip)?;
     }
@@ -3877,29 +3660,40 @@ fn parse_one(
             p.new_name = Some(def.clone());
         }
     }
-    require_names(&p, git_style, strip, spans, if git_style { hdr_stop } else { start })?;
+    require_names(&p, git_style, strip, spans, if git_style { i } else { start })?;
     // The second check `parse_git_diff_header()` makes once the fallback has had
     // its chance: a header that named one side and not the other, without saying
     // the other side is absent, is not a patch.
     if git_style
         && ((p.new_name.is_none() && !p.is_delete) || (p.old_name.is_none() && !p.is_new))
     {
-        let (file, line) = spans.location(hdr_stop);
+        let (file, line) = spans.location(i);
         return Err(anyhow::Error::new(HeaderError(format!(
             "git diff header lacks filename information at {file}:{line}"
         ))));
     }
 
-    if let Some((_, next)) = binary_stop {
-        return Ok((normalise(p)?, next));
+    if git_style && i == start + 1 {
+        return Ok(None);
     }
 
-    while i < lines.len() && txt(lines[i]).starts_with("@@ ") {
-        let (h, added, deleted, next) = parse_hunk(lines, i, recount, spans)?;
+    while i < lines.len() && lines[i].starts_with(b"@@ -") {
+        let mut partial_hunk = None;
+        let (h, added, deleted, next) = match parse_hunk(lines, i, recount, spans, &mut partial_hunk) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                p.hunks.extend(partial_hunk);
+                *partial = Some(normalise(p)?);
+                return Err(e);
+            }
+        };
         p.added += added;
         p.deleted += deleted;
         p.hunks.push(h);
         i = next;
+    }
+    if p.hunks.is_empty() {
+        i = parse_binary(&mut p, lines, i, spans)?;
     }
 
     // The tail of `parse_single_patch()` (apply.c:1967-1970): a creation cannot
@@ -3916,7 +3710,40 @@ fn parse_one(
         return Err(anyhow::Error::new(HeaderError(format!("deleted file {name} still has contents"))));
     }
 
-    Ok((normalise(p)?, i))
+    Ok(Some((normalise(p)?, i)))
+}
+
+/// What `parse_chunk()` makes of a header no hunk follows (apply.c:2290-2325): a `GIT binary patch`
+/// with its one or two blocks (`parse_binary()`, apply.c:2143-2192), or the line `diff` prints for
+/// binary files that differ. Returns the line to go on from.
+fn parse_binary(p: &mut Patch, lines: &[&[u8]], i: usize, spans: &InputSpans) -> Result<usize> {
+    let Some(&line) = lines.get(i) else { return Ok(i) };
+    if line == b"GIT binary patch\n" {
+        let corrupt = |(idx, text): (usize, String)| {
+            let (name, linenr) = spans.location(idx);
+            anyhow::Error::new(BinaryError(format!("corrupt binary patch at {name}:{linenr}: {text}")))
+        };
+        let Some((forward, mut next)) = parse_binary_block(lines, i + 1).map_err(corrupt)? else {
+            // "there has to be one hunk (forward hunk)"
+            let (name, linenr) = spans.location(i);
+            return Err(anyhow::Error::new(BinaryError(format!(
+                "unrecognized binary patch at {name}:{linenr}"
+            ))));
+        };
+        // "Not having reverse hunk is not an error, but having a corrupt reverse hunk is."
+        if let Some((reverse, end)) = parse_binary_block(lines, next).map_err(corrupt)? {
+            p.binary_reverse = Some(reverse);
+            next = end;
+        }
+        p.binary_forward = Some(forward);
+        p.binary = true;
+        return Ok(next);
+    }
+    if line.ends_with(b" differ\n") && (line.starts_with(b"Binary files ") || line.starts_with(b"Files ")) {
+        p.binary = true;
+        return Ok(i + 1);
+    }
+    Ok(i)
 }
 
 /// `gitdiff_verify_name()` (apply.c:929-974), for the `---` (`is_new_side` false)
@@ -3999,8 +3826,16 @@ fn resolve_traditional(
             // yields nothing.
             (None, def) => def,
         };
-        p.old_name = name.clone();
-        p.new_name = name;
+        if has_epoch_timestamp(first) {
+            p.is_new = true;
+            p.new_name = name;
+        } else if has_epoch_timestamp(second) {
+            p.is_delete = true;
+            p.old_name = name;
+        } else {
+            p.old_name = name.clone();
+            p.new_name = name;
+        }
     }
     Ok(())
 }
@@ -4065,6 +3900,7 @@ fn parse_hunk(
     start: usize,
     recount: bool,
     spans: &InputSpans,
+    partial: &mut Option<Hunk>,
 ) -> Result<(Hunk, usize, usize, usize)> {
     let header = txt(lines[start]);
     // `parse_fragment_header()` failing is `parse_fragment()` returning -1 while
@@ -4122,6 +3958,7 @@ fn parse_hunk(
         // `if (!len || line[len-1] != '\n') return -1;` — a last line cut off before its
         // newline is not a body line, and the line reported is that line itself.
         if raw.last() != Some(&b'\n') {
+            *partial = Some(h);
             return Err(spans.corrupt_at(start, i));
         }
         // A context line whose single leading space was stripped in transit is
@@ -4177,6 +4014,7 @@ fn parse_hunk(
     // reported is the one that stopped the scan, or the first line past the
     // input when it simply ended.
     if old_rem != 0 || new_rem != 0 {
+        *partial = Some(h);
         return Err(spans.corrupt_at(start, i));
     }
     // `if (!patch->recount && !deleted && !added) return -1;` — a fragment that
@@ -4185,6 +4023,7 @@ fn parse_hunk(
     // are then derived from the body, and an all-context body is how a hunk
     // whose `+`/`-` lines were mangled in transit still reaches `recount_diff`.
     if !recount && added == 0 && deleted == 0 {
+        *partial = Some(h);
         return Err(spans.corrupt_at(start, i));
     }
     // The fragment's verbatim bytes (header through the last consumed body line),
@@ -4273,15 +4112,134 @@ fn one_range(s: &str) -> Option<(usize, usize)> {
 // path handling
 // ---------------------------------------------------------------------------
 
-/// A `---`/`+++` header path: the name as [`name_end`] delimits it (traditional
-/// diffs append a timestamp after a tab), `/dev/null` meaning "this side does not
-/// exist".
+/// `find_name_traditional()` (apply.c:732-753): the name on a `---`/`+++` line of a traditional
+/// patch, which ends where a timestamp starts, or else at a tab.
 fn header_path(rest: &str, strip: usize) -> Result<Option<String>> {
-    let name = &rest[..name_end(rest)];
-    if is_dev_null(name) {
+    if is_dev_null(&rest[..name_end(rest)]) {
         return Ok(None);
     }
-    Ok(strip_path(&unquote(name)?, strip)?.map(|n| squash_slash(&n)))
+    let end = match diff_timestamp_len(rest.as_bytes()) {
+        0 => name_end(rest),
+        date_len => rest.len() - date_len,
+    };
+    Ok(strip_path(&unquote(&rest[..end])?, strip)?.map(|n| squash_slash(&n)))
+}
+
+/// The length of the last `pattern.len()` bytes of `line` if they match `pattern`, in which `0`
+/// stands for a digit and `+` for a sign; 0 otherwise.
+fn trailing_len(line: &[u8], pattern: &str) -> usize {
+    let Some(tail) = line.len().checked_sub(pattern.len()).map(|at| &line[at..]) else {
+        return 0;
+    };
+    let matches = tail.iter().zip(pattern.bytes()).all(|(&c, want)| match want {
+        b'0' => c.is_ascii_digit(),
+        b'+' => matches!(c, b'+' | b'-'),
+        _ => c == want,
+    });
+    if matches {
+        pattern.len()
+    } else {
+        0
+    }
+}
+
+/// `diff_timestamp_len()` (apply.c:624-664): how much of the end of `line` is a POSIX
+/// (`2010-07-05 19:41:17`) or GNU (`2010-07-05 19:41:17.620000023 -0500`) timestamp, with the
+/// blanks before it.
+fn diff_timestamp_len(line: &[u8]) -> usize {
+    if !line.last().is_some_and(u8::is_ascii_digit) {
+        return 0;
+    }
+    let mut end = line;
+    let cut = |end: &mut &[u8], n: usize| *end = &end[..end.len() - n];
+    let zone = match trailing_len(end, " +0000") {
+        0 => trailing_len(end, " +00:00"),
+        n => n,
+    };
+    cut(&mut end, zone);
+    let time = match trailing_len(end, " 00:00:00") {
+        // `fractional_time_len()`.
+        0 => {
+            let digits = end.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+            match end[..end.len() - digits].strip_suffix(b".") {
+                Some(whole) if digits > 0 => match trailing_len(whole, " 00:00:00") {
+                    0 => 0,
+                    n => n + digits + 1,
+                },
+                _ => 0,
+            }
+        }
+        n => n,
+    };
+    cut(&mut end, time);
+    let date = match trailing_len(end, "0000-00-00") {
+        0 => trailing_len(end, "00-00-00"),
+        n => n,
+    };
+    if date == 0 {
+        return 0;
+    }
+    cut(&mut end, date);
+    match end.last() {
+        Some(b'\t') => cut(&mut end, 1),
+        // "Whitespace damage."
+        Some(b' ') => {
+            let spaces = end.iter().rev().take_while(|&&b| b == b' ').count();
+            cut(&mut end, spaces);
+        }
+        _ => return 0,
+    }
+    line.len() - end.len()
+}
+
+/// `has_epoch_timestamp()` (apply.c:794-859): does the timestamp after the last tab of a
+/// `---`/`+++` line say 1970-01-01 00:00:00 UTC, in whatever zone? GNU diff puts it on the side
+/// that does not exist.
+fn has_epoch_timestamp(nameline: &str) -> bool {
+    let Some((_, stamp)) = nameline.rsplit_once('\t') else {
+        return false;
+    };
+    let (rest, epoch_hour) = if let Some(rest) = stamp.strip_prefix("1969-12-31 ") {
+        (rest, 24)
+    } else if let Some(rest) = stamp.strip_prefix("1970-01-01 ") {
+        (rest, 0)
+    } else {
+        return false;
+    };
+    // `^[0-2][0-9]:([0-5][0-9]):00(\.0+)? ([-+][0-2][0-9]:?[0-5][0-9])\n`
+    let Some((time, zone)) = rest.split_once(' ') else {
+        return false;
+    };
+    let pair = |s: &[u8], top: u8| match s {
+        [a, b] if (b'0'..=top).contains(a) && b.is_ascii_digit() => Some(i32::from((a - b'0') * 10 + b - b'0')),
+        _ => None,
+    };
+    let time = time.as_bytes();
+    if time.len() < 8 || time[2] != b':' || time[5..8] != *b":00" {
+        return false;
+    }
+    let fraction_is_zero = match &time[8..] {
+        [] => true,
+        [b'.', zeros @ ..] => !zeros.is_empty() && zeros.iter().all(|&b| b == b'0'),
+        _ => false,
+    };
+    let zone = zone.as_bytes();
+    let (zone_hour, zone_minute) = match zone.len() {
+        5 => (&zone[1..3], &zone[3..5]),
+        6 if zone[3] == b':' => (&zone[1..3], &zone[4..6]),
+        _ => return false,
+    };
+    let (Some(hour), Some(minute), Some(zone_hour), Some(zone_minute)) =
+        (pair(&time[..2], b'2'), pair(&time[3..5], b'5'), pair(zone_hour, b'2'), pair(zone_minute, b'5'))
+    else {
+        return false;
+    };
+    let offset = match zone[0] {
+        b'+' => zone_hour * 60 + zone_minute,
+        b'-' => -(zone_hour * 60 + zone_minute),
+        _ => return false,
+    };
+    fraction_is_zero && hour * 60 + minute - offset == epoch_hour * 60
 }
 
 /// A `rename from`/`rename to` name: `find_name()` with `terminate == 0` and one
@@ -4634,13 +4592,12 @@ pub(crate) fn verify_path(path: &str, mode: u32) -> bool {
 /// The three ways git finds that blob, in its order: the `index` line's id (however
 /// abbreviated) resolved against the object store; failing that, and only for a patch
 /// that adds and deletes no line, the path's current index entry (`get_current_oid`,
-/// a mode-only change); failing that, the run is over. Submodule (gitlink) pre-images
-/// are not read from a `Subproject commit` body here, so a gitlink patch takes the
-/// same route as any other.
+/// a mode-only change); failing that, the run is over. A submodule's comes
+/// from `preimage_oid_in_gitlink_patch()`.
 ///
 /// git's entries carry the stat `refresh_cache_entry()` fills in; these are zeroed,
 /// which no reader of a fake ancestor consults — `git am -3` uses it as a tree.
-fn build_fake_ancestor(patches: &[Patch], path: &str, quiet: bool) -> Result<bool> {
+fn build_fake_ancestor(patches: &[Patch], path: &str, reverse: bool, quiet: bool) -> Result<bool> {
     let repo = crate::setup::discover()?;
     let mut result = gix::index::File::from_state(
         gix::index::State::new(repo.object_hash()),
@@ -4653,8 +4610,18 @@ fn build_fake_ancestor(patches: &[Patch], path: &str, quiet: bool) -> Result<boo
             continue;
         }
         let name = p.old_name.as_deref().or(p.new_name.as_deref()).unwrap_or_default();
-        let id = match p.index_old.as_deref().and_then(|hex| blob_by_prefix(&repo, hex)) {
+        let prefix = p.preimage_id(reverse).map_or("", String::as_str);
+        let gitlink = p.old_mode.is_some_and(|mode| mode & S_IFMT == S_IFGITLINK);
+        let found = if gitlink { preimage_of_gitlink_patch(p, prefix, repo.object_hash()) } else { blob_by_prefix(&repo, prefix) };
+        let id = match found {
             Some(id) => id,
+            None if gitlink => {
+                err(
+                    quiet,
+                    &format!("error: sha1 information is lacking or useless for submodule {name}"),
+                );
+                return Ok(false);
+            }
             None if p.added == 0 && p.deleted == 0 => {
                 match current()
                     .and_then(|idx| idx.entry_by_path(name.as_bytes().as_bstr()).map(|e| e.id))
@@ -4677,8 +4644,7 @@ fn build_fake_ancestor(patches: &[Patch], path: &str, quiet: bool) -> Result<boo
                 return Ok(false);
             }
         };
-        // `make_cache_entry()` runs the name past `verify_path()` too.
-        let mode = p.old_mode.or(p.new_mode).unwrap_or(0o100644);
+        let mode = create_ce_mode(p.old_mode.unwrap_or(0));
         if !verify_path(name, mode) {
             err(quiet, &format!("error: invalid path '{name}'"));
             err(quiet, &format!("error: make_cache_entry failed for path '{name}'"));
@@ -4702,6 +4668,22 @@ fn build_fake_ancestor(patches: &[Patch], path: &str, quiet: bool) -> Result<boo
     // `do_write_locked_index()`'s `post-index-change` hook (read-cache.c:3166-3170).
     crate::index_racy::run_post_index_change(&repo);
     Ok(true)
+}
+
+/// `preimage_oid_in_gitlink_patch()` (apply.c:4220-4252): the commit a submodule patch starts from,
+/// read off its one `-Subproject commit` line when that agrees with the `index` line's `prefix`,
+/// or else the `index` line's own id if it is a full one.
+fn preimage_of_gitlink_patch(p: &Patch, prefix: &str, kind: gix::hash::Kind) -> Option<ObjectId> {
+    let from_hunk = || {
+        let [h] = &p.hunks[..] else { return None };
+        if h.old_pos != 1 || h.pre.len() != 1 || h.body.first()?.1 != b'-' {
+            return None;
+        }
+        let hex = h.pre[0].strip_prefix(b"Subproject commit ")?.strip_suffix(b"\n")?;
+        let id = ObjectId::from_hex(hex).ok().filter(|id| id.kind() == kind)?;
+        hex.starts_with(prefix.as_bytes()).then_some(id)
+    };
+    from_hunk().or_else(|| ObjectId::from_hex(prefix.as_bytes()).ok().filter(|id| id.kind() == kind))
 }
 
 /// `hold_lock_file_for_update(&lock, state->fake_ancestor, LOCK_DIE_ON_ERROR)` (apply.c:4243): the
@@ -4872,8 +4854,21 @@ fn quote_path(path: &str) -> String {
     crate::quote::quoted_name_string(path.as_bytes())
 }
 
-fn octal(s: &str) -> Result<u32> {
-    u32::from_str_radix(s.trim(), 8).map_err(|_| anyhow::anyhow!("corrupt file mode {s:?}"))
+/// `parse_mode_line()` (apply.c:1006-1021): `strtoul()` in base 8, which whitespace or the end of
+/// the line has to follow, brought down to a mode git records (`canon_mode()`, object.h:145-154).
+fn parse_mode(s: &str) -> Option<u32> {
+    let s = s.trim_start();
+    let digits = s.bytes().take_while(|b| (b'0'..=b'7').contains(b)).count();
+    if digits == 0 || !s.as_bytes().get(digits).is_none_or(|&b| c_space(b)) {
+        return None;
+    }
+    let mode = u32::from_str_radix(&s[..digits], 8).unwrap_or(u32::MAX);
+    Some(match mode & S_IFMT {
+        S_IFREG => S_IFREG | if mode & 0o100 != 0 { 0o755 } else { 0o644 },
+        S_IFLNK => S_IFLNK,
+        0o040000 => 0o040000,
+        _ => S_IFGITLINK,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5008,7 +5003,7 @@ fn stat_summary_line(files: usize, ins: usize, del: usize) -> String {
 /// `--summary`: git's `summary_patch_list` — one line per patch that creates,
 /// deletes, renames, or changes the mode of a file (pure content edits print
 /// nothing).
-fn render_summary(patches: &[Patch]) -> String {
+fn render_summary(patches: &[Patch], checked: bool) -> String {
     let mut out = String::new();
     for p in patches {
         // `summary_patch_list()` (apply.c:4382-4405): creation and deletion first,
@@ -5027,18 +5022,10 @@ fn render_summary(patches: &[Patch]) -> String {
                 _ => String::new(),
             }
         };
-        if p.is_new {
-            out.push_str(&format!(
-                " create mode {:06o} {}\n",
-                p.new_mode.unwrap_or(0),
-                p.new_name.as_deref().unwrap_or("")
-            ));
-        } else if p.is_delete {
-            out.push_str(&format!(
-                " delete mode {:06o} {}\n",
-                p.old_mode.unwrap_or(0),
-                p.old_name.as_deref().unwrap_or("")
-            ));
+        if p.is_new || (!checked && maybe_new(p)) {
+            out.push_str(&file_mode_name("create", p.new_mode, p.new_name.as_deref()));
+        } else if p.is_delete || maybe_delete(p) {
+            out.push_str(&file_mode_name("delete", p.old_mode, p.old_name.as_deref()));
         } else if p.is_rename || p.is_copy {
             out.push_str(&rename_line(p));
             out.push_str(&mode_change(false));
@@ -5054,6 +5041,15 @@ fn render_summary(patches: &[Patch]) -> String {
         }
     }
     out
+}
+
+/// `show_file_mode_name()` (apply.c:4342-4348).
+fn file_mode_name(what: &str, mode: Option<u32>, name: Option<&str>) -> String {
+    let name = name.unwrap_or("");
+    match mode.filter(|&mode| mode != 0) {
+        Some(mode) => format!(" {what} mode {mode:06o} {name}\n"),
+        None => format!(" {what} {name}\n"),
+    }
 }
 
 /// apply.c's `show_rename_copy`: strip the common leading *directory* prefix (whole
@@ -5200,248 +5196,15 @@ fn match_class(pat: &[u8], c: u8) -> Option<(bool, usize)> {
     Some((matched ^ negated, i))
 }
 
-/// The current bytes of `path`, preferring the result an earlier patch in this
-/// same run produced. `None` means the path does not exist.
-fn read_current(staged: &HashMap<String, Option<Vec<u8>>>, path: &str) -> Option<Vec<u8>> {
-    if let Some(entry) = staged.get(path) {
-        return entry.clone();
-    }
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() {
-        // A symlink's blob content is its target, with no trailing newline.
-        return Some(
-            std::fs::read_link(path)
-                .ok()?
-                .into_os_string()
-                .into_string()
-                .ok()?
-                .into_bytes(),
-        );
-    }
-    std::fs::read(path).ok()
-}
-
-fn create_leading_dirs(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    Ok(())
-}
-
-/// Create `path` fresh with `mode`, as git's `try_create_file` does: symlinks via
-/// `symlink(2)`, everything else opened `O_CREAT|O_EXCL` with 0777 or 0666 so the
-/// process umask decides the final permissions.
-#[cfg(unix)]
-fn write_created(path: &Path, mode: u32, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    if mode & 0o170000 == 0o120000 && !SYMLINKS_OFF.load(std::sync::atomic::Ordering::Relaxed) {
-        let target = String::from_utf8_lossy(data).into_owned();
-        std::os::unix::fs::symlink(&target, path)?;
-        return Ok(());
-    }
-    let perm = if mode & 0o100 != 0 && mode & 0o170000 != 0o120000 { 0o777 } else { 0o666 };
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(perm)
-        .open(path)?;
-    f.write_all(data)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_created(path: &Path, _mode: u32, data: &[u8]) -> Result<()> {
-    std::fs::write(path, data)?;
-    Ok(())
-}
-
-/// `create_one_file()` (apply.c:4549). The plain `O_CREAT|O_EXCL` create is only the
-/// first attempt; git has two recoveries under it, and without them a perfectly
-/// ordinary input fails:
-///
-/// * `ENOENT` — a leading directory is missing, so create them and retry
-///   (apply.c:4594). [`create_leading_dirs`] runs first here, which folds that in.
-/// * `EEXIST` — something is already at the path. git first tries `rmdir()` in case a
-///   *directory* is in the way (apply.c:4604-4611), then writes the content to
-///   `<path>~<pid>` and `rename()`s it over the top (apply.c:4613-4632).
-///
-/// The `EEXIST` arm is reached by anything that writes the same path twice in one
-/// run — two patches in one input against the same file, which is what `git
-/// format-patch`-style stacked patches look like once concatenated. Without it the
-/// second write returns raw `File exists (os error 17)` and the run dies mid-write.
-fn create_one_file(path: &Path, mode: u32, data: &[u8]) -> Result<()> {
-    create_leading_dirs(path)?;
-    let Err(first) = write_created(path, mode, data) else {
-        return Ok(());
-    };
-    let kind = first.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
-    // `if (errno == EEXIST || errno == EACCES)`: "We may be trying to create a file
-    // where a directory used to be." The C then rewrites `errno` to `EEXIST` whenever
-    // `lstat()` finds anything at the path that is not a directory, or is one it could
-    // remove, and only that rewritten `EEXIST` reaches the temporary-name loop.
-    //
-    // The one shape not reproduced is `EACCES` on a path that already exists as a
-    // non-directory, which the C would route into that loop. `O_CREAT|O_EXCL` reports
-    // `EEXIST` before it checks permissions, so the kernel cannot hand us that pair;
-    // a real `EACCES` here means an unwritable parent, where `lstat()` also fails and
-    // the C falls through to the error exactly as this does.
-    // `errno` as the C carries it into `if (errno == EEXIST)`: the rewrite only
-    // happens when `lstat()` finds a non-directory, or a directory `rmdir()` could
-    // remove. A directory `rmdir()` refuses leaves *its* errno in place, which is
-    // what makes `git apply` over a non-empty directory report `Directory not
-    // empty` instead of looping over temporary names.
-    let mut reason = first
-        .downcast_ref::<std::io::Error>()
-        .map_or_else(|| first.to_string(), io_msg);
-    let mut eexist = kind == Some(std::io::ErrorKind::AlreadyExists);
-    let mut was_dir = false;
-    if matches!(
-        kind,
-        Some(std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied)
-    ) {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() => match std::fs::remove_dir(path) {
-                Ok(()) => {
-                    eexist = true;
-                    was_dir = true;
-                }
-                Err(e) => {
-                    eexist = false;
-                    reason = io_msg(&e);
-                }
-            },
-            Ok(_) => eexist = true,
-            Err(_) => {}
-        }
-    }
-    if was_dir {
-        if write_created(path, mode, data).is_ok() {
-            return Ok(());
-        }
-    }
-    if !eexist {
-        bail!(
-            "unable to write file '{}' mode {mode:o}: {reason}",
-            path.to_string_lossy()
-        );
-    }
-    // `mkpathdup("%s~%u", path, nr)`, starting at the pid and counting up until a
-    // name is free, then renamed over the target.
-    let mut nr = std::process::id();
-    for _ in 0..1000 {
-        let tmp = path.with_file_name(format!(
-            "{}~{nr}",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        match write_created(&tmp, mode, data) {
-            Ok(()) => {
-                if std::fs::rename(&tmp, path).is_ok() {
-                    return Ok(());
-                }
-                let _ = std::fs::remove_file(&tmp);
-                break;
-            }
-            Err(e) if is_already_exists(&e) => nr = nr.wrapping_add(1),
-            Err(_) => break,
-        }
-    }
-    bail!(
-        "unable to write file '{}' mode {mode:o}: {reason}",
-        path.to_string_lossy()
-    );
-}
-
-/// `errno == EEXIST` on the temporary-name loop's create, which is the only thing
-/// that makes it try the next number (apply.c:4627). `write_created()` wraps
-/// `std::io::Error` in `anyhow`, so the kind has to be recovered rather than matched
-/// on directly.
-fn is_already_exists(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<std::io::Error>().map(std::io::Error::kind)
-        == Some(std::io::ErrorKind::AlreadyExists)
-}
-
-/// After removing a file, drop the directories it emptied, exactly as git's
-/// `remove_path` does. Stops at the first non-empty (or non-removable) parent.
-fn prune_empty_parents(path: &Path) {
-    let mut dir: PathBuf = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => return,
-    };
-    while std::fs::remove_dir(&dir).is_ok() {
-        match dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => dir = p.to_path_buf(),
-            _ => break,
-        }
-    }
-}
-
-/// An io error's message without Rust's ` (os error N)` suffix, so our stderr
-/// reads like git's `strerror`-based output.
-fn io_msg(e: &std::io::Error) -> String {
-    let s = e.to_string();
-    match s.find(" (os error ") {
-        Some(i) => s[..i].to_string(),
-        None => s,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // whitespace checking — apply.c's ws_check path
 // ---------------------------------------------------------------------------
-
-/// One line the whitespace check will look at: `(index into the input,
-/// index of the hunk, the `' '`/`'+'` marker, index into that hunk's `post` (for
-/// `'+'`) or `pre` (for `' '`), the `patch->ws_rule` in force when
-/// `parse_fragment()` reached it)`.
-type WsTarget = (usize, usize, u8, usize, u32);
 
 /// `check_old_for_crlf()` (apply.c:1716): a context or removed line that ends `\r\n`
 /// means the *pre-image* is a CRLF file, so the `\r` the patch adds back on every
 /// line is not a whitespace error.
 fn ends_with_crlf(line: &[u8]) -> bool {
     line.ends_with(b"\r\n")
-}
-
-/// Walk one patch's fragments the way `parse_fragment()` (apply.c:1802-1881) does,
-/// carrying `patch->ws_rule` along, and collect every line the check applies to.
-///
-/// The order is load-bearing: `check_old_for_crlf()` only ORs `WS_CR_AT_EOL` in as it
-/// meets a CRLF pre-image line, so a `+` line *ahead* of the first such line is still
-/// checked under the strict rule and is reported as `trailing whitespace`. `-R` has
-/// already inverted the markers ([`Patch::reverse`]), which is how the C's
-/// `apply_in_reverse` tests are expressed here.
-///
-/// `patch->ws_rule` is per patch, not per fragment, so a CRLF line in one hunk
-/// relaxes the hunks after it too.
-fn ws_targets(p: &Patch, base: u32, context_too: bool) -> Vec<WsTarget> {
-    let mut rule = base;
-    let mut out = Vec::new();
-    for (hunk_idx, h) in p.hunks.iter().enumerate() {
-        for &(input_idx, marker, idx) in &h.body {
-            if marker == b'+' {
-                out.push((input_idx, hunk_idx, b'+', idx, rule));
-                continue;
-            }
-            if h.pre.get(idx).is_some_and(|l| ends_with_crlf(l)) {
-                rule |= super::diff_color::WS_CR_AT_EOL;
-            }
-            // `parse_fragment()`'s `case ' '` runs `check_whitespace()` too, but only
-            // `if (!state->apply_in_reverse && state->ws_error_action ==
-            // correct_ws_error)` (apply.c:1841-1852) — so a *context* line's trailing
-            // whitespace is reported under `--whitespace=fix` and under nothing else.
-            // It is reported and never rewritten: `apply_one_fragment()` runs
-            // `ws_fix_copy()` on `'+'` lines alone (apply.c:3062-3067), which is why
-            // this carries the marker and the fixing loop filters on it.
-            if context_too && marker == b' ' {
-                out.push((input_idx, hunk_idx, b' ', idx, rule));
-            }
-        }
-    }
-    out
 }
 
 /// `patch->ws_rule` once `parse_fragment()` has walked the whole patch — the value
@@ -5460,127 +5223,109 @@ fn patch_ws_rule(p: &Patch, base: u32) -> u32 {
     rule
 }
 
-/// Report the whitespace errors every added line carries, as `apply.c`'s
-/// `check_whitespace()` does: one `<patch>:<line>: <error>.` line followed by the
-/// offending text, the first five only, then the count.
-///
-/// Returns the number of offending lines.
-///
-/// `nowarn` produces no output *and* no count in git: `parse_fragment()` skips
-/// `check_whitespace()` entirely under `nowarn_ws_error` (apply.c:1867-1869), so
-/// `state->whitespace_error` stays 0 and `apply_all_patches()`'s whole summary block
-/// is skipped with it. The count is still returned here for symmetry; [`ws_summary`]
-/// is what declines to say anything about it.
-fn report_whitespace(
-    patches: &[Patch],
-    spans: &InputSpans,
-    rule: u32,
-    action: &WsAction,
+/// The whitespace side of `struct apply_state`, which outlives one input: the counts the closing
+/// summary prints and the squelch on the per-line reports.
+struct WsState {
+    action: WsAction,
+    /// `squelch_whitespace_errors`: report this many lines, 0 for all (`error-all`, apply.c:81-85).
+    squelch: usize,
     quiet: bool,
-    // `!state->apply_in_reverse && state->ws_error_action == correct_ws_error`, the
-    // pair of conditions that puts context lines under the check as well.
-    context_too: bool,
-    // `state->whitespace_error` as the earlier inputs of this run left it: the
-    // squelch counts the whole run, not one input.
-    already: usize,
-) -> usize {
-    // `squelch_whitespace_errors`: git prints the first five and summarises the rest.
-    const SQUELCH: usize = 5;
-    let mut errors = 0usize;
-    let silent = matches!(action, WsAction::Silent);
-    for p in patches {
-        for (input_idx, hunk_idx, marker, idx, rule) in ws_targets(p, rule, context_too) {
-            let hunk = &p.hunks[hunk_idx];
-            let Some(line) = (if marker == b'+' {
-                hunk.post.get(idx)
-            } else {
-                hunk.pre.get(idx)
-            }) else {
-                continue;
-            };
-            let result = super::diff_files::ws_check(line, rule);
-            if result == 0 {
-                continue;
-            }
-            errors += 1;
-            // `if (squelch_whitespace_errors && squelch_whitespace_errors <
-            // whitespace_error)` after the increment (apply.c:1692-1694).
-            if silent || already + errors > SQUELCH {
-                continue;
-            }
-            let (file, no) = spans.location(input_idx);
-            let what = super::diff_files::whitespace_error_string(result);
-            err(quiet, &format!("{file}:{no}: {what}."));
-            let body = line.strip_suffix(b"\n").unwrap_or(line);
-            err(quiet, &String::from_utf8_lossy(body));
-        }
-    }
-    errors
+    /// `whitespace_error`.
+    errors: usize,
+    /// `applied_after_fixing_ws`.
+    applied_after_fixing: usize,
+    /// `apply_one_fragment()` cleared `state->apply` (apply.c:3202-3203).
+    stop_apply: bool,
 }
 
-/// `apply_all_patches()`'s tail (apply.c:5141-5171): the counts, once every input
-/// file has been through `apply_patch()`.
+impl WsState {
+    /// `record_ws_error()` (apply.c:1683-1712) for `line`, without its newline.
+    fn record(&mut self, result: u32, line: &[u8], (file, linenr): (String, usize)) {
+        if result == 0 {
+            return;
+        }
+        self.errors += 1;
+        if (self.squelch != 0 && self.squelch < self.errors) || self.quiet {
+            return;
+        }
+        let what = super::diff_color::whitespace_error_string(result);
+        let mut out = format!("{file}:{linenr}: {what}.\n").into_bytes();
+        // `%.*s` stops at a NUL.
+        out.extend(line.iter().take_while(|&&b| b != 0));
+        out.push(b'\n');
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), &out);
+    }
+}
+
+/// The whitespace half of `parse_fragment()` (apply.c:1784-1887) over the hunks of `p`, whose path
+/// has the rule `base`: report the lines that break it, and answer the rule the patch ends up with.
 ///
-/// Where this sits matters as much as what it says. The block is past the `end:`
-/// label's `goto`s, so a run whose patch did not apply prints **none** of it — and
-/// it is past `write_out_results()`, so under `--reject` it follows
-/// `Applied patch <name> cleanly.` rather than preceding it. Both were measured
-/// against stock through `git am`, where `apply` is invoked with `--index`.
-///
-/// `state->squelch_whitespace_errors` is 5, so the "squelched" line reports the
-/// offenders past the fifth that `check_whitespace()` did not print.
-fn ws_summary(
-    errors: usize,
-    action: &WsAction,
-    apply: bool,
-    applied_after_fixing: usize,
-    quiet: bool,
-) {
-    const SQUELCH: usize = 5;
-    if errors == 0 || matches!(action, WsAction::Silent | WsAction::Invalid) {
+/// A symlink is not held to `incomplete-line`, and a context or removed line ending in CRLF turns
+/// `cr-at-eol` on from there on (`check_old_for_crlf()`). Context lines are only checked when they
+/// are to be fixed, in a patch that is not reversed.
+fn report_whitespace(p: &Patch, base: u32, spans: &InputSpans, reverse: bool, ws: &mut WsState) -> u32 {
+    use super::diff_color::{WS_CR_AT_EOL, WS_INCOMPLETE_LINE};
+    let mut rule = base;
+    if is_symlink_mode(p.new_mode.or(p.old_mode)) {
+        rule &= !WS_INCOMPLETE_LINE;
+    }
+    for h in &p.hunks {
+        for &(input_idx, marker, idx) in &h.body {
+            let Some(line) = (if marker == b'+' { h.post.get(idx) } else { h.pre.get(idx) }) else {
+                continue;
+            };
+            if marker != b'+' && ends_with_crlf(line) {
+                rule |= WS_CR_AT_EOL;
+            }
+            let checked = match marker {
+                b'+' => ws.action != WsAction::Silent,
+                b' ' => ws.action == WsAction::Fix && !reverse,
+                _ => false,
+            };
+            if !checked {
+                continue;
+            }
+            let mut result = super::diff_color::ws_check(line, rule);
+            let complete = line.last() == Some(&b'\n');
+            if !complete && rule & WS_INCOMPLETE_LINE != 0 {
+                result |= WS_INCOMPLETE_LINE;
+            }
+            // `len - 2`, which drops the newline; an incomplete line has none, so without the
+            // `incomplete-line` compensation its last letter goes (apply.c:1699-1705).
+            let shown = if complete || result & WS_INCOMPLETE_LINE == 0 {
+                &line[..line.len().saturating_sub(1)]
+            } else {
+                &line[..]
+            };
+            ws.record(result, shown, spans.location(input_idx));
+        }
+    }
+    rule
+}
+
+/// The closing summary of `apply_all_patches()` (apply.c:5155-5185). `apply` is `state->apply`:
+/// when nothing was written, `fix` reports the breakage, not the repair.
+fn ws_summary(ws: &WsState, apply: bool) {
+    let n = ws.errors;
+    if n == 0 {
         return;
     }
-    if errors > SQUELCH {
+    if ws.squelch != 0 && ws.squelch < n {
+        let squelched = n - ws.squelch;
         err(
-            quiet,
-            &format!(
-                "warning: squelched {} whitespace {}",
-                errors - SQUELCH,
-                plural_errors(errors - SQUELCH)
-            ),
+            ws.quiet,
+            &format!("warning: squelched {squelched} whitespace {}", plural_errors(squelched)),
         );
     }
-    let n = errors;
-    match action {
-        WsAction::Error => err(
-            quiet,
-            &format!(
-                "error: {n} {} whitespace errors.",
-                if n == 1 { "line adds" } else { "lines add" }
-            ),
-        ),
-        // `if (state->applied_after_fixing_ws && state->apply)` picks the first
-        // wording, and counts *that* rather than the error total; anything else
-        // falls through to the plain count. A `--whitespace=fix` run that only
-        // dropped a CR before the newline reports no fix at all, because
-        // `ws_fix_copy()` strips that byte without setting its `fixed` flag.
-        WsAction::Fix if apply && applied_after_fixing > 0 => {
-            let n = applied_after_fixing;
-            err(
-                quiet,
-                &format!(
-                    "warning: {n} {} after fixing whitespace errors.",
-                    if n == 1 { "line applied" } else { "lines applied" }
-                ),
-            )
-        }
-        _ => err(
-            quiet,
-            &format!(
-                "warning: {n} {} whitespace errors.",
-                if n == 1 { "line adds" } else { "lines add" }
-            ),
-        ),
+    let adds = if n == 1 { "line adds" } else { "lines add" };
+    if ws.action == WsAction::Error {
+        err(ws.quiet, &format!("error: {n} {adds} whitespace errors."));
+    } else if ws.applied_after_fixing > 0 && apply {
+        let n = ws.applied_after_fixing;
+        let lines = if n == 1 { "line" } else { "lines" };
+        err(ws.quiet, &format!("warning: {n} {lines} applied after fixing whitespace errors."));
+    } else {
+        err(ws.quiet, &format!("warning: {n} {adds} whitespace errors."));
     }
 }
 
@@ -5620,7 +5365,7 @@ impl BinaryPayload {
 /// and insert-literal instructions. `None` when the delta does not describe `base`.
 fn apply_git_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 0usize;
-    let mut varint = |pos: &mut usize| -> Option<usize> {
+    let varint = |pos: &mut usize| -> Option<usize> {
         let mut value = 0usize;
         let mut shift = 0u32;
         loop {
@@ -5673,84 +5418,67 @@ fn apply_git_delta(base: &[u8], delta: &[u8]) -> Option<Vec<u8>> {
     (out.len() == target_size).then_some(out)
 }
 
-/// Read one `literal <n>`/`delta <n>` block: the header line, then base85 lines
-/// until a blank one.
-///
-/// `Ok(None)` is `parse_binary_hunk()` answering "there is no hunk here" — the
-/// line is neither `literal` nor `delta`, which is how the *reverse* half is
-/// found to be absent. `Err(<0-based line>)` is its `goto corrupt`, which is a
-/// different answer entirely: "Not having reverse hunk is not an error, but
-/// having a corrupt reverse hunk is" (`parse_binary()`, apply.c).
-///
-/// The block is terminated by a blank line and by nothing else. git's loop reads
-/// `llen = linelen(buffer, size)` and only `llen == 1` breaks it, so a base85
-/// run that reaches the end of the patch — or a line that is not base85 at all —
-/// falls through to `goto corrupt` rather than ending the block. Treating either
-/// as a terminator accepts a truncated payload that stock refuses: dropping the
-/// single blank line after a `literal 0` reverse block is a one-byte edit, and
-/// `git am` on the result is `error: corrupt binary patch …` at exit 128 while
-/// this reader used to commit the patch.
+/// `parse_binary_hunk()` (apply.c:2030-2136): one `literal <n>` or `delta <n>` block starting at
+/// line `i`, and the line after the blank one that ends it. `Ok(None)` is no block there at all;
+/// `Err` is a corrupt one, with the line it gives up on and what that line says.
 fn parse_binary_block(
     lines: &[&[u8]],
     mut i: usize,
-) -> std::result::Result<Option<(BinaryPayload, usize)>, usize> {
-    let Some(head_line) = lines.get(i) else {
+) -> std::result::Result<Option<(BinaryPayload, usize)>, (usize, String)> {
+    let Some(head) = lines.get(i) else {
         return Ok(None);
     };
-    let head = String::from_utf8_lossy(head_line).trim_end().to_string();
-    let (kind, size) = match head.split_once(' ') {
-        Some(("literal", n)) => match n.parse::<usize>() {
-            Ok(n) => ("literal", n),
-            Err(_) => return Ok(None),
-        },
-        Some(("delta", n)) => match n.parse::<usize>() {
-            Ok(n) => ("delta", n),
-            Err(_) => return Ok(None),
-        },
-        _ => return Ok(None),
+    let (literal, size) = if let Some(n) = head.strip_prefix(b"literal ") {
+        (true, n)
+    } else if let Some(n) = head.strip_prefix(b"delta ") {
+        (false, n)
+    } else {
+        return Ok(None);
     };
+    // `strtoul()`.
+    let size = size.trim_ascii_start();
+    let digits = size.iter().take_while(|b| b.is_ascii_digit()).count();
+    let size: usize = txt(&size[..digits]).parse().unwrap_or(0);
     i += 1;
     let mut encoded: Vec<u8> = Vec::new();
     loop {
-        // Running out of input is `linelen()` returning 0, which is neither the
-        // blank line nor a well-formed base85 line: `goto corrupt`.
-        let Some(line) = lines.get(i) else {
-            return Err(i);
-        };
-        let body = line.strip_suffix(b"\n").unwrap_or(line);
-        if body.is_empty() {
+        let line = lines.get(i).copied().unwrap_or_default();
+        if line.len() == 1 {
             i += 1;
             break;
         }
-        // The first byte is the length this line encodes, in git's `A`..`Z`/`a`..`z`
-        // counting; a line outside that range is corrupt.
-        let len = match body[0] {
+        let corrupt = || (i, String::from_utf8_lossy(&line[..line.len().saturating_sub(1)]).into_owned());
+        // "Minimum line is "A00000\n" which is 7-byte long, and the line length must be multiple
+        // of 5 plus 2."
+        if line.len() < 7 || (line.len() - 2) % 5 != 0 {
+            return Err(corrupt());
+        }
+        let max_byte_length = (line.len() - 2) / 5 * 4;
+        // The leading letter is the count of raw bytes this line decodes to:
+        // `A`-`Z` is 1-26, `a`-`z` is 27-52.
+        let byte_length = match line[0] {
             c @ b'A'..=b'Z' => (c - b'A') as usize + 1,
             c @ b'a'..=b'z' => (c - b'a') as usize + 27,
-            _ => return Err(i),
+            _ => return Err(corrupt()),
         };
-        match super::binary_patch::decode_base85(&body[1..], len) {
+        if max_byte_length < byte_length || byte_length + 4 <= max_byte_length {
+            return Err(corrupt());
+        }
+        match super::binary_patch::decode_base85(&line[1..line.len() - 1], byte_length) {
             Some(decoded) => encoded.extend_from_slice(&decoded),
-            None => return Err(i),
+            None => return Err(corrupt()),
         }
         i += 1;
     }
-    // The payload is deflated, exactly as `emit_binary_diff_body()` wrote it.
+    // `inflate_it()` into a buffer of exactly the stated size; anything else is corrupt.
     let mut inflate = gix::zlib::Inflate::default();
     let mut out = vec![0u8; size];
-    let Ok((_status, _consumed, written)) = inflate.once(&encoded, out.as_mut_slice()) else {
-        return Err(i);
-    };
-    if written != size {
-        return Err(i);
+    match inflate.once(&encoded, out.as_mut_slice()) {
+        Ok((_, _, written)) if written == size => {}
+        _ => return Err((i - 1, String::new())),
     }
-    Ok(Some((
-        match kind {
-            "literal" => BinaryPayload::Literal(out),
-            _ => BinaryPayload::Delta(out),
-        },
-        i,
-    )))
+    let payload = if literal { BinaryPayload::Literal(out) } else { BinaryPayload::Delta(out) };
+    Ok(Some((payload, i)))
 }
 
 /// `apply_binary()` (apply.c:3276): rebuild a binary file's post-image, refusing
@@ -5762,14 +5490,20 @@ fn parse_binary_block(
 /// file order, so the swap `reverse_patches()` performs on the two oid prefixes
 /// (apply.c:2340) — and the matching switch to the *reverse* payload
 /// (apply.c:3245-3251) — happen here instead.
-fn rebuild_binary(p: &Patch, pre: &[u8], reverse: bool) -> std::result::Result<Vec<u8>, String> {
+fn rebuild_binary(
+    repo: Option<&gix::Repository>,
+    p: &Patch,
+    pre: &[u8],
+    reverse: bool,
+) -> std::result::Result<Vec<u8>, String> {
     // `apply_binary()`'s own name, which prefers the pre-image side.
     let name = p
         .old_name
         .clone()
         .or_else(|| p.new_name.clone())
         .unwrap_or_default();
-    let hexsz = gix::hash::Kind::Sha1.len_in_hex();
+    let kind = repo.map_or(gix::hash::Kind::Sha1, |repo| repo.object_hash());
+    let hexsz = kind.len_in_hex();
     let (Some(old_id), Some(new_id)) = (
         p.preimage_id(reverse),
         if reverse {
@@ -5793,7 +5527,7 @@ fn rebuild_binary(p: &Patch, pre: &[u8], reverse: bool) -> std::result::Result<V
     // it just computed from those contents, not the one the patch asked for. A patch
     // with no pre-image side (a creation) instead requires the target to be empty,
     // and that is decided by `patch->old_name`, never by the bytes.
-    let have = blob_hex(pre);
+    let have = blob_hex(kind, pre);
     if p.old_name.is_none() {
         if !pre.is_empty() {
             return Err(format!(
@@ -5815,7 +5549,7 @@ fn rebuild_binary(p: &Patch, pre: &[u8], reverse: bool) -> std::result::Result<V
     // over the result there is no need for the payload at all — which is how a
     // reverse-apply of a patch that carries no reverse hunk still works, as long as
     // the blob it rebuilds is one the repository already holds.
-    if let Some(result) = read_blob_by_hex(new_id) {
+    if let Some(result) = read_blob_by_hex(repo, new_id) {
         return Ok(result);
     }
 
@@ -5846,7 +5580,7 @@ fn rebuild_binary(p: &Patch, pre: &[u8], reverse: bool) -> std::result::Result<V
     let Some(result) = payload.rebuild(pre) else {
         return Err(format!("binary patch does not apply to '{name}'"));
     };
-    let got = blob_hex(&result);
+    let got = blob_hex(kind, &result);
     if got != *new_id {
         return Err(format!(
             "binary patch to '{name}' creates incorrect result (expecting {new_id}, got {got})"
@@ -5855,100 +5589,106 @@ fn rebuild_binary(p: &Patch, pre: &[u8], reverse: bool) -> std::result::Result<V
     Ok(result)
 }
 
-/// The blob `hex` names, when the repository this run stands in already holds it.
-/// `None` outside a repository, which is what `odb_has_object()` reports there.
-fn read_blob_by_hex(hex: &str) -> Option<Vec<u8>> {
-    let id = gix::ObjectId::from_hex(hex.as_bytes()).ok()?;
-    let repo = crate::setup::discover().ok()?;
-    let obj = repo.try_find_object(id).ok()??;
-    (obj.kind == gix::object::Kind::Blob).then(|| obj.data.clone())
+/// The object `hex` names, if the repository has it.
+fn read_blob_by_hex(repo: Option<&gix::Repository>, hex: &str) -> Option<Vec<u8>> {
+    let id = ObjectId::from_hex(hex.as_bytes()).ok()?;
+    Some(repo?.try_find_object(id).ok()??.data.clone())
 }
 
-/// The blob id of `data`, which is what both ends of a binary patch are checked against.
-fn blob_hex(data: &[u8]) -> String {
-    gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, data)
+/// `hash_object_file(the_hash_algo, …, OBJ_BLOB)`, in hex.
+fn blob_hex(kind: gix::hash::Kind, data: &[u8]) -> String {
+    gix::objs::compute_hash(kind, gix::objs::Kind::Blob, data)
         .map(|id| id.to_hex().to_string())
         .unwrap_or_default()
 }
 
-/// `ws_fix_copy()` for git's default whitespace rule: strip the trailing whitespace a
-/// line ends with, and drop the spaces that sit in front of a tab in its indent.
-///
-/// Only the default rule set is fixed here. `indent-with-non-tab` and `tab-in-indent`
-/// reshape the indent in ways this has not been verified against, so a repository that
-/// configures them keeps the deferred `--whitespace=fix` refusal rather than getting a
-/// guess (see [`ws_fix_supported`]).
-fn ws_fix_default(line: &[u8], rule: u32) -> (Vec<u8>, bool) {
-    // `ws_fix_copy()`'s prologue, in its own order: the newline comes off first,
-    // then a `\r` in front of it — which is put back only under `cr-at-eol` and,
-    // crucially, does **not** count as a fix — and only then does the `isspace()`
-    // strip run and set `fixed`. That is why `git apply --whitespace=fix` over a
-    // patch whose added line ends CRLF removes the CR and still reports "N lines
-    // add whitespace errors" rather than "applied after fixing".
-    let mut fixed = false;
-    let (mut body, terminator): (&[u8], &[u8]) = match line.strip_suffix(b"\n") {
-        Some(rest) => (rest, b"\n"),
-        None => (line, b""),
+/// `ws_fix_copy()` (ws.c:288-): `src` with what `rule` calls broken put right, and whether anything
+/// had to be. `src` normally ends in `\n`, unless it is the incomplete last line.
+fn ws_fix_copy(src: &[u8], rule: u32) -> (Vec<u8>, bool) {
+    use super::diff_color::{
+        ws_tab_width, WS_BLANK_AT_EOL, WS_CR_AT_EOL, WS_INCOMPLETE_LINE, WS_INDENT_WITH_NON_TAB,
+        WS_SPACE_BEFORE_TAB, WS_TAB_IN_INDENT,
     };
-    let mut cr_tail: &[u8] = b"";
-    if let Some(rest) = body.strip_suffix(b"\r") {
-        body = rest;
-        if rule & super::diff_color::WS_CR_AT_EOL != 0 {
-            cr_tail = b"\r";
-        }
-    }
-    // `blank-at-eol`: everything after the last non-blank goes. C's `isspace`, so
-    // the vertical tab and form feed count with space and tab.
-    let end = body
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map_or(0, |i| i + 1);
-    if end != body.len() {
+    let width = ws_tab_width(rule).max(1);
+    let (mut add_nl, mut add_cr, mut fixed) = (false, false, false);
+    let mut src = src;
+    if rule & WS_INCOMPLETE_LINE != 0 && !src.is_empty() && !src.ends_with(b"\n") {
         fixed = true;
+        add_nl = true;
     }
-    let body = &body[..end];
 
-    // `space-before-tab`: inside the indent, a run of spaces followed by a tab is the
-    // violation, and the fix is to drop the spaces.
-    let indent_end = body
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t'))
-        .unwrap_or(body.len());
-    let mut out: Vec<u8> = Vec::with_capacity(line.len());
-    let mut i = 0usize;
-    while i < indent_end {
-        if body[i] == b'\t' {
-            out.push(b'\t');
-            i += 1;
-            continue;
+    // Strip trailing whitespace.
+    if rule & WS_BLANK_AT_EOL != 0 {
+        if let Some(rest) = src.strip_suffix(b"\n") {
+            add_nl = true;
+            src = rest;
+            if let Some(rest) = src.strip_suffix(b"\r") {
+                add_cr = rule & WS_CR_AT_EOL != 0;
+                src = rest;
+            }
         }
-        let run_end = body[i..indent_end]
-            .iter()
-            .position(|b| *b != b' ')
-            .map_or(indent_end, |n| i + n);
-        // Kept unless a tab follows the run, which is what makes it a violation.
-        if body.get(run_end) != Some(&b'\t') {
-            out.extend_from_slice(&body[i..run_end]);
-        }
-        i = run_end;
+        let end = src.iter().rposition(|&b| !c_space(b)).map_or(0, |i| i + 1);
+        fixed |= end != src.len();
+        src = &src[..end];
     }
-    // A shortened indent is `need_fix_leading_space`, which does set `fixed`.
-    if out.len() != indent_end {
+
+    // Check the indent. Both hold one past the last tab or space seen in it.
+    let (mut past_tab, mut past_space) = (0usize, 0usize);
+    let mut need_fix_leading_space = false;
+    for (i, &ch) in src.iter().enumerate() {
+        match ch {
+            b'\t' => {
+                past_tab = i + 1;
+                need_fix_leading_space |= rule & WS_SPACE_BEFORE_TAB != 0 && past_space > 0;
+            }
+            b' ' => {
+                past_space = i + 1;
+                need_fix_leading_space |= rule & WS_INDENT_WITH_NON_TAB != 0 && width <= i + 1 - past_tab;
+            }
+            _ => break,
+        }
+    }
+
+    let mut out = Vec::with_capacity(src.len() + 2);
+    if need_fix_leading_space {
+        let last = if rule & WS_INDENT_WITH_NON_TAB != 0 { past_tab.max(past_space) } else { past_tab };
+        // Between `src[..last]`, strip the funny spaces, turning them into tabs as needed.
+        let mut consecutive_spaces = 0;
+        for &ch in &src[..last] {
+            if ch != b' ' {
+                consecutive_spaces = 0;
+                out.push(ch);
+            } else {
+                consecutive_spaces += 1;
+                if consecutive_spaces == width {
+                    out.push(b'\t');
+                    consecutive_spaces = 0;
+                }
+            }
+        }
+        out.resize(out.len() + consecutive_spaces, b' ');
+        src = &src[last..];
+        fixed = true;
+    } else if rule & WS_TAB_IN_INDENT != 0 && past_tab > 0 {
+        // Expand tabs into spaces.
+        for &ch in &src[..past_tab] {
+            if ch == b'\t' {
+                out.resize((out.len() / width + 1) * width, b' ');
+            } else {
+                out.push(ch);
+            }
+        }
+        src = &src[past_tab..];
         fixed = true;
     }
-    out.extend_from_slice(&body[indent_end..]);
-    out.extend_from_slice(cr_tail);
-    out.extend_from_slice(terminator);
+    out.extend_from_slice(src);
+    if add_cr {
+        out.push(b'\r');
+    }
+    if add_nl {
+        out.push(b'\n');
+    }
     (out, fixed)
-}
-
-/// Whether [`ws_fix_default`] describes what `rule` asks for: git's default set, with
-/// any tab width (the width only matters to the rules this does not fix).
-fn ws_fix_supported(rule: u32) -> bool {
-    use super::diff_color::{WS_BLANK_AT_EOF, WS_BLANK_AT_EOL, WS_SPACE_BEFORE_TAB};
-    const FIXABLE: u32 = WS_BLANK_AT_EOL | WS_BLANK_AT_EOF | WS_SPACE_BEFORE_TAB;
-    // Ignore the low six bits, which carry the tab width rather than a rule.
-    (rule & !0x3f) == FIXABLE
 }
 
 #[cfg(test)]

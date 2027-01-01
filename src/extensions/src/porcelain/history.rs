@@ -253,6 +253,12 @@ pub fn history(args: &[String]) -> Result<ExitCode> {
         .and_then(|id| id.object().ok())
         .and_then(|obj| obj.peel_to_commit().ok());
     if commit.is_none() {
+        // `lookup_commit_reference_by_name()` (builtin/history.c) says what the name is instead.
+        let wrong_type = crate::objname::resolve(&repo, rev)
+            .and_then(|id| crate::objname::lookup_commit_reference(&repo, id).type_error());
+        if let Some(message) = wrong_type {
+            eprintln!("error: {message}");
+        }
         eprintln!("error: commit cannot be found: {rev}");
         return Ok(ExitCode::from(EXIT_DIE));
     }
@@ -907,7 +913,7 @@ fn compute_pending_ref_updates(
     empty: EmptyAction,
 ) -> Result<std::result::Result<Vec<PendingUpdate>, ReplayFailed>> {
     let detached_head = repo.head()?.is_detached();
-    let decorations = super::replay::load_branch_decorations(repo, detached_head)?;
+    let decorations = super::replay::load_branch_decorations(repo)?;
 
     // `update_refs`: what `get_ref_information()` dwims `setup_revwalk()`'s
     // positive revisions to — every branch for `--branches HEAD`, plus the
@@ -1017,8 +1023,9 @@ fn apply_pending_ref_updates(
                 expected: PreviousValue::MustExistAndMatch(Target::Object(*old)),
                 new: Target::Object(*new),
             },
+            // `ref_transaction_update()` of `HEAD` moves the branch it is on (refs/files-backend.c).
+            deref: refname == "HEAD",
             name,
-            deref: false,
         });
     }
     if !edits.is_empty() {

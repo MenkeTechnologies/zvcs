@@ -463,7 +463,27 @@ pub fn check_attr(args: &[String]) -> Result<ExitCode> {
         } else {
             // Selected attributes are reported in the order they were requested.
             for m in outcome.iter_selected() {
-                emit(&mut out, path.as_bstr(), m.assignment, nul);
+                // `git_check_attr()` (attr.c:1334-1340) computes the attribute no file mentions,
+                // which an explicit `!builtin_objectmode` is not.
+                let unknown = m.location.source.is_none() && m.pattern.text.is_empty();
+                let mode = if unknown && m.assignment.name.as_str() == "builtin_objectmode" {
+                    match object_mode(&repo, rel.as_bstr(), cached)? {
+                        Ok(mode) => mode,
+                        Err(message) => {
+                            std::io::stdout().write_all(&out)?;
+                            eprintln!("fatal: {message}");
+                            return Ok(ExitCode::from(128));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mode = mode.map(|mode| format!("{mode:06o}"));
+                let mut assignment = m.assignment;
+                if let Some(mode) = &mode {
+                    assignment.state = gix::attrs::StateRef::from_bytes(mode.as_bytes());
+                }
+                emit(&mut out, path.as_bstr(), assignment, nul);
             }
         }
         if stdin_paths {
@@ -483,6 +503,45 @@ pub fn check_attr(args: &[String]) -> Result<ExitCode> {
 fn usage_error(msg: &str) -> ExitCode {
     eprint!("error: {msg}\n{USAGE}");
     ExitCode::from(129)
+}
+
+/// `builtin_object_mode_attr()` (attr.c:1270-1309): the mode `path` would be added with, or with
+/// `--cached` the one the index has, if any. `Err` is the `die_errno()` of a path `lstat()` refuses.
+fn object_mode(repo: &gix::Repository, path: &BStr, cached: bool) -> Result<std::result::Result<Option<u32>, String>> {
+    let index = repo.index_or_empty()?;
+    let indexed = index.entry_by_path(path).map(|entry| entry.mode);
+    if cached {
+        return Ok(Ok(indexed.map(|mode| mode.bits())));
+    }
+    let root = repo.workdir().unwrap_or(Path::new(""));
+    let full = if path.is_empty() { Path::new("").to_owned() } else { root.join(gix::path::from_bstr(path)) };
+    let meta = match std::fs::symlink_metadata(full) {
+        Ok(meta) => meta,
+        Err(e) => return Ok(Err(format!("unable to stat '{path}': {}", crate::external::strerror(&e)))),
+    };
+    // `canon_mode()` (object.h:145-154).
+    let kind = meta.file_type();
+    let mode = if kind.is_file() {
+        let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0;
+        if executable { Mode::FILE_EXECUTABLE } else { Mode::FILE }
+    } else if kind.is_symlink() {
+        Mode::SYMLINK
+    } else if kind.is_dir() {
+        Mode::DIR
+    } else {
+        Mode::COMMIT
+    }
+    .bits();
+    let gitlink = Mode::COMMIT.bits();
+    Ok(Ok(Some(if mode != Mode::DIR.bits() {
+        mode
+    } else if let Some(indexed) = indexed {
+        if indexed == Mode::COMMIT { gitlink } else { mode }
+    } else if super::worktree_filespec::gitlink_head(root, path).is_some() {
+        gitlink
+    } else {
+        mode
+    })))
 }
 
 /// git's `attr_name_valid()`: non-empty, not starting with `-`, and built only

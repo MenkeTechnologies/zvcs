@@ -174,14 +174,14 @@ fn info(args: &[String]) -> Result<ExitCode> {
                     eprintln!("error: option `format' requires a value");
                     return Ok(ExitCode::from(129));
                 };
-                format = Some(match parse_format(v, false) {
+                format = Some(match parse_format(v) {
                     Some(f) => f,
                     None => return Ok(invalid_format(v)),
                 });
             }
             s if s.starts_with("--format=") => {
                 let v = &s["--format=".len()..];
-                format = Some(match parse_format(v, false) {
+                format = Some(match parse_format(v) {
                     Some(f) => f,
                     None => return Ok(invalid_format(v)),
                 });
@@ -218,6 +218,18 @@ fn info(args: &[String]) -> Result<ExitCode> {
     // `--all`; both of the latter are `die()` and so exit 128 with no usage block.
     if keys_only && (all || !requested.is_empty()) {
         eprintln!("fatal: --keys cannot be used with a <key> or --all");
+        return Ok(ExitCode::from(128));
+    }
+    if format == Some(Format::Table) {
+        // `print_keys()` and `cmd_repo_info()` (builtin/repo.c:233-234, :291-292).
+        eprintln!(
+            "fatal: {}",
+            if keys_only {
+                "--keys can only be used with --format=lines or --format=nul"
+            } else {
+                "unsupported output format"
+            }
+        );
         return Ok(ExitCode::from(128));
     }
     if all && !requested.is_empty() {
@@ -347,14 +359,14 @@ fn structure(args: &[String]) -> Result<ExitCode> {
                     eprintln!("error: option `format' requires a value");
                     return Ok(ExitCode::from(129));
                 };
-                format = Some(match parse_format(v, true) {
+                format = Some(match parse_format(v) {
                     Some(f) => f,
                     None => return Ok(invalid_format(v)),
                 });
             }
             s if s.starts_with("--format=") => {
                 let v = &s["--format=".len()..];
-                format = Some(match parse_format(v, true) {
+                format = Some(match parse_format(v) {
                     Some(f) => f,
                     None => return Ok(invalid_format(v)),
                 });
@@ -934,12 +946,12 @@ fn humanise_count(count: u64) -> (String, Option<String>) {
     }
 }
 
-/// Accept the format names valid for the subcommand; `table` is `structure`-only.
-fn parse_format(value: &str, allow_table: bool) -> Option<Format> {
+/// `parse_format_cb()` (builtin/repo.c:245-265), which `info` and `structure` share.
+fn parse_format(value: &str) -> Option<Format> {
     match value {
         "lines" => Some(Format::Lines),
         "nul" => Some(Format::Nul),
-        "table" if allow_table => Some(Format::Table),
+        "table" => Some(Format::Table),
         _ => None,
     }
 }

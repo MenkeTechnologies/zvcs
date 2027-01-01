@@ -47,7 +47,8 @@
 //! ## Not covered
 //!
 //! * `--` pathspec limiting, the `=<pattern>` spellings of the ref-set
-//!   pseudo-options, and every rev-list commit-limiting option (`-n`, `--grep`,
+//!   pseudo-options, and the rev-list commit-limiting options other than `--max-count`/`-n`
+//!   and `--skip` (`--grep`,
 //!   `--since`, `--merges`, …). git passes those through `setup_revisions`; here
 //!   they are refused rather than silently ignored, because ignoring them would
 //!   change which commits get replayed.
@@ -296,6 +297,119 @@ fn ref_set(repo: &gix::Repository, kind: RefsKind) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Whether `setup_revisions()` knows `name`, an option without its `=<value>`: one of the arms of
+/// `handle_revision_pseudo_opt()` and `handle_revision_opt()` (revision.c), or a diff option.
+fn is_revision_opt(name: &str) -> bool {
+    const LONG: &[&str] = &[
+        "all",
+        "branches",
+        "tags",
+        "remotes",
+        "reflog",
+        "not",
+        "no-walk",
+        "do-walk",
+        "bisect",
+        "glob",
+        "indexed-objects",
+        "alternate-refs",
+        "exclude",
+        "exclude-hidden",
+        "single-worktree",
+        "filter",
+        "no-filter",
+        "maximal-only",
+        "first-parent",
+        "exclude-first-parent-only",
+        "ancestry-path",
+        "walk-reflogs",
+        "default",
+        "merge",
+        "simplify-merges",
+        "simplify-by-decoration",
+        "parents",
+        "dense",
+        "sparse",
+        "in-commit-order",
+        "remove-empty",
+        "merges",
+        "no-merges",
+        "min-parents",
+        "no-min-parents",
+        "max-parents",
+        "no-max-parents",
+        "boundary",
+        "left-right",
+        "left-only",
+        "right-only",
+        "cherry",
+        "count",
+        "cherry-mark",
+        "cherry-pick",
+        "objects",
+        "objects-edge",
+        "objects-edge-aggressive",
+        "verify-objects",
+        "unpacked",
+        "no-kept-objects",
+        "pretty",
+        "format",
+        "expand-tabs",
+        "no-expand-tabs",
+        "show-notes",
+        "notes",
+        "show-signature",
+        "no-show-signature",
+        "show-linear-break",
+        "show-notes-by-default",
+        "no-notes",
+        "standard-notes",
+        "no-standard-notes",
+        "oneline",
+        "graph",
+        "no-graph",
+        "graph-lane-limit",
+        "graph-indent",
+        "no-graph-indent",
+        "encode-email-headers",
+        "no-encode-email-headers",
+        "root",
+        "no-commit-id",
+        "always",
+        "no-abbrev",
+        "abbrev",
+        "abbrev-commit",
+        "no-abbrev-commit",
+        "full-diff",
+        "show-pulls",
+        "relative-date",
+        "date",
+        "log-size",
+        "author",
+        "committer",
+        "grep-reflog",
+        "grep",
+        "basic-regexp",
+        "extended-regexp",
+        "regexp-ignore-case",
+        "fixed-strings",
+        "perl-regexp",
+        "all-match",
+        "invert-grep",
+        "encoding",
+        "children",
+        "ignore-missing",
+        "exclude-promisor-objects",
+    ];
+    match name.strip_prefix("--") {
+        Some(long) => LONG.contains(&long) || !super::diff_pairs::is_unknown_diff_option(name),
+        None => {
+            matches!(name, "-g" | "-r" | "-t" | "-v" | "-E" | "-i" | "-F" | "-P")
+                || !super::diff_pairs::is_unknown_diff_option(name)
+        }
+    }
+}
+
 /// One queued `struct replay_ref_update`.
 struct Update {
     refname: String,
@@ -325,6 +439,14 @@ pub fn replay(args: &[String]) -> Result<ExitCode> {
     // `*flags ^= UNINTERESTING | BOTTOM` — `--not` toggles, so a second one
     // switches the sense back.
     let mut not = false;
+    // `revs.reverse`, `revs.sort_order` and the count limits of `handle_revision_opt()`. The first two
+    // are forced back after a warning (builtin/replay.c:177-194), the last keep their effect.
+    let mut reversed = false;
+    let mut by_date = false;
+    let mut counts = crate::revopt::Counts::default();
+    let mut bad_count: Option<String> = None;
+    // The first argument neither `parse_options()` nor `setup_revisions()` knows.
+    let mut unknown: Option<String> = None;
     // The first argument `parse_options()` kept for `setup_revisions()` that this
     // port cannot hand on. Recorded rather than raised, because `parse_options()`
     // is not where git looks at it; see the arm that fills it in.
@@ -417,15 +539,31 @@ pub fn replay(args: &[String]) -> Result<ExitCode> {
                 kind: RefsKind::Remotes,
                 not,
             }),
-            s if s.starts_with('-') && s.len() > 1 => {
+            "--reverse" if inline.is_none() => reversed = !reversed,
+            "--topo-order" if inline.is_none() => by_date = false,
+            "--date-order" | "--author-date-order" if inline.is_none() => by_date = true,
+            // `simplify_history` is 0 already (builtin/replay.c:165).
+            "--full-history" if inline.is_none() => {}
+            s if s.starts_with('-') && s.len() > 1 => match counts.parse(args, i) {
+                Some(Ok(hit)) => {
+                    i += hit.consumed;
+                    continue;
+                }
+                Some(Err(message)) => {
+                    bad_count.get_or_insert(message);
+                }
+                None if !is_revision_opt(s) => {
+                    unknown.get_or_insert_with(|| a.to_string());
+                }
+                None => {
                 unported.get_or_insert_with(|| {
                     format!(
-                        "unsupported flag {s:?} (rev-list commit-limiting options are not \
-                         ported; ported: --contained, --onto, --advance, --revert, --ref, \
-                         --ref-action, --linearize)"
+                        "unsupported flag {s:?} (ported of the rev-list options: --max-count, --skip, \
+                         --reverse, --topo-order, --date-order, --full-history)"
                     )
                 });
             }
+            },
             s => rev_exprs.push(RevInput::Expr {
                 text: s.to_string(),
                 not,
@@ -440,17 +578,13 @@ pub fn replay(args: &[String]) -> Result<ExitCode> {
         eprint!("{USAGE}");
         return Ok(ExitCode::from(129));
     }
-    let set = [
+    let modes = [
         (onto_name.is_some(), "--onto"),
         (advance_name.is_some(), "--advance"),
         (revert_name.is_some(), "--revert"),
     ];
-    let chosen: Vec<&str> = set.iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
-    if chosen.len() > 1 {
-        return fatal(&format!(
-            "options '{}' and '{}' cannot be used together",
-            chosen[0], chosen[1]
-        ));
+    if let Some(message) = crate::parseopt::incompatible_options(&modes) {
+        return fatal(&message);
     }
     for (flag, label) in [
         (advance_name.is_some(), "--advance"),
@@ -500,6 +634,16 @@ pub fn replay(args: &[String]) -> Result<ExitCode> {
     // the rev-list commit-limiting options here and applying them wrongly would
     // change which commits get replayed, so saying so is honest where echoing
     // git's `unrecognized argument` would not be.
+    match bad_count {
+        Some(message) if message.starts_with('-') => return error(&message),
+        Some(message) => return fatal(&message),
+        None => {}
+    }
+    if counts.max_count_oldest || counts.ages().any() {
+        unported.get_or_insert_with(|| {
+            "unsupported commit limit (ported: --max-count, --skip)".to_string()
+        });
+    }
     if let Some(msg) = unported {
         bail!(msg);
     }
@@ -679,6 +823,18 @@ pub fn replay(args: &[String]) -> Result<ExitCode> {
         }
     }
 
+    if let Some(arg) = unknown {
+        return error(&format!("unrecognized argument: {arg}"));
+    }
+    for (overridden, bit) in [(reversed, "reverse"), (by_date, "sort_order")] {
+        if overridden {
+            eprintln!(
+                "warning: some rev walking options will be overridden as '{bit}' bit in \
+                 'struct rev_info' will be forced"
+            );
+        }
+    }
+
     // --- get_ref_information ---------------------------------------------
     let mut positive_refexprs = 0usize;
     let mut positive_refs: Vec<String> = Vec::new();
@@ -769,10 +925,13 @@ pub fn replay(args: &[String]) -> Result<ExitCode> {
     let topo = gix::traverse::commit::topo::Builder::from_iters(&repo.objects, tips, Some(ends))
         .sorting(gix::traverse::commit::topo::Sorting::TopoOrder)
         .build()?;
-    let mut order: Vec<ObjectId> = Vec::new();
+    let mut order = Vec::new();
     for info in topo {
         order.push(info?.id);
     }
+    // `get_revision()` counts the commits off newest first and reverses what is left.
+    let mut order: Vec<ObjectId> =
+        order.into_iter().skip(counts.skip).take(counts.max_count.unwrap_or(usize::MAX)).collect();
     // Pick needs oldest-first so each commit builds on its replayed parent;
     // revert keeps newest-first, peeling changes off the top like `git revert`.
     if mode == Mode::Pick {
@@ -781,7 +940,7 @@ pub fn replay(args: &[String]) -> Result<ExitCode> {
 
     // --- the replay loop ---------------------------------------------------
     let decorations = if single_ref.is_none() {
-        load_branch_decorations(&repo, detached_head)?
+        load_branch_decorations(&repo)?
     } else {
         HashMap::new()
     };
@@ -1004,10 +1163,21 @@ fn try_peel_to_commit(repo: &gix::Repository, name: &str, mode: &str) -> Result<
         .map_err(|_| ())
         .and_then(|id| id.object().map_err(|_| ()))
         .map_err(|()| format!("'{name}' is not a valid commit-ish for {mode}"))?;
-    object
-        .peel_to_commit()
-        .map(|c| c.id)
-        .map_err(|_| format!("'{name}' does not point to a commit for {mode}"))
+    let peeled = object.peel_tags_to_end();
+    if let Ok(peeled) = &peeled {
+        if peeled.kind != gix::object::Kind::Commit {
+            // `repo_peel_to_type()` (object-name.c:896-901).
+            eprintln!(
+                "error: {name}: expected commit type, but the object dereferences to {} type",
+                peeled.kind
+            );
+        }
+    }
+    peeled
+        .ok()
+        .filter(|peeled| peeled.kind == gix::object::Kind::Commit)
+        .map(|peeled| peeled.id)
+        .ok_or_else(|| format!("'{name}' does not point to a commit for {mode}"))
 }
 
 /// git's `repo_dwim_ref`: the fully-qualified name of the reference `name`
@@ -1078,10 +1248,10 @@ pub(super) fn dwim_head(repo: &gix::Repository) -> Option<String> {
 /// git's `load_branch_decorations` plus the decoration-list ordering its
 /// `add_name_decoration` produces: references are visited in ascending name
 /// order and *prepended*, so each commit's list runs in descending name order,
-/// with `HEAD` — visited last — at the front.
+/// with `HEAD` — visited last — at the front. `HEAD` is there whether or not it is
+/// detached; a caller that moves its branch instead skips it.
 pub(super) fn load_branch_decorations(
     repo: &gix::Repository,
-    detached_head: bool,
 ) -> Result<HashMap<ObjectId, Vec<String>>> {
     // Materialise names first: the reference iterator holds the packed-refs
     // buffer, which would block the per-ref object lookups below.
@@ -1105,10 +1275,8 @@ pub(super) fn load_branch_decorations(
         };
         map.entry(id.detach()).or_default().insert(0, name);
     }
-    if detached_head {
-        if let Ok(id) = repo.head_id() {
-            map.entry(id.detach()).or_default().insert(0, "HEAD".into());
-        }
+    if let Ok(id) = repo.head_id() {
+        map.entry(id.detach()).or_default().insert(0, "HEAD".into());
     }
     Ok(map)
 }

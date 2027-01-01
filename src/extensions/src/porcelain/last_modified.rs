@@ -124,6 +124,19 @@ fn max_depth_value(v: &str) -> std::result::Result<i32, ExitCode> {
     }
 }
 
+/// The options `setup_revisions()` takes that change nothing here: `last_modified_run()` sets the
+/// output format itself and walks the commits by hand from a `no_walk` list
+/// (builtin/last-modified.c:354-371), so neither the format, the order nor a commit filter is asked.
+fn is_inert_option(arg: &str) -> bool {
+    const FLAGS: &[&str] = &[
+        "-p", "-u", "--patch", "--stat", "--raw", "--name-only", "--name-status", "--numstat", "--shortstat",
+        "--summary", "--reverse", "--topo-order", "--date-order", "--author-date-order", "--first-parent",
+        "--merges", "--no-merges", "--oneline", "--all-match", "--invert-grep",
+    ];
+    const VALUED: &[&str] = &["--author=", "--committer=", "--grep=", "--min-parents=", "--max-parents="];
+    FLAGS.contains(&arg) || VALUED.iter().any(|name| arg.starts_with(name))
+}
+
 /// Parsed command line, mirroring `struct last_modified` plus the diff options
 /// `last_modified_init()` sets on `rev.diffopt`.
 struct Opts {
@@ -302,6 +315,7 @@ pub fn last_modified(args: &[String]) -> Result<ExitCode> {
                         eprintln!("fatal: {message}");
                         return Ok(ExitCode::from(128));
                     }
+                    None if is_inert_option(p) => {}
                     None => {
                         unknown.get_or_insert(p);
                     }
@@ -395,13 +409,16 @@ pub fn last_modified(args: &[String]) -> Result<ExitCode> {
     // `rev.def = "HEAD"` (builtin/last-modified.c:481) stands in only when no
     // revision was given at all, so `^X` alone leaves nothing interesting.
     if tips.is_empty() && !rev_input_given {
-        match repo.rev_parse_single("HEAD") {
+        match super::log::resolve_default(&repo, "HEAD") {
             Ok(id) => tips.push(Tip {
                 name: "HEAD".into(),
-                id: id.detach(),
+                id,
                 exclude: false,
             }),
-            Err(_) => return Ok(die_ambiguous("HEAD")),
+            Err(message) => {
+                eprintln!("fatal: {message}");
+                return Ok(ExitCode::from(128));
+            }
         }
     }
     // The flags sit on the object, not on the pending entry: in `A..A` both entries read
@@ -422,6 +439,14 @@ pub fn last_modified(args: &[String]) -> Result<ExitCode> {
         match object.peel_to_commit() {
             Ok(c) => start_tree = Some(c.tree_id()?.detach()),
             Err(_) => {
+                // `repo_peel_to_type()` names the path the object was reached through, if any.
+                let path = super::rev_list::operand_path(&repo, &t.name);
+                if !path.is_empty() {
+                    eprintln!(
+                        "error: {}: expected commit type, but the object dereferences to {kind} type",
+                        path.as_bstr()
+                    );
+                }
                 eprintln!("error: revision argument '{}' is a {kind}, not a commit-ish", t.name);
                 return Ok(ExitCode::from(255));
             }

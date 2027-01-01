@@ -870,7 +870,7 @@ fn parse_args(args: &[String]) -> Result<Parsed> {
             }
             "trailer" => match value {
                 Some(text) => trailers.push(NewTrailer {
-                    text: text.as_bytes().to_vec(),
+                    text: crate::rawarg::to_bytes(text).into_owned(),
                     where_,
                     if_exists,
                     if_missing,
@@ -988,7 +988,7 @@ fn validate_trailer_args_with(cli_args: &[String], cfg: &TrailerConfig) -> bool 
             eprintln!("error: empty --trailer argument");
             return false;
         }
-        if find_separator(txt.as_bytes(), &cl_separators) == 0 {
+        if find_separator(&crate::rawarg::to_bytes(txt), &cl_separators) == 0 {
             eprintln!("error: invalid trailer '{txt}': missing key before separator");
             return false;
         }
@@ -1022,7 +1022,7 @@ fn amend_with_trailers_with(buf: &[u8], trailer_args: &[String], cfg: &TrailerCo
             return buf.to_vec();
         }
         new_trailers.push(NewTrailer {
-            text: text.as_bytes().to_vec(),
+            text: crate::rawarg::to_bytes(text).into_owned(),
             // `xcalloc`'d `new_trailer_item`: every field but `text` is zero,
             // and zero is the `*_DEFAULT` sentinel of each enum.
             where_: Where::Default,

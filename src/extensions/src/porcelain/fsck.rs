@@ -12,14 +12,11 @@ use gix::odb::pack;
 
 use super::commit_graph::verify_port::{GraphParse, ProcessGraph};
 
-/// `builtin/fsck.c`'s `ERROR_OBJECT` — a bad `<object>` argument, or an object
-/// that would not parse.
+/// `builtin/fsck.c`'s `ERROR_OBJECT` — a bad `<object>` argument, an object that would
+/// not parse, or anything else `odb_fsck()` fails over, a bad pack included (:934-935).
 const ERROR_OBJECT: u8 = 1;
 /// `builtin/fsck.c`'s `ERROR_REACHABLE` — something reachable is missing.
 const ERROR_REACHABLE: u8 = 2;
-/// `builtin/fsck.c`'s `ERROR_PACK` — a pack failed `verify_pack()` under `--full`. Git 2.56.0 sets
-/// `ERROR_OBJECT` instead (builtin/fsck.c:934-935).
-const ERROR_PACK: u8 = 4;
 /// `builtin/fsck.c`'s `ERROR_REFS` — the `git refs verify` child failed.
 const ERROR_REFS: u8 = 8;
 /// `builtin/fsck.c`'s `ERROR_COMMIT_GRAPH` — a `git commit-graph verify` child
@@ -93,7 +90,7 @@ const ERROR_COMMIT_GRAPH: u8 = 16;
 ///                                       in `pack_check.rs` with git's `error:` lines
 ///                                       (index and pack checksums, per-object CRC,
 ///                                       `unpack_entry()`'s delta-chain failures,
-///                                       `cannot unpack`), setting `ERROR_PACK`; an
+///                                       `cannot unpack`), setting `ERROR_OBJECT`; an
 ///                                       object it cannot produce never gains
 ///                                       `HAS_OBJ`. A pack whose trailer disagrees
 ///                                       with its `.idx` is not refused at open the
@@ -540,7 +537,8 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
     // }
     // ```
     //
-    // (`cmd_fsck`, builtin/fsck.c:1072-1101.) `fsck_source()` is a walk of
+    // (`cmd_fsck` of 2.55.0, builtin/fsck.c:1072-1101. 2.56.0 takes the same steps behind
+    // `odb_fsck()` and sets `ERROR_OBJECT` for all of them, :934-935.) `fsck_source()` is a walk of
     // `.git/objects/??` alone; the packs are `check_full`'s half, and
     // `fsck_obj_buffer()` — the only thing that sets `HAS_OBJ` on a packed
     // object — is its callback. So `--no-full` leaves every packed object
@@ -789,7 +787,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
     let mut scan_decoded: HashMap<ObjectId, (Kind, Decoded)> = HashMap::new();
     let mut scan_packs = ScanPacks::default();
     let mut scanned: HashSet<ObjectId> = HashSet::new();
-    for &ScanVisit { id, loose, refused } in &visits {
+    for &ScanVisit { id, refused, .. } in &visits {
         if opt.connectivity_only {
             continue;
         }
@@ -1031,14 +1029,10 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
         // whose bad tagger is followed by an extra header returns that header's
         // `report()` (fsck.c:1095-1126). A loose object is checked by
         // `fsck_object_dir()`, whose failures are `ERROR_OBJECT`; a packed one is
-        // checked by `verify_pack()`'s `fsck_obj_buffer` callback, and git reports
-        // the whole pack instead with `ERROR_PACK`.
+        // checked by `verify_pack()`'s `fsck_obj_buffer` callback, and fails its pack,
+        // which sets the same bit.
         if checked.failed {
-            errors |= if loose {
-                ERROR_OBJECT
-            } else {
-                ERROR_PACK
-            };
+            errors |= ERROR_OBJECT;
             continue;
         }
 
@@ -1288,13 +1282,13 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
     //
     // `cmd_fsck`: after `fsck_object_dir()` over each odb, `check_full` runs
     // `verify_pack()` across `get_all_packs()` (the main object directory plus
-    // every alternate), OR-ing `ERROR_PACK` into `errors_found` on failure.
+    // every alternate), OR-ing `ERROR_OBJECT` into `errors_found` on failure.
     // `--connectivity-only` skips the whole object-content phase, this included.
     for line in &pack_check.lines {
         eprintln!("{line}");
     }
     if pack_check.failed {
-        errors |= ERROR_PACK;
+        errors |= ERROR_OBJECT;
     }
     // `verify_midx()` (odb/source-packed.c:961-982) ends each scanned source's packed half
     // with a `git multi-pack-index verify --object-dir <source> --no-progress` child, run
@@ -6398,7 +6392,7 @@ fn probe_insert(table: &mut [Option<ObjectId>], id: ObjectId) {
 
 /// One `fsck_obj()` call of the object scan: the id, and whether
 /// `fsck_loose()` (a loose file) or `verify_pack()`'s `fsck_obj_buffer()` (a
-/// packed copy) made it — which decides the error bit a failed check sets.
+/// packed copy) made it.
 #[derive(Clone, Copy)]
 struct ScanVisit {
     id: ObjectId,

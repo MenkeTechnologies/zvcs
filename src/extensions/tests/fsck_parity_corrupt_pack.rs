@@ -12,10 +12,14 @@
 //! gets `HAS_OBJ`; a reachable one is `missing` only when `has_object_pack()`
 //! fails too, which a base marked bad does (builtin/fsck.c:265-275).
 //! zvcs printed gix's integrity error and `object corrupt or missing` for each
-//! unreadable object, and exited 5 instead of 6.
+//! unreadable object.
 //!
-//! Expectations measured from stock git 2.55.0 run over the very pack this
-//! fixture builds.
+//! A pack that fails is `ERROR_OBJECT` (1) in the exit code, like any other
+//! failure of `odb_fsck()` (builtin/fsck.c:934-935), and a missing object adds
+//! `ERROR_REACHABLE` (2).
+//!
+//! Expectations measured from stock git 2.56.0 run over the very pack this
+//! fixture builds. Up to 2.55.0 git set a bit of its own (4) for a bad pack.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -150,7 +154,7 @@ fn a_broken_base_fails_every_delta_on_it_and_goes_missing() {
     }
     let (out, err, code) = f.run(&["fsck"]);
     assert_eq!(err, want);
-    assert_eq!((out.as_str(), code), (format!("missing blob {base}\n").as_str(), 6));
+    assert_eq!((out.as_str(), code), (format!("missing blob {base}\n").as_str(), 3));
 }
 
 #[test]
@@ -172,7 +176,7 @@ fn a_broken_delta_reports_the_inflate_failure() {
              error: cannot unpack {id} from {pack} at offset 2660\n"
         )
     );
-    assert_eq!((out.as_str(), code), ("", 4));
+    assert_eq!((out.as_str(), code), ("", 1));
 }
 
 #[test]
@@ -183,6 +187,6 @@ fn a_damaged_index_trailer_is_a_hash_mismatch() {
     let (out, err, code) = f.run(&["fsck"]);
     assert_eq!(
         (out.as_str(), err.as_str(), code),
-        ("", format!("error: Packfile index for {pack} hash mismatch\n").as_str(), 4)
+        ("", format!("error: Packfile index for {pack} hash mismatch\n").as_str(), 1)
     );
 }

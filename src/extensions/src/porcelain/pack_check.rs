@@ -27,7 +27,7 @@ use gix::odb::pack;
 pub(super) struct PackCheck {
     /// The `error:` lines, in the order git prints them.
     pub lines: Vec<String>,
-    /// Whether `verify_pack()` returned non-zero, i.e. `ERROR_PACK`.
+    /// Whether `verify_pack()` returned non-zero, i.e. fsck's `ERROR_OBJECT`.
     pub failed: bool,
     /// `mark_bad_packed_object()`: ids a later delta could not use as its base.
     /// `find_pack_entry()` skips them from then on, so `has_object_pack()`

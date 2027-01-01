@@ -6,6 +6,8 @@ use gix::bstr::{BStr, ByteSlice};
 use gix::objs::tree::EntryKind;
 use gix::objs::{Kind, TreeRefIter};
 
+use super::list_objects_filter::{parse_list_objects_filter, FilterOptions};
+
 /// The usage block up to and including the `--use-mailmap` line.
 pub(super) const USAGE_HEAD: &str = "\
 usage: git cat-file <type> <object>
@@ -236,7 +238,7 @@ struct Parsed<'a> {
     nul_out: bool,
     nul_flag: Option<&'static str>,
     path: Option<String>,
-    filter: Option<String>,
+    filter: Option<FilterOptions>,
     use_mailmap: bool,
     follow_symlinks: bool,
     positional: Vec<&'a str>,
@@ -258,7 +260,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed<'_>, ExitCode> {
     let mut nul_out = false;
     let mut nul_flag: Option<&'static str> = None;
     let mut path: Option<String> = None;
-    let mut filter: Option<String> = None;
+    let mut filter: Option<FilterOptions> = None;
     let mut use_mailmap = false;
     let mut follow_symlinks = false;
     let mut positional: Vec<&str> = Vec::new();
@@ -389,8 +391,9 @@ fn parse(args: &[String]) -> std::result::Result<Parsed<'_>, ExitCode> {
                     };
                     if name == "path" {
                         path = Some(value);
-                    } else {
-                        filter = Some(value);
+                    } else if let Err(message) = parse_list_objects_filter(&mut filter, value.as_bytes(), false) {
+                        crate::fatal::write_report("fatal: ", &message);
+                        return Err(ExitCode::from(128));
                     }
                 }
                 _ => {
@@ -509,8 +512,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed<'_>, ExitCode> {
 /// depends on it.
 ///
 /// Not ported: the `%(objectsize:disk)` / `%(deltabase)` format atoms (require
-/// pack-entry internals gix's header lookup does not expose), and `--filter` specs
-/// beyond `blob:none` / `blob:limit=<n>` / `object:type=<t>`.
+/// pack-entry internals gix's header lookup does not expose).
 pub fn cat_file(args: &[String]) -> Result<ExitCode> {
     let Parsed {
         mode,
@@ -578,6 +580,20 @@ pub fn cat_file(args: &[String]) -> Result<ExitCode> {
     // and it runs *before* the `<object> required with '-e'` arity checks — so
     // `git cat-file -e --buffer` is diagnosed as the misplaced `--buffer`, not as
     // a missing operand.
+    // `switch (batch.objects_filter.choice)` (builtin/cat-file.c:1272-1284) runs ahead of it all:
+    // bare `usage: ` lines and the usage exit code.
+    let objfilter = match filter.as_ref().map(batch_filter).transpose() {
+        Ok(Some(_)) if batch.is_none() => Err("objects filter only supported in batch mode".to_string()),
+        other => other,
+    };
+    let objfilter = match objfilter {
+        Ok(objfilter) => objfilter,
+        Err(message) => {
+            crate::fatal::write_report("usage: ", &message);
+            return Ok(ExitCode::from(129));
+        }
+    };
+
     if batch.is_none() {
         if follow_symlinks {
             return die_usage("'--follow-symlinks' requires a batch mode");
@@ -588,12 +604,6 @@ pub fn cat_file(args: &[String]) -> Result<ExitCode> {
         if all_objects {
             return die_usage("'--batch-all-objects' requires a batch mode");
         }
-    }
-
-    if filter.is_some() && batch.is_none() {
-        // git prints this bare line (no `fatal:`) and the usage exit code.
-        eprintln!("usage: objects filter only supported in batch mode");
-        return Ok(ExitCode::from(129));
     }
 
     // The `-z`/`-Z` tail of the chain above, kept after the objects-filter
@@ -629,7 +639,7 @@ pub fn cat_file(args: &[String]) -> Result<ExitCode> {
             unordered,
             nul_in,
             nul_out,
-            filter.as_deref(),
+            objfilter,
             use_mailmap,
             transform,
             follow_symlinks,
@@ -1625,8 +1635,7 @@ fn loose_object_dirs(repo: &gix::Repository) -> Vec<std::path::PathBuf> {
         .unwrap_or_else(|_| vec![repo.common_dir().join("objects")])
 }
 
-/// One filter-spec predicate. Only the small, unambiguous subset git shares
-/// with `rev-list` is ported; anything else is rejected up front.
+/// The three filters `cmd_cat_file()` lets through (builtin/cat-file.c:1272-1284).
 enum ObjFilter {
     BlobNone,
     BlobLimit(u64),
@@ -1638,56 +1647,25 @@ impl ObjFilter {
     fn keeps(&self, kind: Kind, size: u64) -> bool {
         match self {
             ObjFilter::BlobNone => kind != Kind::Blob,
-            ObjFilter::BlobLimit(limit) => !(kind == Kind::Blob && size > *limit),
+            ObjFilter::BlobLimit(limit) => !(kind == Kind::Blob && size >= *limit),
             ObjFilter::ObjectType(want) => kind == *want,
         }
     }
 }
 
-/// Parse the supported `--filter` specs. `Err` carries the exact `fatal:` line.
-fn parse_filter(spec: &str) -> std::result::Result<ObjFilter, String> {
-    if spec == "blob:none" {
-        return Ok(ObjFilter::BlobNone);
-    }
-    if let Some(limit) = spec.strip_prefix("blob:limit=") {
-        return parse_size(limit)
-            .map(ObjFilter::BlobLimit)
-            .ok_or_else(|| format!("invalid filter-spec '{spec}'"));
-    }
-    if let Some(t) = spec.strip_prefix("object:type=") {
-        return match Kind::from_bytes(t.as_bytes()) {
-            Ok(k) => Ok(ObjFilter::ObjectType(k)),
-            Err(_) => Err(format!("invalid filter-spec '{spec}'")),
-        };
-    }
-    // Recognized filter families we have not ported vs. genuinely malformed:
-    // both are surfaced honestly rather than silently accepted.
-    if spec.starts_with("tree:")
-        || spec.starts_with("sparse:")
-        || spec.starts_with("combine:")
-        || spec.starts_with("object:")
-    {
-        Err(format!("git cat-file: filter-spec '{spec}' is not yet ported"))
-    } else {
-        Err(format!("invalid filter-spec '{spec}'"))
-    }
-}
-
-/// git's `git_parse_ulong`: decimal digits with an optional k/m/g (1024-based)
-/// suffix. Returns `None` on anything else.
-fn parse_size(s: &str) -> Option<u64> {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let (digits, mult) = match bytes[bytes.len() - 1] {
-        b'k' | b'K' => (&s[..s.len() - 1], 1024u64),
-        b'm' | b'M' => (&s[..s.len() - 1], 1024 * 1024),
-        b'g' | b'G' => (&s[..s.len() - 1], 1024 * 1024 * 1024),
-        _ => (s, 1),
+/// The filter a batch runs with, or what `usagef()` says of one it cannot run
+/// (builtin/cat-file.c:1281-1283, `list_object_filter_config_name()`).
+fn batch_filter(options: &FilterOptions) -> std::result::Result<ObjFilter, String> {
+    let name = match options {
+        FilterOptions::BlobNone => return Ok(ObjFilter::BlobNone),
+        FilterOptions::BlobLimit(limit) => return Ok(ObjFilter::BlobLimit(*limit)),
+        FilterOptions::ObjectType(kind) => return Ok(ObjFilter::ObjectType(*kind)),
+        FilterOptions::Auto => "auto",
+        FilterOptions::TreeDepth(_) => "tree",
+        FilterOptions::SparseOid(_) => "sparse:oid",
+        FilterOptions::Combine(_) => "combine",
     };
-    let n: u64 = digits.parse().ok()?;
-    n.checked_mul(mult)
+    Err(format!("objects filter not supported: '{name}'"))
 }
 
 /// The batch driver for `--batch`, `--batch-check` and `--batch-command`.
@@ -1700,7 +1678,7 @@ fn run_batch(
     unordered: bool,
     input_nul: bool,
     output_nul: bool,
-    filter: Option<&str>,
+    objfilter: Option<ObjFilter>,
     use_mailmap: bool,
     transform_mode: Option<Mode>,
     follow_symlinks: bool,
@@ -1717,17 +1695,6 @@ fn run_batch(
             eprintln!("fatal: {msg}");
             return Ok(ExitCode::from(128));
         }
-    };
-
-    let objfilter = match filter {
-        Some(spec) => match parse_filter(spec) {
-            Ok(f) => Some(f),
-            Err(msg) => {
-                eprintln!("fatal: {msg}");
-                return Ok(ExitCode::from(128));
-            }
-        },
-        None => None,
     };
 
     let repo = crate::setup::discover()?;
@@ -2524,11 +2491,11 @@ fn process_request(
         return Ok(EmitOutcome::Ok);
     };
 
-    // On stdin, a filtered-out object reports "excluded" (keyed by its oid),
+    // On stdin, a filtered-out object reports "excluded" under the name it was asked for by,
     // rather than being silently dropped as in `--batch-all-objects`.
     if let Some(f) = filter {
         if !f.keeps(header.kind(), header.size()) {
-            out.write_all(oid.to_hex().to_string().as_bytes())?;
+            out.write_all(name)?;
             out.write_all(b" excluded")?;
             out.write_all(&[delim])?;
             return Ok(EmitOutcome::Ok);
@@ -2683,11 +2650,11 @@ fn emit_follow(
                 out.write_all(b" missing\n")?;
                 return Ok(EmitOutcome::Ok);
             };
-            // A filtered-out object reports "excluded" (keyed by its oid), exactly
+            // A filtered-out object reports "excluded", exactly
             // as the plain-name batch path does.
             if let Some(f) = filter {
                 if !f.keeps(header.kind(), header.size()) {
-                    out.write_all(oid.to_hex().to_string().as_bytes())?;
+                    out.write_all(name)?;
                     out.write_all(b" excluded")?;
                     out.write_all(&[delim])?;
                     return Ok(EmitOutcome::Ok);

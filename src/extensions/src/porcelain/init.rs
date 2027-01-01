@@ -1872,7 +1872,7 @@ pub(crate) fn adjust_shared_perm_recursive(path: &Path, shared: i32) -> Result<(
 /// is a directory, so a walk knows to descend; a symlink is left alone and is
 /// not one.
 #[cfg(unix)]
-fn adjust_shared_perm(path: &Path, shared: i32) -> Result<bool> {
+pub(super) fn adjust_shared_perm(path: &Path, shared: i32) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
 
     const S_ISGID: u32 = 0o2000;

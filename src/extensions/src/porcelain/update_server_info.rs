@@ -394,7 +394,7 @@ fn write_info_file(path: &Path, content: &str, force: bool, shared: i32) -> Resu
 /// `git_default_core_config()` does, and parsed by `git_config_perm()` (path.c) into the
 /// encoding `calc_shared_perm()` expects: 0 for umask/unshared, a positive mode to OR in,
 /// or the negation of an explicit `0<nnn>` filemode to force.
-fn shared_repository(repo: &gix::Repository) -> i32 {
+pub(super) fn shared_repository(repo: &gix::Repository) -> i32 {
     repo.config_snapshot()
         .string("core.sharedRepository")
         .and_then(|v| super::init::parse_shared_value(&v.to_string()).ok())

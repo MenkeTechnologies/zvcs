@@ -283,6 +283,17 @@ pub(super) fn pack_refs_core(args: &[String], usage: &str) -> Result<ExitCode> {
         }
     }
 
+    // `prune_ref()` removes each loose file in a transaction of its own once `packed-refs` is in
+    // place (refs/files-backend.c:1373-1415), so a reference someone holds the lock of is packed
+    // like the others and only its loose file stays.
+    let lock_file = |name: &FullName| {
+        let mut path = store.common_dir_resolved().join(gix::path::from_bstr(name.as_bstr())).into_os_string();
+        path.push(".lock");
+        std::path::PathBuf::from(path)
+    };
+    let (held, edits): (Vec<RefEdit>, Vec<RefEdit>) =
+        edits.into_iter().partition(|edit| lock_file(&edit.name).symlink_metadata().is_ok());
+
     // `files_pack_refs()` takes `packed-refs.lock` the moment `should_pack_refs()` clears the
     // run, before it has looked at a single loose ref (refs/files-backend.c:1470-1478):
     //
@@ -375,6 +386,17 @@ pub(super) fn pack_refs_core(args: &[String], usage: &str) -> Result<ExitCode> {
         }
     }
 
+    if !held.is_empty() {
+        add_to_packed_refs(&repo, &held)?;
+        // `refs_to_prune` is a stack (refs/files-backend.c:1555-1561).
+        for edit in held.iter().rev().filter(|_| opts.prune) {
+            let path = lock_file(&edit.name).with_extension("");
+            crate::fatal::write_report("error: ", &format!("cannot lock ref '{}': {}",
+                edit.name.as_bstr(),
+                super::maintenance_schedule::unable_to_lock_message(&path, &eexist())));
+        }
+    }
+
     if opts.prune {
         let base = store.common_dir_resolved().to_owned();
         for name in &packed_names {
@@ -393,6 +415,41 @@ pub(super) fn pack_refs_core(args: &[String], usage: &str) -> Result<ExitCode> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// Write `edits` into `packed-refs` and leave their loose files alone.
+fn add_to_packed_refs(repo: &gix::Repository, edits: &[RefEdit]) -> Result<()> {
+    use std::io::Write;
+    let mut records: std::collections::BTreeMap<gix::bstr::BString, (ObjectId, Option<ObjectId>)> = Default::default();
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        repo.refs.packed_refs_path(),
+        gix::lock::acquire::Fail::Immediately,
+        None,
+    )?;
+    if let Some(buffer) = repo.refs.open_packed_buffer()? {
+        for reference in buffer.iter()? {
+            let reference = reference?;
+            records.insert(reference.name.as_bstr().to_owned(), (reference.target(), reference.object.map(|_| reference.object())));
+        }
+    }
+    for edit in edits {
+        let Change::Update { new: Target::Object(id), .. } = &edit.change else { continue };
+        let object = repo.find_object(*id)?;
+        let peeled = match object.kind {
+            gix::objs::Kind::Tag => object.peel_tags_to_end().ok().map(|object| object.id),
+            _ => None,
+        };
+        records.insert(edit.name.as_bstr().to_owned(), (*id, peeled));
+    }
+    lock.write_all(HEADER_LINE)?;
+    for (name, (id, peeled)) in records {
+        writeln!(lock, "{id} {name}")?;
+        if let Some(peeled) = peeled {
+            writeln!(lock, "^{peeled}")?;
+        }
+    }
+    lock.commit().map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Report a `packed-refs` lock failure the way `LOCK_DIE_ON_ERROR` does, and exit 128.

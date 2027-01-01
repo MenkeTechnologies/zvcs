@@ -424,6 +424,8 @@ impl<'r> Unpack<'r> {
         let bufsize = if self.dry_run && size > 8192 { 8192 } else { size };
         let mut out = vec![0u8; bufsize];
         let mut z = gix::zlib::Decompress::new();
+        // The stream so far, for the message a failure is reported with.
+        let mut stream = Vec::new();
         self.fill(1)?;
         loop {
             let before_in = z.total_in();
@@ -438,7 +440,9 @@ impl<'r> Unpack<'r> {
             };
             let input = &self.buffer[self.offset..self.offset + self.len];
             let status = z.decompress(input, window, gix::zlib::FlushDecompress::None);
+            stream.extend_from_slice(input);
             let used = (z.total_in() - before_in) as usize;
+            stream.truncate(z.total_in() as usize);
             self.consume(used)?;
             // `git_inflate()`'s return, as zlib numbers it.
             let ret = match status {
@@ -450,7 +454,7 @@ impl<'r> Unpack<'r> {
                     if matches!(e, gix::zlib::DecompressError::InsufficientMemory) {
                         return die("inflate: out of memory");
                     }
-                    eprintln!("{}", super::fsck::inflate_error_line(&z, &e));
+                    crate::fatal::write_report("", &super::fsck::inflate_error_line(&stream, &e));
                     zlib_code(&e)
                 }
             };
@@ -586,22 +590,25 @@ impl<'r> Unpack<'r> {
         let mut data = Vec::with_capacity(size);
         let mut chunk = vec![0u8; 16 * 1024];
         let mut z = gix::zlib::Decompress::new();
+        let mut stream = Vec::new();
         let status = loop {
             self.fill(1)?;
             let before_in = z.total_in();
             let before_out = z.total_out();
             let input = &self.buffer[self.offset..self.offset + self.len];
             let status = z.decompress(input, &mut chunk, gix::zlib::FlushDecompress::None);
+            stream.extend_from_slice(input);
             let used = (z.total_in() - before_in) as usize;
             let produced = (z.total_out() - before_out) as usize;
             data.extend_from_slice(&chunk[..produced]);
+            stream.truncate(z.total_in() as usize);
             self.consume(used)?;
             match status {
                 Ok(gix::zlib::Status::Ok) => continue,
                 Ok(gix::zlib::Status::StreamEnd) => break 1,
                 Ok(gix::zlib::Status::BufError) => break -5,
                 Err(e) => {
-                    eprintln!("{}", super::fsck::inflate_error_line(&z, &e));
+                    crate::fatal::write_report("", &super::fsck::inflate_error_line(&stream, &e));
                     break zlib_code(&e);
                 }
             }

@@ -122,6 +122,10 @@ struct Graph {
     bloom: Option<(u32, u32, u32)>,
     /// The trailing checksum, `g->oid`.
     oid: ObjectId,
+    /// `g->filename`, where this process reads it.
+    filename: PathBuf,
+    /// `g->odb_source`: the object directory the file was loaded from.
+    objdir: PathBuf,
 }
 
 fn be32(data: &[u8], at: usize) -> u32 {
@@ -367,6 +371,8 @@ fn parse_commit_graph(repo: &gix::Repository, data: Vec<u8>, out: &mut Vec<Strin
         bloom,
         oid,
         data,
+        filename: PathBuf::new(),
+        objdir: PathBuf::new(),
     }))
 }
 
@@ -471,6 +477,8 @@ fn load_commit_graph_chain(repo: &gix::Repository, sources: &[Source], body: &[u
             let name = format!("graph-{}.graph", String::from_utf8_lossy(line));
             let path = source.real.join("info").join("commit-graphs").join(name);
             if let Some(mut g) = load_commit_graph_one(repo, &path, out)? {
+                g.filename = path;
+                g.objdir = source.real.clone();
                 if add_graph_to_chain(&mut g, &chain, &oids, rawsz, out) {
                     chain.push(g);
                     valid = true;
@@ -810,23 +818,19 @@ impl Verifier<'_> {
 
     /// `repo_parse_commit_internal(r, odb_commit, 0, 0)` (commit.c:600-655) on a fresh
     /// `create_object()`'d commit: its parent ids, tree and date as the object database has them,
-    /// or `None` after the `error()` saying why.
-    fn parse_from_odb(&mut self, oid: ObjectId) -> Option<(Vec<ObjectId>, ObjectId, u64)> {
-        let mut buf = Vec::new();
+    /// or `None` after the `error()` saying why. A corrupt object dies (`OBJECT_INFO_DIE_IF_CORRUPT`).
+    fn parse_from_odb(&mut self, oid: ObjectId) -> Result<Option<(Vec<ObjectId>, ObjectId, u64)>, Die> {
         // OBJECT_INFO_LOOKUP_REPLACE: the store answers through `refs/replace/`.
-        let data = match self.repo.objects.try_find(&oid, &mut buf) {
-            Ok(Some(data)) => data,
-            _ => {
-                eprintln!("error: Could not read {oid}");
-                return None;
-            }
+        let Some(data) = super::super::fsck::read_object_or_die(self.repo, oid)? else {
+            crate::fatal::write_report("error: ", &format!("Could not read {oid}"));
+            return Ok(None);
         };
         if data.kind != gix::object::Kind::Commit {
             eprintln!("error: Object {oid} not a commit");
-            return None;
+            return Ok(None);
         }
         let body = data.data.to_vec();
-        self.parse_commit_buffer(oid, &body)
+        Ok(self.parse_commit_buffer(oid, &body))
     }
 
     /// `parse_commit_buffer()` (commit.c:516-598) with `check_graph` 0.
@@ -991,7 +995,7 @@ impl Verifier<'_> {
             let Some(graph_commit) = self.lookup_commit(cur_oid) else {
                 continue;
             };
-            let Some((odb_parents, odb_tree, odb_date)) = self.parse_from_odb(cur_oid) else {
+            let Some((odb_parents, odb_tree, odb_date)) = self.parse_from_odb(cur_oid)? else {
                 self.report(format!(
                     "failed to parse commit {cur_oid} from object database for commit-graph"
                 ));
@@ -1092,7 +1096,10 @@ fn read_commit_graph_one(
     out: &mut Vec<String>,
 ) -> Result<Vec<Graph>, Die> {
     let info = source.real.join("info");
-    if let Some(g) = load_commit_graph_one(repo, &info.join("commit-graph"), out)? {
+    let single = info.join("commit-graph");
+    if let Some(mut g) = load_commit_graph_one(repo, &single, out)? {
+        g.filename = single;
+        g.objdir = source.real.clone();
         return Ok(vec![g]);
     }
     match open_commit_graph(&info.join("commit-graphs").join("commit-graph-chain")) {
@@ -1106,6 +1113,61 @@ fn read_commit_graph_one(
             Ok(load_commit_graph_chain(repo, sources, &body, size, out)?.0)
         }
     }
+}
+
+/// One layer of the chain `prepare_commit_graph()` loaded, as the writer needs it.
+pub(super) struct Layer {
+    /// `g->oid`, the name the chain records the file under.
+    pub(super) oid: ObjectId,
+    /// `g->filename`.
+    pub(super) filename: PathBuf,
+    /// `g->odb_source`.
+    pub(super) objdir: PathBuf,
+    /// Commits stored in this layer alone.
+    pub(super) num_commits: u32,
+    /// `g->chunk_generation_data`.
+    pub(super) has_generation_chunk: bool,
+    /// `g->bloom_filter_settings`: hash version, number of hashes, bits per entry.
+    pub(super) bloom: Option<(u32, u32, u32)>,
+}
+
+/// `prepare_commit_graph()` (commit-graph.c:736-773) for `write_commit_graph()`, which has already
+/// answered `core.commitGraph` and `commit_graph_compatible()`: the layers of the first source that
+/// has a graph, base first, and the loader's `error()` / `warning()` lines printed.
+pub(super) fn prepare_commit_graph(repo: &gix::Repository) -> Result<Vec<Layer>, Die> {
+    let sources = odb_sources(repo);
+    for source in &sources {
+        let graphs = emit(|out| read_commit_graph_one(repo, &sources, source, out))?;
+        if !graphs.is_empty() {
+            return Ok(graphs
+                .into_iter()
+                .map(|g| Layer {
+                    oid: g.oid,
+                    filename: g.filename,
+                    objdir: g.objdir,
+                    num_commits: g.num_commits,
+                    has_generation_chunk: g.generation_data.is_some(),
+                    bloom: g.bloom,
+                })
+                .collect());
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The `error()` lines `parse_commit_buffer()` prints for the bytes of a commit it refuses.
+pub(super) fn report_bogus_commit(repo: &gix::Repository, oid: ObjectId, buf: &[u8]) {
+    let mut parser = Verifier {
+        repo,
+        rawsz: repo.object_hash().len_in_bytes(),
+        graphs: Vec::new(),
+        objects: HashMap::new(),
+        commits: Vec::new(),
+        shallow_pending: None,
+        grafts: Some(repo.commit_grafts().clone()),
+        error: 0,
+    };
+    parser.parse_commit_buffer(oid, buf);
 }
 
 /// How the graph half of `repo_parse_commit_internal()` (commit.c:625-640) answered.

@@ -248,6 +248,26 @@ impl Opts {
         }
     }
 
+    /// The keys `git_index_pack_config()` (builtin/index-pack.c:1665-1698) acts on by itself;
+    /// `pack.writeReverseIndex` is [`want_rev_index`]'s. `Err` is the text it dies with.
+    fn read_config(&mut self, repo: Option<&gix::Repository>) -> Result<(), String> {
+        if let Some(version) = crate::config::config_int_gently(repo, "pack.indexversion")? {
+            let version = version as u32;
+            if version > 2 {
+                return Err(format!("bad pack.indexVersion={version}"));
+            }
+            self.index_version = Some((u64::from(version), None));
+        }
+        if let Some(threads) = crate::config::config_int_gently(repo, "pack.threads")? {
+            self.threads = match usize::try_from(threads) {
+                Ok(0) => None,
+                Ok(n) => Some(n),
+                Err(_) => return Err(format!("invalid number of threads specified ({threads})")),
+            };
+        }
+        Ok(())
+    }
+
     /// git's `strict` (builtin/index-pack.c:137), which gates `fsck_walk()` and
     /// `check_objects()`. `--strict` raises it, and so does
     /// `--check-self-contained-and-connected` — on its own, without
@@ -294,6 +314,12 @@ pub fn index_pack(args: &[String]) -> Result<ExitCode> {
     }
 
     let mut opts = Opts::new();
+    // `repo_config(the_repository, git_index_pack_config, &opts)` (builtin/index-pack.c:1923) runs
+    // ahead of the options, which override what it read.
+    let repo = crate::setup::discover().ok();
+    if let Err(message) = opts.read_config(repo.as_ref()) {
+        return Ok(fatal(message));
+    }
 
     // git's own loop: anything starting with '-' is a flag (so a bare "-" and
     // "--" are both usage errors), anything else is the single pack name.
@@ -407,6 +433,7 @@ pub fn index_pack(args: &[String]) -> Result<ExitCode> {
                 let Some(parsed) = parse_index_version(&a["--index-version=".len()..]) else {
                     return Ok(fatal(format!("bad {a}")));
                 };
+                // An absent limit leaves `off32_limit` as it was.
                 opts.index_version = Some(parsed);
             }
             // Genuinely unknown: git answers with the usage block and 129.

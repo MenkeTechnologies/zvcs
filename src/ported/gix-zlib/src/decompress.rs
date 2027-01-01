@@ -53,6 +53,25 @@ impl Decompress {
         self.0.error_message()
     }
 
+    /// The message C zlib leaves for a stream that does not inflate, `stream` being all of it.
+    ///
+    /// zlib's `inflate()` keeps the message its fast loop set; `zlib-rs` overwrites that one with
+    /// `repeated call with bad state` before it returns. Output handed out in pieces shorter than
+    /// the fast loop asks for keeps every symbol on the path whose message survives.
+    pub fn stream_error_message(stream: &[u8]) -> Option<&'static str> {
+        let mut state = Decompress::new();
+        let mut out = [0u8; 64];
+        loop {
+            let (at, made) = (state.total_in(), state.total_out());
+            match state.decompress(&stream[at as usize..], &mut out, FlushDecompress::None) {
+                Ok(Status::StreamEnd) => return None,
+                Ok(_) if state.total_in() == at && state.total_out() == made => return None,
+                Ok(_) => {}
+                Err(_) => return state.error_message(),
+            }
+        }
+    }
+
     /// Decompress `input` and write all decompressed bytes into `output`, with `flush` defining some details about this.
     pub fn decompress(
         &mut self,

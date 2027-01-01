@@ -49,6 +49,25 @@ impl Transaction<'_, '_> {
             })
     }
 
+    /// The read `lock_raw_ref()` makes of the reference it just locked: like
+    /// [`Self::read_existing_ref()`], except that a loose file holding neither an object id nor a
+    /// symbolic reference is `REF_ISBROKEN` and fails the lock (refs/files-backend.c:887-959). It
+    /// may stand for a value that was lost, which an update must not paper over.
+    fn read_locked_ref(
+        store: &file::Store,
+        name: &FullNameRef,
+        packed: Option<&packed::Buffer>,
+    ) -> Result<Option<Reference>, Error> {
+        if let Some(buf) = store.ref_contents(name).map_err(Error::from)? {
+            if let Err(err @ loose::reference::decode::Error::Parse { .. }) =
+                loose::Reference::try_from_path(name.to_owned(), &buf, store.object_hash)
+            {
+                return Err(err.into());
+            }
+        }
+        Self::read_existing_ref(store, name, packed)
+    }
+
     /// Map a lock-acquisition failure to our error type, surfacing genuine I/O errors
     /// (such as a path collision reported as `NotADirectory`) as [`Error::Io`] rather than
     /// burying them in [`Error::LockAcquire`], which is reserved for actual contention.
@@ -152,7 +171,7 @@ impl Transaction<'_, '_> {
                 )
                 .map_err(|err| Self::lock_acquire_error(err, "borrowcheck won't allow change.name()"))?;
 
-                let existing_ref = Self::read_existing_ref(store, change.update.name.as_ref(), packed)?;
+                let existing_ref = Self::read_locked_ref(store, change.update.name.as_ref(), packed)?;
 
                 // `lock_ref_for_update()` reads the referent of a symbolic reference whatever the
                 // update is, a deletion included, so its lock holds the value the chain resolves
@@ -222,7 +241,7 @@ impl Transaction<'_, '_> {
                 };
                 let mut lock = obtain_lock()?;
 
-                let existing_ref = Self::read_existing_ref(store, change.update.name.as_ref(), packed)?;
+                let existing_ref = Self::read_locked_ref(store, change.update.name.as_ref(), packed)?;
 
                 if let Some(Reference {
                     target: Target::Symbolic(referent),
@@ -666,6 +685,15 @@ impl Transaction<'_, '_> {
                     } => Error::LockAcquire {
                         source,
                         full_name: original_name(&updates, cid),
+                    },
+                    Error::ReferenceDecode(_) => Error::Reftable {
+                        kind: ErrorKind::Generic,
+                        message: format!(
+                            "cannot lock ref '{}': unable to resolve reference '{}': reference broken",
+                            original_name(&updates, cid),
+                            updates[cid].update.name.as_bstr()
+                        )
+                        .into(),
                     },
                     other => other,
                 };

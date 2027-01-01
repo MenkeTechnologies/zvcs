@@ -742,11 +742,15 @@ fn read_recent_object_header(path: &Path, oid: ObjectId) -> Result<()> {
     let mut diag: Vec<String> = Vec::new();
     match super::fsck::unpack_loose_header(&mut z, &map, &mut hdr, &mut diag) {
         super::fsck::LooseHeader::Ok => Ok(()),
-        super::fsck::LooseHeader::Bad | super::fsck::LooseHeader::TooLong => {
+        failed => {
             for line in &diag {
                 eprintln!("{line}");
             }
-            eprintln!("error: unable to unpack {oid} header");
+            match failed {
+                super::fsck::LooseHeader::TooLong => crate::fatal::write_report("error: ", &format!("header for {oid} too long, exceeds {} bytes",
+                    super::fsck::MAX_HEADER_LEN)),
+                _ => crate::fatal::write_report("error: ", &format!("unable to unpack {oid} header")),
+            }
             Err(crate::fatal::die("unable to mark recent objects"))
         }
     }

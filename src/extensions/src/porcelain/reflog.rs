@@ -353,23 +353,24 @@ struct RawLine {
     bytes: Vec<u8>,
 }
 
-/// Parse one reflog line. `None` for a line git would not have written.
+/// Parse one reflog line, `old SP new SP name <email> SP time SP tz [TAB msg]`, as
+/// `show_one_reflog_ent()` does (refs/files-backend.c:2235-2246). `None` for a line it refuses.
 fn parse_raw_line(line: &[u8]) -> Option<RawLine> {
     let hexsz = line.iter().position(|b| *b == b' ')?;
     let old = ObjectId::from_hex(&line[..hexsz]).ok()?;
     let rest = &line[hexsz + 1..];
     let new_end = rest.iter().position(|b| *b == b' ')?;
     let new = ObjectId::from_hex(&rest[..new_end]).ok()?;
-    // The committer block ends at the timestamp, which is the second-to-last
-    // whitespace-separated field before the tab (`<name> <email> <secs> <tz>`).
-    let head = match rest.iter().position(|b| *b == b'\t') {
-        Some(tab) => &rest[..tab],
-        None => rest,
-    };
-    let mut fields = head.rsplit(|b| *b == b' ');
-    let _tz = fields.next()?;
-    let secs = fields.next()?;
-    let time: i64 = std::str::from_utf8(secs).ok()?.parse().ok()?;
+    // `strchr(p, '>')` and `parse_timestamp(email_end + 2, &message, 10)`, which must not be 0.
+    let who = &rest[new_end + 1..];
+    let after_email = &who[who.iter().position(|b| *b == b'>')? + 1..];
+    let digits = after_email.strip_prefix(b" ")?;
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    let time: i64 = std::str::from_utf8(&digits[..end]).ok()?.parse().ok()?;
+    let [b' ', b'+' | b'-', tz @ ..] = &digits[end..] else { return None };
+    if time == 0 || tz.len() < 4 || !tz[..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     Some(RawLine {
         old,
         new,
@@ -540,21 +541,17 @@ fn read_raw_log(path: &Path) -> Result<Option<Vec<RawLine>>> {
         Err(e) => return Err(e.into()),
     };
     let mut out = Vec::new();
-    for line in data.split(|b| *b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        match parse_raw_line(line) {
-            Some(parsed) => out.push(parsed),
-            None => crate::git_fatal!("bad reflog line in {}", path.display()),
-        }
+    // `show_one_reflog_ent()` (refs/files-backend.c:2235-2246) passes over a line it cannot parse,
+    // one without its newline included, so a rewrite of the log drops it.
+    for line in data.split_inclusive(|b| *b == b'\n') {
+        out.extend(line.strip_suffix(b"\n").and_then(parse_raw_line));
     }
     Ok(Some(out))
 }
 
-/// Write a reflog file back from its surviving lines. An empty survivor set leaves an
+/// A reflog file's bytes, from its surviving lines. An empty survivor set leaves an
 /// empty file rather than removing it, which is what `git reflog expire` leaves behind.
-fn write_raw_log(path: &Path, lines: &[RawLine], rewrite: bool) -> Result<()> {
+fn render_raw_log(lines: &[RawLine], rewrite: bool) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     // ```c
     // if (cb->rewrite)
@@ -594,8 +591,7 @@ fn write_raw_log(path: &Path, lines: &[RawLine], rewrite: bool) -> Result<()> {
         out.push(b'\n');
         previous = Some(line.new);
     }
-    std::fs::write(path, out)?;
-    Ok(())
+    out
 }
 
 /// `cmd_reflog_delete`'s `struct option options[]` (builtin/reflog.c), in table order:
@@ -781,8 +777,10 @@ pub(super) fn reflog_delete(
     }
 
     let path = log_file(repo, &full);
-    let mut lines = read_raw_log(&path)?.unwrap_or_default();
+    let lines = read_raw_log(&path)?.unwrap_or_default();
     recno += lines.iter().filter(|l| count(l.time)).count() as i64;
+    let Some(lock) = ExpireLock::take(repo, &full, dry_run) else { return Ok(false) };
+    let mut lines = read_raw_log(&path)?.unwrap_or_default();
     let mut cb = ExpirePolicyCb::new(repo, 0, 0, verbose, dry_run);
     cb.recno = recno;
     cb.prepare_for(&full, ref_value_resolved(repo, &full));
@@ -806,17 +804,7 @@ pub(super) fn reflog_delete(
     if let Some(i) = doomed {
         lines.remove(i);
     }
-    write_raw_log(&path, &lines, rewrite)?;
-    // `EXPIRE_REFLOGS_UPDATE_REF`: the files backend writes the ref straight to its
-    // lockfile, so the update leaves no reflog entry of its own.
-    if updateref {
-        if let Some(newest) = lines.last() {
-            if !is_symref(repo, &full) {
-                update_ref_to(repo, &full, newest.new)?;
-            }
-        }
-    }
-    Ok(true)
+    lock.commit(&render_raw_log(&lines, rewrite), new_ref_value(repo, &full, updateref, &lines))
 }
 
 
@@ -851,36 +839,61 @@ fn is_symref(repo: &gix::Repository, full_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Point `full_name` at `oid` without adding a reflog entry of its own, which is
-/// what `--updateref` does after the log was rewritten.
-///
-/// The files backend does this inside the lock it already holds for the log:
-///
-/// ```c
-/// if ((flags & EXPIRE_REFLOGS_UPDATE_REF) && !is_null_oid(&cb.last_kept_oid)) {
-///         if (write_ref_to_lockfile(refs, &lock, &cb.last_kept_oid, 0, &err) ||
-///             commit_ref(&lock)) { … }
-/// }
-/// ```
-/// (`refs/files-backend.c`)
-///
-/// `write_ref_to_lockfile()`/`commit_ref()` sit *below* the transaction layer, so
-/// no reflog entry is appended. A `gix` `RefEdit` cannot express that — `RefLog::Only`
-/// writes the log and not the ref (the exact inverse of what is wanted, which is
-/// what this used to do), and `RefLog::AndReference` appends an entry whenever a log
-/// file already exists, which here it always does. So the loose ref is written
-/// directly, lock file and all.
-fn update_ref_to(repo: &gix::Repository, full_name: &str, oid: ObjectId) -> Result<()> {
-    let path = ref_file(repo, full_name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// `cb.last_kept_oid` when `--updateref` is to write it to the ref (refs/files-backend.c:3615-3626).
+fn new_ref_value(repo: &gix::Repository, full_name: &str, update_ref: bool, kept: &[RawLine]) -> Option<ObjectId> {
+    let newest = kept.last().filter(|line| update_ref && !line.new.is_null())?;
+    (!is_symref(repo, full_name)).then_some(newest.new)
+}
+
+/// The two locks `files_reflog_expire()` holds over a rewrite (refs/files-backend.c:3546-3601): the
+/// one on the reference, which is what keeps others from appending to its log, and the log's own
+/// lockfile, which takes the new contents.
+struct ExpireLock {
+    reference: gix::lock::File,
+    /// `None` under `--dry-run`.
+    log: Option<gix::lock::File>,
+}
+
+impl ExpireLock {
+    /// `None` after the `error()` that says which lock someone else holds.
+    fn take(repo: &gix::Repository, full_name: &str, dry_run: bool) -> Option<Self> {
+        use gix::lock::acquire::{Error, Fail};
+        let hold = |path: &Path| {
+            gix::lock::File::acquire_to_update_resource(path, Fail::Immediately, None).map_err(|err| {
+                let err = match err {
+                    Error::Io(err) => err,
+                    Error::PermanentlyLocked { .. } => super::pack_refs::eexist(),
+                };
+                super::maintenance_schedule::unable_to_lock_message(path, &err)
+            })
+        };
+        let reference = hold(&ref_file(repo, full_name))
+            .map_err(|message| crate::fatal::write_report("error: ", &format!("cannot lock ref '{full_name}': {message}")))
+            .ok()?;
+        let log = match dry_run {
+            true => None,
+            false => Some(
+                hold(&log_file(repo, full_name))
+                    .map_err(|message| crate::fatal::write_report("error: ", &message))
+                    .ok()?,
+            ),
+        };
+        Some(ExpireLock { reference, log })
     }
-    let lock = path.with_extension("lock");
-    let mut body = oid.to_hex().to_string().into_bytes();
-    body.push(b'\n');
-    std::fs::write(&lock, &body)?;
-    std::fs::rename(&lock, &path)?;
-    Ok(())
+
+    /// Put the log in place, and then `oid` into the reference. That write is below the transaction
+    /// layer (`commit_ref()`, refs/files-backend.c:3632-3645), so it adds no reflog entry.
+    fn commit(mut self, log: &[u8], oid: Option<ObjectId>) -> Result<bool> {
+        use std::io::Write;
+        let Some(mut file) = self.log.take() else { return Ok(true) };
+        file.write_all(log)?;
+        file.commit().map_err(|err| err.error)?;
+        if let Some(oid) = oid {
+            writeln!(self.reference, "{oid}")?;
+            self.reference.commit().map_err(|err| err.error)?;
+        }
+        Ok(true)
+    }
 }
 
 /// `files_ref_path()` (refs/files-backend.c:266-290): the loose file a ref
@@ -1218,6 +1231,14 @@ pub(super) fn expire_reflogs(repo: &gix::Repository, request: &ExpireRequest) ->
             continue;
         }
         let path = log_file(repo, &full);
+        if !path.is_file() {
+            continue;
+        }
+        // The log is read under the lock, so no entry appended meanwhile is lost.
+        let Some(lock) = ExpireLock::take(repo, &full, request.flags.dry_run) else {
+            ok = false;
+            continue;
+        };
         let Some(lines) = read_raw_log(&path)? else {
             continue;
         };
@@ -1257,14 +1278,10 @@ pub(super) fn expire_reflogs(repo: &gix::Repository, request: &ExpireRequest) ->
         if request.flags.dry_run {
             continue;
         }
-        write_raw_log(&path, &kept, request.flags.rewrite)?;
-        if request.flags.update_ref {
-            if let Some(newest) = kept.last() {
-                if !is_symref(repo, &full) {
-                    update_ref_to(repo, &full, newest.new)?;
-                }
-            }
-        }
+        ok &= lock.commit(
+            &render_raw_log(&kept, request.flags.rewrite),
+            new_ref_value(repo, &full, request.flags.update_ref, &kept),
+        )?;
     }
     Ok(ok)
 }

@@ -255,6 +255,7 @@ impl Pack<'_> {
     /// inflate the stream at `curpos` into `out`, asking `use_pack()` for more input while zlib can
     /// still make progress. Returns how it ended and how many bytes came out.
     fn inflate(&self, mut curpos: u64, out: &mut [u8], report: bool) -> (Inflated, usize) {
+        let start = curpos;
         let mut z = gix_zlib::Decompress::new();
         loop {
             let input = self.use_pack(curpos);
@@ -276,7 +277,7 @@ impl Pack<'_> {
                         error(&format!(
                             "inflate: {} ({})",
                             zerr_to_string(&e),
-                            z.error_message().unwrap_or("no message")
+                            gix_zlib::Decompress::stream_error_message(self.use_pack(start)).unwrap_or("no message")
                         ));
                     }
                     return (Inflated::Failed, produced);

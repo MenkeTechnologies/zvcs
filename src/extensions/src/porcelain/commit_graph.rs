@@ -79,16 +79,8 @@
 //! A non-split write still supersedes a chain: it writes `info/commit-graph` and
 //! removes `info/commit-graphs/`, as git does.
 //!
-//! Deliberately not implemented:
-//!   * `--expire-time` / `expire_commit_graphs()`. A layer the merge strategy
-//!     dropped is unlinked outright here; git instead leaves it on disk until
-//!     the expiry window has passed, so a concurrent reader mid-write still
-//!     finds the file the chain it read names.
-//!
-//! `--max-commits` and `--size-multiple` steer the merge strategy above;
-//! `--expire-time` only steers the expiry that is not modelled. git accepts and
-//! ignores all three for a non-split write, and so does this, after validating
-//! their values so the exit codes still agree.
+//! A layer the merge strategy dropped is unlinked once it is older than `--expire-time`, which
+//! defaults to the time of the write (`expire_commit_graphs()`).
 //!
 //! `write` emits no progress. `verify` draws git's `Verifying commits in commit
 //! graph` meter and reports with git's wording; its exit code is
@@ -96,7 +88,7 @@
 //! alone, 3 for both), 1 when the file fails to load, 128 for `fatal:` and 129
 //! for usage errors.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use gix::hash::ObjectId;
 use gix::odb::pack;
 use std::collections::{HashMap, HashSet};
@@ -106,6 +98,8 @@ use std::process::ExitCode;
 
 #[path = "commit_graph_verify.rs"]
 pub(super) mod verify_port;
+
+use verify_port::Layer;
 
 /// Top-level usage, byte-for-byte as git 2.55 emits it.
 /// `cmd_commit_graph()`'s top-level option table (builtin/commit-graph.c:347),
@@ -179,7 +173,7 @@ const NO_PARENT: u32 = 0x7000_0000;
 const EXTENDED_EDGES_MASK: u32 = 0x8000_0000;
 const LAST_EXTENDED_EDGE_MASK: u32 = 0x8000_0000;
 /// Generation numbers are stored in the top 30 bits of the `CDAT` date word.
-const GENERATION_MAX: u32 = 0x3FFF_FFFF;
+const GENERATION_MAX: u64 = 0x3FFF_FFFF;
 /// Committer dates occupy the low 34 bits of that same word.
 const DATE_MASK: u64 = 0x0003_FFFF_FFFF;
 /// A corrected-date offset wider than this moves into the `GDO2` chunk.
@@ -465,6 +459,7 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
     let mut split_flags = SplitFlags::Unspecified;
     let mut max_commits: i64 = 0;
     let mut size_multiple: i64 = 0;
+    let mut expire_time: i64 = 0;
     let mut end_of_opts = false;
 
     let mut i = 0;
@@ -535,15 +530,16 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
             }
             "--no-max-commits" => max_commits = 0,
             "--no-size-multiple" => size_multiple = 0,
-            "--no-expire-time" => {}
+            "--no-expire-time" => expire_time = 0,
             "--expire-time" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     return Ok(missing_value("expire-time"));
                 };
                 // `OPT_EXPIRY_DATE` (parse-options-cb.c:45) is `parse_expiry_date()`.
-                if crate::date::parse_expiry_date(v).is_none() {
-                    return Ok(fatal(&format!("malformed expiration date '{v}'")));
+                match crate::date::parse_expiry_date(v) {
+                    Some(at) => expire_time = at,
+                    None => return Ok(fatal(&format!("malformed expiration date '{v}'"))),
                 }
             }
             s if s.starts_with("--object-dir=") => {
@@ -589,8 +585,9 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
             s if long_value(s, "expire-time").is_some() => {
                 let v = long_value(s, "expire-time").unwrap_or_default();
                 // `OPT_EXPIRY_DATE` (parse-options-cb.c:45) is `parse_expiry_date()`.
-                if crate::date::parse_expiry_date(v).is_none() {
-                    return Ok(fatal(&format!("malformed expiration date '{v}'")));
+                match crate::date::parse_expiry_date(v) {
+                    Some(at) => expire_time = at,
+                    None => return Ok(fatal(&format!("malformed expiration date '{v}'"))),
                 }
             }
             s if s.starts_with("--") => return Ok(unknown_option(&s[2..], WRITE_USAGE)),
@@ -625,7 +622,7 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
     // the corrected-date chunks are omitted. git gates this on the value being
     // exactly 2: 0, 1, 3 and negatives all drop the chunk, an absent key means
     // 2, and a non-numeric value is fatal.
-    let write_generation_data = match repo
+    let mut write_generation_data = match repo
         .config_snapshot()
         .try_integer("commitGraph.generationVersion")
     {
@@ -670,7 +667,7 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
         }
     };
 
-    let objects = match object_directory(&repo, object_dir.as_deref()) {
+    let target = match verify_source(&repo, object_dir.as_deref()) {
         Ok(p) => p,
         Err(code) => return Ok(code),
     };
@@ -687,6 +684,13 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
         eprintln!(
             "warning: attempting to write a commit-graph, but 'core.commitGraph' is disabled"
         );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // `if (!commit_graph_compatible(r)) return 0;` (commit-graph.c:2586-2587) — nothing written, no
+    // diagnostic, exit 0. `cmd_commit_graph()` has already called `disable_replace_refs()` by then,
+    // so only a graft file or a shallow boundary can trip it here.
+    if commit_graph_incompatible(&repo) {
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -717,19 +721,19 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
         }
     }
 
-    // Whether this run carries filters. `--[no-]changed-paths` decides outright;
-    // failing that `commitGraph.changedPaths` does; failing that git keeps
-    // filters that the graph being replaced already had.
-    //
-    // Version 0 is "read no filters at all", and git enforces that by never
-    // looking at `BIDX`/`BDAT` — so a graph whose filters are invisible cannot
-    // pass them on, and rewriting it drops them.
-    let existing = gix::commitgraph::at(objects.join("info")).ok();
-    let inherited = if changed_paths_version == 0 {
-        None
-    } else {
-        existing.as_ref().and_then(bloom_settings_of)
+    // `prepare_commit_graph(ctx.r)` (commit-graph.c:2608): the graph of the first source that has
+    // one, which an alternate may be, with the loader's diagnostics.
+    let mut layers = match verify_port::prepare_commit_graph(&repo) {
+        Ok(layers) => layers,
+        Err(msg) => return Ok(fatal(&msg)),
     };
+    let existing = open_layers(&layers);
+    if existing.is_none() {
+        layers.clear();
+    }
+
+    // `if (g && g->bloom_filter_settings)` (commit-graph.c:2614-2626) asks the tip layer.
+    let inherited = layers.last().and_then(|tip| tip.bloom);
     let write_changed_paths = match changed_paths {
         Some(explicit) => explicit,
         None => {
@@ -746,26 +750,16 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
     let mut bloom_settings = gix::commitgraph::bloom::Settings::default();
     if write_changed_paths {
         let mut hash_version = changed_paths_version;
-        if let Some(old) = inherited {
+        if let Some((old_version, num_hashes, bits_per_entry)) = inherited {
             if hash_version == -1 {
-                hash_version = i64::from(old.hash_version);
+                hash_version = i64::from(old_version);
             }
-            bloom_settings.bits_per_entry = old.bits_per_entry;
-            bloom_settings.num_hashes = old.num_hashes;
+            bloom_settings.bits_per_entry = bits_per_entry;
+            bloom_settings.num_hashes = num_hashes;
         }
         // git's final clamp: only 2 means version 2, and -1 or 0 both settle on
         // 1, which is what an unconfigured repository writes.
         bloom_settings.hash_version = if hash_version == 2 { 2 } else { 1 };
-    }
-
-    // `write_commit_graph()` opens with `if (!commit_graph_compatible(r)) return 0;`
-    // — nothing written, no diagnostic, exit 0. `cmd_commit_graph()` has already
-    // called `disable_replace_refs()` by then, so the replace half of that test
-    // can never trip *here*; a graft file or a shallow boundary still can, and
-    // both do (checked against git 2.55.0: a `--depth 2` clone writes no graph
-    // for either `commit-graph write --reachable` or `gc`).
-    if commit_graph_incompatible(&repo) {
-        return Ok(ExitCode::SUCCESS);
     }
 
     let source = if reachable {
@@ -777,142 +771,134 @@ fn write_graph(args: &[String], inherited_object_dir: Option<String>) -> Result<
     } else {
         Source::Packs
     };
+    // `ctx.order_by_pack` (commit-graph.c:2658-2672).
+    let order_by_pack = matches!(source, Source::Packs | Source::StdinPacks);
 
-    let mut seeds = match collect_seeds(&repo, &objects, source) {
+    // `if (ctx.append && g)` (commit-graph.c:2649-2656): the tip layer's own commits.
+    let mut oids: Vec<ObjectId> = Vec::new();
+    if append {
+        if let Some(tip) = layers.last().and_then(|tip| gix::commitgraph::File::at(&tip.filename).ok()) {
+            oids.extend(tip.iter_ids().map(ToOwned::to_owned));
+        }
+    }
+    let seeds = match collect_seeds(&repo, &target, source) {
         Ok(s) => s,
         Err(code) => return Ok(code),
     };
+    // `commit_pos` (commit-graph.c:1523): the order the packs were read in.
+    let pack_order: HashMap<ObjectId, usize> = match order_by_pack {
+        true => seeds.iter().enumerate().map(|(i, id)| (*id, i)).collect(),
+        false => HashMap::new(),
+    };
+    oids.extend(seeds);
 
-    if append {
-        let info = objects.join("info");
-        if let Ok(existing) = gix::commitgraph::at(&info) {
-            seeds.extend(existing.iter_ids().map(|id| id.to_owned()));
-        }
-    }
-
-    // git closes the set over parents: every parent must have a slot in the
-    // file, since the format can only encode a parent as a position within it.
-    let entries = match close_over_ancestors(&repo, seeds) {
+    let odb = Odb { repo: &repo, graph: existing.as_ref() };
+    let replace = split && split_flags == SplitFlags::Replace;
+    let mut entries = match close_reachable(&odb, oids, split, replace) {
         Ok(e) => e,
         Err(code) => return Ok(code),
     };
 
-    // No commits means no file, and git leaves any existing one alone.
-    if entries.is_empty() {
+    // `if (!ctx.commits.nr && !replace) goto cleanup;` (commit-graph.c:2684): nothing new to
+    // record leaves every file as it was found.
+    if entries.is_empty() && !replace {
         return Ok(ExitCode::SUCCESS);
     }
 
-    // `split_graph_merge_strategy()` (commit-graph.c:2192) picks how many of the
-    // layers already on disk survive underneath the new tip; `copy_oids_to_commits()`
-    // then drops from the write every commit those survivors already hold.
-    let surviving = if split {
-        match survivors(
-            &objects,
-            repo.object_hash(),
-            existing.as_ref(),
-            split_flags,
-            size_multiple,
-            max_commits,
-            &entries,
-        ) {
-            Ok(v) => v,
-            Err(code) => return Ok(code),
+    // `split_graph_merge_strategy()` picks how many of the layers stay underneath the new tip, and
+    // `merge_commit_graphs()` folds the others into it.
+    let mut kept = 0;
+    if split {
+        kept = surviving_layers(&layers, &target.real, split_flags, size_multiple, max_commits, entries.len());
+        if let Some(top) = kept.checked_sub(1) {
+            write_generation_data = layers[top].has_generation_chunk;
         }
-    } else {
-        Vec::new()
+    }
+    let base = Base::open(&layers[..kept], existing.as_ref());
+    if split && !replace {
+        if let Some(graph) = existing.as_ref() {
+            merge_commit_graphs(&repo, graph, base.as_ref().map_or(0, |b| b.num_commits), &mut entries);
+        }
+    }
+
+    let parents = match parent_positions(&entries, base.as_ref()) {
+        Ok(p) => p,
+        Err(missing) => return Ok(error_exit(&format!("commit has parent {missing} outside the graph"))),
     };
-    let base = match Base::open(&surviving, existing.as_ref()) {
-        Ok(b) => b,
+    // `compute_topological_levels()` and `compute_generation_numbers()` (commit-graph.c:2698-2700).
+    let level = match generations(&odb, &entries, &parents, base.as_ref(), Generation::TopologicalLevel) {
+        Ok(level) => level,
         Err(code) => return Ok(code),
     };
-    let mut entries: Vec<Entry> = match base.as_ref() {
-        // `copy_oids_to_commits()` (commit-graph.c:1782) skips any commit the
-        // chain already carries; only the surviving layers still count.
-        Some(b) => entries.into_iter().filter(|e| b.position(&e.id).is_none()).collect(),
-        None => entries,
-    };
-    if split {
-        // `merge_commit_graphs()` (commit-graph.c:2128) folds every layer the
-        // strategy dropped into the commits being written, so a commit that a
-        // dropped layer held but this run did not reach is still carried over
-        // rather than lost.
-        if let Some(graph) = existing.as_ref() {
-            let from = base.as_ref().map_or(0, |b| b.num_commits);
-            let held: HashSet<ObjectId> = entries.iter().map(|e| e.id).collect();
-            let mut merged: Vec<Entry> = Vec::new();
-            for pos in from..graph.num_commits() {
-                let commit = graph.commit_at(gix::commitgraph::Position(pos));
-                let id = commit.id().to_owned();
-                if held.contains(&id) {
-                    continue;
+    let corrected = match write_generation_data {
+        true => {
+            // `ctx->trust_generation_numbers` (commit-graph.c:1765-1771).
+            if existing.as_ref().is_some_and(|graph| !graph.has_generation_data()) {
+                for entry in &entries {
+                    if let Err(code) = parse_again(&odb, entry) {
+                        return Ok(code);
+                    }
                 }
-                let parents: Option<Vec<ObjectId>> = commit
-                    .iter_parents()
-                    .map(|p| p.ok().map(|p| graph.commit_at(p).id().to_owned()))
-                    .collect();
-                let Some(parents) = parents else { continue };
-                merged.push(Entry {
-                    id,
-                    tree: commit.root_tree_id().to_owned(),
-                    parents,
-                    time: commit.committer_timestamp(),
-                });
             }
-            if !merged.is_empty() {
-                entries.extend(merged);
-                entries.sort_by_key(|a| a.id);
+            match generations(&odb, &entries, &parents, base.as_ref(), Generation::CorrectedDate) {
+                Ok(corrected) => Some(corrected),
+                Err(code) => return Ok(code),
             }
         }
-    }
-
-    // `if (!ctx->commits.nr && !replace) goto cleanup;` (commit-graph.c): with
-    // nothing new to record a split write leaves the chain exactly as it found
-    // it, rather than stacking an empty layer on top of it. `--split=replace`
-    // is the exception, because collapsing the chain is the whole point of it.
-    if split && entries.is_empty() && split_flags != SplitFlags::Replace {
-        return Ok(ExitCode::SUCCESS);
-    }
+        false => None,
+    };
 
     // The filters must line up with the entries as they will be stored, and
     // `serialize` writes them in the order it is given, so they are computed
     // against the same slice.
     let filters = if write_changed_paths {
-        // Filters can only be carried over from a graph this run was allowed to
-        // read, which version 0 forbids.
-        let reuse_from = inherited.is_some().then_some(existing.as_ref()).flatten();
-        Some(compute_bloom_filters(
-            &repo,
-            &entries,
-            &bloom_settings,
-            reuse_from,
-            max_new_filters,
-            write_generation_data,
-            base.as_ref(),
-        ))
+        // `commit_pos_cmp()` or `commit_gen_cmp()` (commit-graph.c:1844-1847).
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        if order_by_pack {
+            order.sort_by_key(|&i| pack_order.get(&entries[i].id).copied().unwrap_or(0));
+        } else {
+            order.sort_by_key(|&i| (corrected.as_ref().map_or(0, |c| c[i]), entries[i].time));
+        }
+        let stored = StoredFilters { layers: &layers, graph: existing.as_ref() };
+        match compute_bloom_filters(&repo, &entries, &order, &bloom_settings, &stored, max_new_filters) {
+            Ok(filters) => Some(filters),
+            Err(code) => return Ok(code),
+        }
     } else {
         None
     };
 
-    let bytes = match serialize(
-        repo.object_hash(),
-        &entries,
-        write_generation_data,
-        filters.as_ref().map(|f| (f.as_slice(), &bloom_settings)),
-        base.as_ref(),
-    ) {
-        Ok(b) => b,
-        Err(code) => return Ok(code),
+    let out = GraphWriter {
+        odb: &odb,
+        target: &target,
+        shared: super::update_server_info::shared_repository(&repo),
+        expire_time,
     };
-    // `existing` holds the chain's files mapped and `base` borrows it; both are
-    // released before the rename below moves a layer's bytes.
-    drop(base);
-    drop(existing);
-    if split {
-        install_split(&objects, &bytes, repo.object_hash(), &surviving)?;
-    } else {
-        install(&objects, &bytes)?;
-    }
-    Ok(ExitCode::SUCCESS)
+    let bytes = || {
+        // `write_graph_chunk_data()` (commit-graph.c:1231-1233) parses without the graph, which
+        // reads again what came out of one (`repo_parse_commit_no_graph()`, commit.h:108-122).
+        for entry in entries.iter_mut().filter(|e| !e.parsed || e.from_graph) {
+            *entry = odb
+                .read(entry.id, false)?
+                .ok_or_else(|| fatal(&format!("unable to parse commit {}", entry.id)))?;
+        }
+        let parents = parent_positions(&entries, base.as_ref())
+            .map_err(|missing| error_exit(&format!("commit has parent {missing} outside the graph")))?;
+        serialize(
+            repo.object_hash(),
+            &entries,
+            &parents,
+            &level,
+            corrected.as_deref(),
+            filters.as_ref().map(|f| (f.as_slice(), &bloom_settings)),
+            base.as_ref(),
+        )
+    };
+    let written = match split {
+        true => out.write_split(bytes, &layers, kept),
+        false => out.write_single(bytes),
+    };
+    Ok(written.err().unwrap_or(ExitCode::SUCCESS))
 }
 
 /// `enum commit_graph_split_flags` (commit-graph.h): which layers a `--split`
@@ -927,124 +913,66 @@ enum SplitFlags {
     Replace,
 }
 
-/// One layer of the chain as it is on disk right now.
-struct Layer {
-    /// The file's trailing checksum, which is also its name in the chain.
-    checksum: ObjectId,
-    /// Where the bytes are today — `info/commit-graph` for a graph that was
-    /// never split, `info/commit-graphs/graph-<checksum>.graph` otherwise.
-    path: PathBuf,
-    /// Commits stored in this layer alone.
-    num_commits: u32,
+/// The layers [`verify_port::prepare_commit_graph`] checked, opened for lookups.
+fn open_layers(layers: &[Layer]) -> Option<gix::commitgraph::Graph> {
+    let files: Option<Vec<_>> = layers.iter().map(|l| gix::commitgraph::File::at(&l.filename).ok()).collect();
+    gix::commitgraph::Graph::new(files?).ok()
 }
 
-/// The chain as `write_commit_graph()` finds it, bottom-first.
+/// `split_graph_merge_strategy()` (commit-graph.c:2282-2344), reduced to how many of the bottom
+/// layers stay underneath the new tip: `ctx->num_commit_graphs_after - 1`.
 ///
-/// A non-split `info/commit-graph` is a one-layer chain: git loads it as
-/// `r->objects->commit_graph` with no base, and `--split` over it keeps its bytes
-/// and moves them under `info/commit-graphs/`.
-fn existing_layers(objects: &Path, hash: gix::hash::Kind) -> Vec<Layer> {
-    let info = objects.join("info");
-    let dir = info.join("commit-graphs");
-    let mut out = Vec::new();
-    let named: Vec<(ObjectId, PathBuf)> = match std::fs::read_to_string(dir.join("commit-graph-chain")) {
-        Ok(chain) => chain
-            .lines()
-            .filter_map(|line| ObjectId::from_hex(line.trim().as_bytes()).ok())
-            .map(|id| (id, dir.join(format!("graph-{id}.graph"))))
-            .collect(),
-        Err(_) => {
-            let single = info.join("commit-graph");
-            match checksum_of(&single, hash) {
-                Some(id) => vec![(id, single)],
-                None => Vec::new(),
-            }
-        }
-    };
-    for (checksum, path) in named {
-        let Ok(file) = gix::commitgraph::File::at(&path) else {
-            // A layer that cannot be read is a chain that cannot be extended;
-            // git's `parse_commit_graph()` would have refused to load it, which
-            // leaves the write with no base at all.
-            return Vec::new();
-        };
-        out.push(Layer { checksum, path, num_commits: file.num_commits() });
-    }
-    out
-}
-
-/// The trailing hash a commit-graph file ends with, which is the name the chain
-/// records it under.
-fn checksum_of(path: &Path, hash: gix::hash::Kind) -> Option<ObjectId> {
-    let bytes = std::fs::read(path).ok()?;
-    let len = hash.len_in_bytes();
-    ObjectId::try_from(bytes.get(bytes.len().checked_sub(len)?..)?).ok()
-}
-
-/// `split_graph_merge_strategy()` (commit-graph.c:2192-2273), reduced to its
-/// answer: the layers that stay underneath the new tip, bottom-first.
-///
-/// ```c
-/// if (flags == COMMIT_GRAPH_SPLIT_REPLACE)
-///         ctx->num_commit_graphs_after = 1;
-/// else
-///         ctx->num_commit_graphs_after = ctx->num_commit_graphs_before + 1;
-///
-/// if (flags != COMMIT_GRAPH_SPLIT_MERGE_PROHIBITED &&
-///     flags != COMMIT_GRAPH_SPLIT_REPLACE) {
-///         while (g && (g->num_commits <= size_mult * num_commits ||
-///                     (max_commits && num_commits > max_commits))) {
-///                 num_commits += g->num_commits;
-///                 g = g->base_graph;
-///                 ctx->num_commit_graphs_after--;
-///         }
-/// }
-/// ```
-///
-/// `num_commit_graphs_after` counts the new tip too, so the survivors are the
-/// bottom `after - 1` layers.
-fn survivors(
-    objects: &Path,
-    hash: gix::hash::Kind,
-    graph: Option<&gix::commitgraph::Graph>,
+/// A layer of another object directory is never folded into this one's tip, and the single
+/// `info/commit-graph` of an alternate cannot serve as a base, since a chain names its layers
+/// `graph-<hash>.graph`: its commits are written again.
+fn surviving_layers(
+    layers: &[Layer],
+    target: &Path,
     flags: SplitFlags,
     size_multiple: i64,
     max_commits: i64,
-    entries: &[Entry],
-) -> std::result::Result<Vec<Layer>, ExitCode> {
-    let mut layers = existing_layers(objects, hash);
-    if layers.is_empty() {
-        return Ok(layers);
+    new_commits: usize,
+) -> usize {
+    if flags == SplitFlags::Replace {
+        return 0;
     }
     // git's `size_mult` defaults to 2 and `max_commits` to "no bound".
     let size_mult = if size_multiple > 0 { size_multiple } else { 2 };
-
-    let mut after = match flags {
-        SplitFlags::Replace => 1usize,
-        _ => layers.len() + 1,
-    };
-    if flags == SplitFlags::Unspecified {
-        // `num_commits` is `ctx->commits.nr` at the point the strategy runs, i.e.
-        // after `copy_oids_to_commits()` has dropped everything the chain already
-        // holds; each layer folded in then adds its own, which is what makes the
-        // heuristic terminate.
-        let mut num_commits = match graph {
-            Some(g) => entries.iter().filter(|e| g.lookup(e.id).is_none()).count() as i64,
-            None => entries.len() as i64,
-        };
-        while after > 1 {
-            let g = i64::from(layers[after - 2].num_commits);
-            if !(g <= size_mult.saturating_mul(num_commits)
-                || (max_commits != 0 && num_commits > max_commits))
-            {
-                break;
-            }
-            num_commits += g;
-            after -= 1;
+    let mut num_commits = new_commits as i64;
+    let mut kept = layers.len();
+    while flags == SplitFlags::Unspecified && kept > 0 {
+        let g = &layers[kept - 1];
+        let small = i64::from(g.num_commits) <= size_mult.saturating_mul(num_commits);
+        if !(small || (max_commits != 0 && num_commits > max_commits)) || g.objdir != target {
+            break;
         }
+        num_commits += i64::from(g.num_commits);
+        kept -= 1;
     }
-    layers.truncate(after - 1);
-    Ok(layers)
+    let foreign_single =
+        |g: &Layer| g.objdir != target && g.filename == g.objdir.join("info").join("commit-graph");
+    if kept == 1 && foreign_single(&layers[0]) {
+        kept = 0;
+    }
+    kept
+}
+
+/// `merge_commit_graphs()` (commit-graph.c:2372-2477): every commit of the layers from chain
+/// position `from` up joins the commits being written, "only … if they still exist in the repo".
+fn merge_commit_graphs(repo: &gix::Repository, graph: &gix::commitgraph::Graph, from: u32, entries: &mut Vec<Entry>) {
+    let held: HashSet<ObjectId> = entries.iter().map(|e| e.id).collect();
+    let before = entries.len();
+    for pos in from..graph.num_commits() {
+        let commit = graph.commit_at(gix::commitgraph::Position(pos));
+        if held.contains(commit.id()) || !repo.has_object(commit.id()) {
+            continue;
+        }
+        entries.extend(Entry::from_graph(graph, commit));
+    }
+    if entries.len() != before {
+        entries.sort_by_key(|e| e.id);
+        entries.dedup_by_key(|e| e.id);
+    }
 }
 
 /// The surviving layers, read for the three facts the new tip needs from them:
@@ -1056,26 +984,22 @@ struct Base<'a> {
     /// Commits below the tip; the tip's first commit takes this position.
     num_commits: u32,
     graph: &'a gix::commitgraph::Graph,
+    /// `g->read_generation_data`, which one layer without `GDA2` clears for the whole chain
+    /// (`validate_mixed_generation_chain()`, commit-graph.c:524-543).
+    read_generation_data: bool,
 }
 
 impl<'a> Base<'a> {
     /// `None` when nothing survives, which is every non-split write and the first
     /// layer of a chain.
-    fn open(
-        surviving: &[Layer],
-        graph: Option<&'a gix::commitgraph::Graph>,
-    ) -> std::result::Result<Option<Self>, ExitCode> {
-        if surviving.is_empty() {
-            return Ok(None);
-        }
-        let Some(graph) = graph else {
-            return Err(error_exit("commit-graph chain vanished while writing"));
-        };
-        Ok(Some(Base {
-            checksums: surviving.iter().map(|l| l.checksum).collect(),
+    fn open(surviving: &[Layer], graph: Option<&'a gix::commitgraph::Graph>) -> Option<Self> {
+        let graph = graph.filter(|_| !surviving.is_empty())?;
+        Some(Base {
+            checksums: surviving.iter().map(|l| l.oid).collect(),
             num_commits: surviving.iter().map(|l| l.num_commits).sum(),
             graph,
-        }))
+            read_generation_data: graph.has_generation_data(),
+        })
     }
 
     /// The chain position of `id`, or `None` when no surviving layer holds it.
@@ -1087,16 +1011,16 @@ impl<'a> Base<'a> {
         (pos.0 < self.num_commits).then_some(pos.0)
     }
 
-    /// The topological level stored for the chain position `pos`.
-    fn level(&self, pos: u32) -> u32 {
-        self.graph.commit_at(gix::commitgraph::Position(pos)).generation()
-    }
-
-    /// The corrected commit date stored for the chain position `pos`, falling
-    /// back to the committer date when the layer carries no `GDA2`.
-    fn corrected(&self, pos: u32) -> u64 {
+    /// The generation `fill_commit_graph_info()` (commit-graph.c:896-940) gives the chain position
+    /// `pos`: the topological level, or the corrected commit date where the chain's can be read.
+    fn generation(&self, pos: u32, which: Generation) -> u64 {
         let commit = self.graph.commit_at(gix::commitgraph::Position(pos));
-        commit.corrected_commit_date().unwrap_or_else(|| commit.committer_timestamp())
+        match which {
+            Generation::CorrectedDate if self.read_generation_data => {
+                commit.corrected_commit_date().unwrap_or_else(|| commit.committer_timestamp())
+            }
+            _ => u64::from(commit.generation()),
+        }
     }
 }
 
@@ -1165,10 +1089,27 @@ pub(crate) fn replacements_in_use(repo: &gix::Repository) -> bool {
         .unwrap_or(false)
 }
 
-/// The `BDAT` header of the graph being replaced, which decides whether this
-/// run inherits filters and how they are sized.
-fn bloom_settings_of(graph: &gix::commitgraph::Graph) -> Option<gix::commitgraph::bloom::Settings> {
-    graph.bloom_filter_settings()
+/// The bloom filters of the loaded chain, as `load_bloom_filter_from_graph()` finds them.
+struct StoredFilters<'a> {
+    layers: &'a [Layer],
+    graph: Option<&'a gix::commitgraph::Graph>,
+}
+
+impl StoredFilters<'_> {
+    /// The non-empty filter stored for `id` and the hash version it was built with. A layer whose
+    /// settings were refused, or not read at all under version 0, has none.
+    fn get(&self, id: ObjectId) -> Option<(gix::commitgraph::bloom::Filter, u32)> {
+        let graph = self.graph?;
+        let pos = graph.lookup(id)?;
+        let mut end = 0;
+        let layer = self.layers.iter().find(|l| {
+            end += l.num_commits;
+            pos.0 < end
+        })?;
+        let (version, ..) = layer.bloom?;
+        let filter = graph.bloom_filter_at(pos)?;
+        (!filter.data.is_empty()).then_some((filter, version))
+    }
 }
 
 /// A changed-path Bloom filter for every entry, in the order `serialize` will
@@ -1181,184 +1122,264 @@ fn bloom_settings_of(graph: &gix::commitgraph::Graph) -> Option<gix::commitgraph
 /// not about what happened to them.
 ///
 /// `max_new_filters` bounds how many filters one run may *compute*, and git
-/// spends that budget in ascending generation order — oldest history first —
-/// rather than in the order the entries happen to be stored. A commit left
-/// unfiltered when the budget runs out is stored with a length of zero, which
-/// is how the format says "this commit has no filter": a reader sees an empty
-/// range and falls back to a real tree diff rather than trusting an answer.
+/// spends that budget in `order`. A commit left unfiltered when the budget runs
+/// out is stored with a length of zero, which is how the format says "this
+/// commit has no filter": a reader sees an empty range and falls back to a real
+/// tree diff, and a later write computes it.
 fn compute_bloom_filters(
     repo: &gix::Repository,
     entries: &[Entry],
+    order: &[usize],
     settings: &gix::commitgraph::bloom::Settings,
-    existing: Option<&gix::commitgraph::Graph>,
+    stored: &StoredFilters<'_>,
     max_new_filters: Option<i64>,
-    write_generation_data: bool,
-    base: Option<&Base<'_>>,
-) -> Vec<gix::commitgraph::bloom::Filter> {
+) -> std::result::Result<Vec<gix::commitgraph::bloom::Filter>, ExitCode> {
     use gix::commitgraph::bloom;
 
     // A negative bound is git's "no bound at all"; an absent one likewise,
     // since `commitGraph.maxNewFilters` and `--max-new-filters` share this.
     let budget = match max_new_filters {
-        Some(n) if n >= 0 => Some(n as usize),
-        _ => None,
+        Some(n) if n >= 0 => n as usize,
+        _ => usize::MAX,
     };
-    // Filters already on disk can only be reused when they were built the same
-    // way, which is exactly what git checks before propagating them.
-    let reusable = existing.filter(|g| g.bloom_filter_settings().as_ref() == Some(settings));
-
-    // git's `commit_gen_cmp`: lowest generation first, with the commit date
-    // breaking ties. The generation it sorts on is the corrected commit date,
-    // which only exists when generation data is being written; without it every
-    // commit compares equal and the date alone decides.
-    let mut order: Vec<usize> = (0..entries.len()).collect();
-    let corrected = write_generation_data
-        .then(|| {
-            parent_positions(entries, base)
-                .ok()
-                .map(|p| generations(entries, &p, base).1)
-        })
-        .flatten();
-    order.sort_by_key(|&i| (corrected.as_ref().map_or(0, |c| c[i]), entries[i].time));
-
+    let upgrades = crate::setup::git_env_bool("GIT_TEST_UPGRADE_BLOOM_FILTERS", true);
+    let mut high_bit = HashMap::new();
     let mut computed = 0usize;
     let mut out = vec![bloom::Filter { data: Vec::new() }; entries.len()];
-    for i in order {
+    for &i in order {
         let entry = &entries[i];
-        if let Some(filter) = reusable
-            .and_then(|g| g.lookup(entry.id))
-            .and_then(|pos| g_bloom_at(reusable, pos))
-        {
-            out[i] = filter;
-            continue;
+        let may_compute = computed < budget;
+        // bloom.c:468-484.
+        if let Some((filter, version)) = stored.get(entry.id) {
+            if version == settings.hash_version {
+                out[i] = filter;
+                continue;
+            }
+            // `upgrade_filter()` (bloom.c:408-422): the two hash versions only differ on paths with
+            // a high bit, so a filter over none of those is good for either.
+            if may_compute
+                && upgrades
+                && !commit_has_high_bit_paths(repo, entry.id, &mut high_bit)
+                && !entry.parents.first().is_some_and(|p| commit_has_high_bit_paths(repo, *p, &mut high_bit))
+            {
+                out[i] = filter;
+                continue;
+            }
         }
-        // Out of budget: leave the zero-length filter already in place, which
-        // is what git writes for a commit it declined to compute.
-        if budget.is_some_and(|max| computed >= max) {
+        if !may_compute {
             continue;
         }
         computed += 1;
-        out[i] = match changed_paths_of(repo, entry) {
-            Some(paths) => {
-                let refs: Vec<&[u8]> = paths.iter().map(|p| p.as_slice()).collect();
-                bloom::compute(&refs, settings)
-            }
-            // A diff we could not take is not a diff that found nothing, so the
-            // filter has to admit every path rather than deny them all.
-            None => bloom::Filter::truncated_large(),
+        let max = settings.max_changed_paths as usize;
+        let old = match entry.parents.first() {
+            Some(parent) => Some(root_tree(repo, *parent)?),
+            None => None,
         };
+        let new = root_tree(repo, entry.id)?;
+        let mut paths = Vec::new();
+        diff_trees(repo, old, Some(new), &mut Vec::new(), &mut paths, max)?;
+        let refs: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+        out[i] = bloom::compute(&refs, settings);
     }
-    out
+    Ok(out)
 }
 
-/// The filter stored for `pos`, if the graph has one there.
-fn g_bloom_at(
-    graph: Option<&gix::commitgraph::Graph>,
-    pos: gix::commitgraph::Position,
-) -> Option<gix::commitgraph::bloom::Filter> {
-    graph?.bloom_filter_at(pos)
-}
-
-/// The paths one commit changed against its first parent, or `None` when the
-/// diff cannot be taken.
-///
-/// git diffs against the first parent only, and against the empty tree for a
-/// root commit, so a merge is described by what it changed along its first
-/// line of history.
-fn changed_paths_of(repo: &gix::Repository, entry: &Entry) -> Option<Vec<Vec<u8>>> {
-    let new_tree = repo.find_tree(entry.tree).ok()?;
-    let old_tree = match entry.parents.first() {
-        Some(parent) => Some(
-            repo.find_commit(*parent)
-                .ok()?
-                .tree()
-                .ok()?,
-        ),
-        None => None,
-    };
-    let changes = repo
-        .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), gix::diff::Options::default())
-        .ok()?;
-    Some(changes.iter().map(|c| change_path(c).to_vec()).collect())
-}
-
-/// The post-image path of a change, which is the side git enters into the
-/// filter. Rename detection is off, so both sides always agree.
-fn change_path(change: &gix::object::tree::diff::ChangeDetached) -> &[u8] {
-    use gix::object::tree::diff::ChangeDetached;
-    match change {
-        ChangeDetached::Addition { location, .. }
-        | ChangeDetached::Deletion { location, .. }
-        | ChangeDetached::Modification { location, .. }
-        | ChangeDetached::Rewrite { location, .. } => location,
+/// `commit_tree_has_high_bit_paths()` (bloom.c:396-406), which takes a tree it cannot read for one
+/// that has such paths.
+fn commit_has_high_bit_paths(repo: &gix::Repository, commit: ObjectId, seen: &mut HashMap<ObjectId, bool>) -> bool {
+    fn tree(repo: &gix::Repository, id: ObjectId, seen: &mut HashMap<ObjectId, bool>) -> bool {
+        if let Some(&known) = seen.get(&id) {
+            return known;
+        }
+        let answer = match repo.find_object(id) {
+            Ok(object) if object.kind == gix::objs::Kind::Tree => {
+                gix::objs::TreeRefIter::from_bytes(&object.data, id.kind()).any(|entry| match entry {
+                    Ok(e) => {
+                        e.filename.iter().any(|b| b & 0x80 != 0)
+                            || (e.mode.is_tree() && tree(repo, e.oid.to_owned(), seen))
+                    }
+                    Err(_) => true,
+                })
+            }
+            _ => true,
+        };
+        seen.insert(id, answer);
+        answer
+    }
+    match repo.find_commit(commit).ok().and_then(|c| c.tree_id().ok().map(|id| id.detach())) {
+        Some(root) => tree(repo, root, seen),
+        None => true,
     }
 }
 
-/// The topological level stored in `CDAT` and the corrected commit date stored
-/// in `GDA2`, for every entry; git's `compute_topological_levels()` and
-/// `compute_generation_numbers()`.
+/// The tree `fill_tree_descriptor()` (tree-walk.c:104-120) reads for a commit: an object database
+/// that cannot produce it is `die("unable to read tree (%s)")`, naming the commit it was asked for.
+fn root_tree(repo: &gix::Repository, commit: ObjectId) -> std::result::Result<ObjectId, ExitCode> {
+    let unreadable = || fatal(&format!("unable to read tree ({commit})"));
+    let object = super::fsck::read_object_or_die(repo, commit).map_err(|msg| fatal(&msg))?;
+    let object = object.ok_or_else(unreadable)?;
+    let tree = gix::objs::CommitRefIter::from_bytes(&object.data, commit.kind())
+        .tree_id()
+        .map_err(|_| unreadable())?;
+    // The commit is what the message names when it is the tree that cannot be read, too.
+    super::fsck::read_object_or_die(repo, tree)
+        .map_err(|msg| fatal(&msg))?
+        .filter(|object| object.kind == gix::objs::Kind::Tree)
+        .ok_or_else(unreadable)?;
+    Ok(tree)
+}
+
+/// One entry of a tree being compared.
+struct Side {
+    name: Vec<u8>,
+    mode: u16,
+    is_tree: bool,
+    id: ObjectId,
+}
+
+/// `fill_tree_descriptor()` and the decode of every entry behind it.
+fn read_tree(repo: &gix::Repository, id: Option<ObjectId>) -> std::result::Result<Vec<Side>, ExitCode> {
+    let Some(id) = id else { return Ok(Vec::new()) };
+    let object = super::fsck::read_object_or_die(repo, id).map_err(|msg| fatal(&msg))?;
+    let object = object
+        .filter(|object| object.kind == gix::objs::Kind::Tree)
+        .ok_or_else(|| fatal(&format!("unable to read tree ({id})")))?;
+    gix::objs::TreeRefIter::from_bytes(&object.data, id.kind())
+        .map(|entry| {
+            entry
+                .map(|e| Side {
+                    name: e.filename.to_vec(),
+                    mode: e.mode.value(),
+                    is_tree: e.mode.is_tree(),
+                    id: e.oid.to_owned(),
+                })
+                .map_err(|_| fatal("too-short tree object"))
+        })
+        .collect()
+}
+
+/// `ll_diff_tree_paths()` (tree-diff.c:432-572) under `flags.recursive`: the path of every blob or
+/// gitlink that differs, stopping as `opt->max_changes` does once more than `max` are queued.
+fn diff_trees(
+    repo: &gix::Repository,
+    old: Option<ObjectId>,
+    new: Option<ObjectId>,
+    prefix: &mut Vec<u8>,
+    out: &mut Vec<Vec<u8>>,
+    max: usize,
+) -> std::result::Result<(), ExitCode> {
+    use std::cmp::Ordering;
+    if old == new {
+        return Ok(());
+    }
+    let old = read_tree(repo, old)?;
+    let new = read_tree(repo, new)?;
+    // `base_name_compare()`: a tree sorts as if its name ended in `/`.
+    let key = |s: &Side| s.name.iter().copied().chain(s.is_tree.then_some(b'/')).collect::<Vec<u8>>();
+    let (mut a, mut b) = (old.iter().peekable(), new.iter().peekable());
+    while out.len() <= max {
+        let order = match (a.peek(), b.peek()) {
+            (None, None) => break,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(x), Some(y)) => key(x).cmp(&key(y)),
+        };
+        let from = if order.is_le() { a.next() } else { None };
+        let to = if order.is_ge() { b.next() } else { None };
+        if let (Some(x), Some(y)) = (from, to) {
+            if x.mode == y.mode && x.id == y.id {
+                continue;
+            }
+        }
+        let side = from.or(to).expect("one side is present");
+        let len = prefix.len();
+        prefix.extend_from_slice(&side.name);
+        if side.is_tree {
+            prefix.push(b'/');
+            diff_trees(repo, from.map(|s| s.id), to.map(|s| s.id), prefix, out, max)?;
+        } else {
+            out.push(prefix.clone());
+        }
+        prefix.truncate(len);
+    }
+    Ok(())
+}
+
+/// The `generation_version` of `compute_reachable_generation_numbers()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Generation {
+    /// 1, stored in `CDAT`.
+    TopologicalLevel,
+    /// 2, stored in `GDA2`.
+    CorrectedDate,
+}
+
+/// `repo_parse_commit()` of an entry that no read has parsed yet, which every pass over the commits
+/// repeats: the commit-graph supplies it silently where it can, for the final write to throw away
+/// again, and otherwise the object database fails aloud once more.
+fn parse_again(odb: &Odb<'_>, entry: &Entry) -> std::result::Result<(), ExitCode> {
+    if !entry.parsed && !odb.in_graph(&entry.id) {
+        odb.read(entry.id, false)?;
+    }
+    Ok(())
+}
+
+/// `compute_reachable_generation_numbers()` (commit-graph.c:1647-1695): the topological level or
+/// the corrected commit date of every entry.
 ///
 /// Both are "one more than the largest among my parents", differing only in
 /// what they count: the level counts commits, the corrected date counts from
 /// each commit's own timestamp so that it never decreases along a parent edge.
-/// An explicit stack keeps a deep history from overflowing the real one.
-fn generations(entries: &[Entry], parents: &[Vec<u32>], base: Option<&Base<'_>>) -> (Vec<u32>, Vec<u64>) {
-    let n = entries.len();
+/// The explicit list keeps a deep history from overflowing the real stack.
+fn generations(
+    odb: &Odb<'_>,
+    entries: &[Entry],
+    parents: &[Vec<u32>],
+    base: Option<&Base<'_>>,
+    which: Generation,
+) -> std::result::Result<Vec<u64>, ExitCode> {
     // Positions are chain-wide: a surviving layer owns `0..offset`, this file's
-    // own commits follow. A parent below `offset` already has both numbers
-    // written, and `compute_generation_numbers()` reads them straight out of the
-    // base graph rather than recomputing them.
+    // own commits follow. A parent below `offset` already has its number
+    // written, and is never recomputed.
     let offset = base.map_or(0, |b| b.num_commits);
-    let mut level = vec![0u32; n];
-    let mut corrected = vec![0u64; n];
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-    for start in 0..n {
-        if level[start] != 0 {
+    let mut generation = vec![0u64; entries.len()];
+    let mut list: Vec<usize> = Vec::new();
+    for start in 0..entries.len() {
+        parse_again(odb, &entries[start])?;
+        if generation[start] != 0 {
             continue;
         }
-        stack.push((start, false));
-        while let Some((idx, expanded)) = stack.pop() {
-            if level[idx] != 0 {
-                continue;
-            }
-            if expanded {
-                let mut l = 1u32;
-                let mut max_gen = 0u64;
-                for &p in &parents[idx] {
-                    let (pl, pc) = match (p < offset, base) {
-                        (true, Some(b)) => (b.level(p), b.corrected(p)),
-                        _ => {
-                            let local = (p - offset) as usize;
-                            (level[local], corrected[local])
+        list.push(start);
+        'list: while let Some(&current) = list.last() {
+            let mut max = 0u64;
+            for k in 0..parents[current].len() {
+                let p = parents[current][k];
+                let gen = match base {
+                    Some(b) if p < offset => b.generation(p, which),
+                    _ => {
+                        let local = (p - offset) as usize;
+                        parse_again(odb, &entries[local])?;
+                        if generation[local] == 0 {
+                            list.push(local);
+                            continue 'list;
                         }
-                    };
-                    l = l.max(pl.saturating_add(1));
-                    max_gen = max_gen.max(pc);
-                }
-                level[idx] = l.min(GENERATION_MAX);
-                // `compute_generation_from_max()`, version 2
-                // (commit-graph.c:1637-1640): a date of 0 does not count, and
-                // the unsigned `timestamp_t` arithmetic wraps.
-                let date = entries[idx].time;
-                if date != 0 && date > max_gen {
-                    max_gen = date - 1;
-                }
-                corrected[idx] = max_gen.wrapping_add(1);
-            } else {
-                stack.push((idx, true));
-                for &p in &parents[idx] {
-                    if p < offset {
-                        continue;
+                        generation[local]
                     }
-                    let local = (p - offset) as usize;
-                    if level[local] == 0 {
-                        stack.push((local, false));
-                    }
-                }
+                };
+                max = max.max(gen);
             }
+            list.pop();
+            // `compute_generation_from_max()` (commit-graph.c:1627-1645): a date of 0 does not
+            // count, and the unsigned `timestamp_t` arithmetic wraps.
+            let date = entries[current].time;
+            generation[current] = match which {
+                Generation::TopologicalLevel => max.min(GENERATION_MAX - 1) + 1,
+                Generation::CorrectedDate if date != 0 && date > max => date,
+                Generation::CorrectedDate => max.wrapping_add(1),
+            };
         }
     }
-    (level, corrected)
+    Ok(generation)
 }
 
 /// Parent positions per commit, or the id of a parent that has no slot.
@@ -1398,15 +1419,82 @@ struct Entry {
     id: ObjectId,
     tree: ObjectId,
     parents: Vec<ObjectId>,
-    /// Committer date in seconds since the epoch, clamped at zero as the format
-    /// stores it unsigned.
+    /// Committer date in seconds since the epoch, as the unsigned `timestamp_t`.
     time: u64,
+    /// `commit->object.parsed`. A commit no read could parse is carried with no
+    /// parents until `write_graph_chunk_data()` dies on it.
+    parsed: bool,
+    /// The commit-graph supplied it: git leaves `maybe_tree` unset on such a commit.
+    from_graph: bool,
+}
+
+impl Entry {
+    /// `fill_commit_in_graph()` (commit-graph.c:950-985); `None` when a parent edge leads nowhere.
+    fn from_graph(graph: &gix::commitgraph::Graph, commit: gix::commitgraph::file::Commit<'_>) -> Option<Self> {
+        let parents: Option<Vec<ObjectId>> =
+            commit.iter_parents().map(|p| p.ok().map(|p| graph.id_at(p).to_owned())).collect();
+        Some(Entry {
+            id: commit.id().to_owned(),
+            tree: commit.root_tree_id().to_owned(),
+            parents: parents?,
+            time: commit.committer_timestamp(),
+            parsed: true,
+            from_graph: true,
+        })
+    }
+}
+
+/// Where the writer parses commits from.
+struct Odb<'a> {
+    repo: &'a gix::Repository,
+    /// `r->objects->commit_graph`.
+    graph: Option<&'a gix::commitgraph::Graph>,
+}
+
+impl Odb<'_> {
+    /// `commit_graph_position(commit) != COMMIT_NOT_FROM_GRAPH`.
+    fn in_graph(&self, id: &ObjectId) -> bool {
+        self.graph.is_some_and(|g| g.lookup(id).is_some())
+    }
+
+    /// `repo_parse_commit_internal()` (commit.c:600-660) for a commit not parsed yet: `None` after
+    /// the `error()` that says why, and the `die()` of a corrupt object as the exit code.
+    fn read(&self, id: ObjectId, use_graph: bool) -> std::result::Result<Option<Entry>, ExitCode> {
+        if let Some(graph) = self.graph.filter(|_| use_graph) {
+            if let Some(entry) = graph.commit_by_id(id).and_then(|c| Entry::from_graph(graph, c)) {
+                return Ok(Some(entry));
+            }
+        }
+        let Some(object) = super::fsck::read_object_or_die(self.repo, id).map_err(|msg| fatal(&msg))? else {
+            crate::fatal::write_report("error: ", &format!("Could not read {id}"));
+            return Ok(None);
+        };
+        if object.kind != gix::objs::Kind::Commit {
+            crate::fatal::write_report("error: ", &format!("Object {id} not a commit"));
+            return Ok(None);
+        }
+        // `parse_commit_buffer()` (commit.c:516-598): only the tree and the
+        // parents can fail the parse; the date is `parse_commit_date()`'s, 0
+        // for idents it cannot read, kept as the unsigned `timestamp_t`.
+        let Ok(commit) = gix::objs::commit::walk::WalkInfo::from_bytes(&object.data, id.kind()) else {
+            verify_port::report_bogus_commit(self.repo, id, &object.data);
+            return Ok(None);
+        };
+        Ok(Some(Entry {
+            id,
+            tree: commit.tree,
+            parents: commit.parents.to_vec(),
+            time: commit.date as u64,
+            parsed: true,
+            from_graph: false,
+        }))
+    }
 }
 
 /// Resolve the starting commit ids for `source`.
 fn collect_seeds(
     repo: &gix::Repository,
-    objects: &Path,
+    target: &verify_port::Source,
     source: Source,
 ) -> std::result::Result<Vec<ObjectId>, ExitCode> {
     let mut seeds = Vec::new();
@@ -1416,26 +1504,35 @@ fn collect_seeds(
             let platform = repo.references().map_err(|e| error_exit(&e.to_string()))?;
             let refs = platform.all().map_err(|e| error_exit(&e.to_string()))?;
             for reference in refs {
-                let Ok(reference) = reference else { continue };
-                // Peel through annotated tags: a tag object is not a graph entry,
-                // the commit it names is.
-                let Ok(id) = reference.into_fully_peeled_id() else {
-                    continue;
+                let Ok(mut reference) = reference else { continue };
+                // `add_ref_to_set()` (commit-graph.c:1889-1903): the peeled id, or the ref's own where
+                // `peel_object()` leads nowhere, if its type reads as a commit. Only an id packed-refs
+                // has already peeled spares `peel_object()` its own read of the type.
+                let packed_peel = reference.inner.peeled;
+                let Ok(own) = reference.follow_to_object().map(|id| id.detach()) else { continue };
+                let id = match packed_peel {
+                    Some(peeled) => peeled,
+                    None if super::fsck::read_type(repo, own) == Some(gix::objs::Kind::Tag) => {
+                        peel_tags(repo, own)
+                    }
+                    None => own,
                 };
-                let id = id.detach();
-                if matches!(repo.try_find_header(id), Ok(Some(h)) if h.kind() == gix::objs::Kind::Commit)
-                {
+                if super::fsck::read_type(repo, id) == Some(gix::objs::Kind::Commit) {
                     seeds.push(id);
                 }
             }
         }
         Source::Packs => {
-            for idx in open_pack_indices(objects, repo.object_hash()) {
-                collect_pack_commits(repo, &idx, &mut seeds);
+            // `fill_oids_from_all_packs()` (commit-graph.c:2018-2022) reads every source, the
+            // alternates included.
+            for source in verify_port::odb_sources(repo) {
+                for idx in open_pack_indices(&source.real, repo.object_hash()) {
+                    collect_pack_commits(repo, &idx, &mut seeds);
+                }
             }
         }
         Source::StdinPacks => {
-            let pack_dir = objects.join("pack");
+            let pack_dir = target.real.join("pack");
             for name in read_stdin_lines()? {
                 let path = if Path::new(&name).is_absolute() {
                     PathBuf::from(&name)
@@ -1464,21 +1561,23 @@ fn collect_seeds(
                 let Ok(id) = ObjectId::from_hex(line.as_bytes()) else {
                     return Err(error_exit(&format!("unexpected non-hex object ID: {line}")));
                 };
-                match repo.try_find_header(id) {
-                    Ok(Some(h)) => {
-                        // git peels through tags and silently drops anything that
-                        // is not a commit in the end.
-                        if h.kind() == gix::objs::Kind::Commit {
-                            seeds.push(id);
-                        } else if h.kind() == gix::objs::Kind::Tag {
-                            if let Ok(tag) = repo.find_object(id) {
-                                if let Ok(peeled) = tag.peel_to_kind(gix::objs::Kind::Commit) {
-                                    seeds.push(peeled.id);
-                                }
-                            }
+                // `read_one_commit()` (builtin/commit-graph.c:168-188): `parse_object()` asks for the
+                // type and then reads, and what does not peel to a commit is silently dropped.
+                if super::fsck::read_type(repo, id).is_none() && !repo.has_object(id) {
+                    return Err(error_exit(&format!("invalid object: {id}")));
+                }
+                let object = super::fsck::read_object_or_die(repo, id).map_err(|msg| fatal(&msg))?;
+                let Some(object) = object else {
+                    return Err(error_exit(&format!("invalid object: {id}")));
+                };
+                match object.kind {
+                    gix::objs::Kind::Commit => seeds.push(id),
+                    gix::objs::Kind::Tag => {
+                        if let Ok(peeled) = object.peel_to_kind(gix::objs::Kind::Commit) {
+                            seeds.push(peeled.id);
                         }
                     }
-                    _ => return Err(error_exit(&format!("invalid object: {id}"))),
+                    _ => {}
                 }
             }
         }
@@ -1518,7 +1617,10 @@ fn open_pack_indices(objects: &Path, hash: gix::hash::Kind) -> Vec<pack::index::
 }
 
 fn collect_pack_commits(repo: &gix::Repository, idx: &pack::index::File, out: &mut Vec<ObjectId>) {
-    for entry in idx.iter() {
+    // `ODB_FOR_EACH_OBJECT_PACK_ORDER`.
+    let mut entries: Vec<_> = idx.iter().collect();
+    entries.sort_by_key(|entry| entry.pack_offset);
+    for entry in entries {
         if matches!(repo.try_find_header(entry.oid), Ok(Some(h)) if h.kind() == gix::objs::Kind::Commit)
         {
             out.push(entry.oid);
@@ -1526,49 +1628,70 @@ fn collect_pack_commits(repo: &gix::Repository, idx: &pack::index::File, out: &m
     }
 }
 
-/// Walk from `seeds` through every ancestor, decoding each commit once.
-///
-/// The result is sorted by object id, which is the order the file stores.
-fn close_over_ancestors(
-    repo: &gix::Repository,
-    seeds: Vec<ObjectId>,
-) -> std::result::Result<Vec<Entry>, ExitCode> {
-    let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut out: Vec<Entry> = Vec::new();
-    let mut stack = seeds;
+/// The `while` loop of `peel_object_ext()` (object.c:230-246): through tags to the id the last one
+/// names, which is not itself read; the tag's own id when a tag does not parse.
+fn peel_tags(repo: &gix::Repository, tag: ObjectId) -> ObjectId {
+    let mut id = tag;
+    loop {
+        let Ok(object) = repo.find_object(id) else { return tag };
+        let Ok(decoded) = object.try_to_tag_ref() else { return tag };
+        id = decoded.target();
+        if decoded.target_kind != gix::objs::Kind::Tag {
+            return id;
+        }
+    }
+}
 
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
+/// `close_reachable()` and `copy_oids_to_commits()` (commit-graph.c:1555-1614, 2029-2066): the
+/// commits to write, sorted by object id, which is the order the file stores.
+///
+/// A split write stops at the commits the chain already holds and leaves them out; `--split=replace`
+/// walks through them and writes everything again.
+fn close_reachable(
+    odb: &Odb<'_>,
+    mut oids: Vec<ObjectId>,
+    split: bool,
+    replace: bool,
+) -> std::result::Result<Vec<Entry>, ExitCode> {
+    let mut reachable: HashSet<ObjectId> = oids.iter().copied().collect();
+    let mut parsed: HashMap<ObjectId, Entry> = HashMap::with_capacity(oids.len());
+    let mut at = 0;
+    while let Some(&id) = oids.get(at) {
+        at += 1;
+        if !parsed.contains_key(&id) {
+            let Some(entry) = odb.read(id, split)? else { continue };
+            parsed.insert(id, entry);
+        }
+        if split && !replace && odb.in_graph(&id) {
             continue;
         }
-        let Ok(object) = repo.find_object(id) else {
-            return Err(error_exit(&format!("invalid object: {id}")));
-        };
-        if object.kind != gix::objs::Kind::Commit {
-            continue;
-        }
-        // `parse_commit_buffer()` (commit.c:516-598): only the tree and the
-        // parents can fail the parse; the date is `parse_commit_date()`'s, 0
-        // for idents it cannot read, kept as the unsigned `timestamp_t`.
-        let Ok(commit) = gix::objs::commit::walk::WalkInfo::from_bytes(&object.data, id.kind()) else {
-            return Err(error_exit(&format!("unable to parse commit {id}")));
-        };
-        let time = commit.date as u64;
-        let parents: Vec<ObjectId> = commit.parents.to_vec();
-        for p in &parents {
-            if !seen.contains(p) {
-                stack.push(*p);
+        for parent in &parsed[&id].parents {
+            if reachable.insert(*parent) {
+                oids.push(*parent);
             }
         }
-        out.push(Entry {
-            id,
-            tree: commit.tree,
-            parents,
-            time,
-        });
     }
 
-    out.sort_by_key(|a| a.id);
+    oids.sort();
+    oids.dedup();
+    let mut out = Vec::with_capacity(oids.len());
+    for id in oids {
+        if split && !replace && odb.in_graph(&id) {
+            continue;
+        }
+        let entry = match parsed.remove(&id) {
+            Some(entry) => Some(entry),
+            None => odb.read(id, replace)?,
+        };
+        out.push(entry.unwrap_or_else(|| Entry {
+            id,
+            tree: id.kind().null(),
+            parents: Vec::new(),
+            time: 0,
+            parsed: false,
+            from_graph: false,
+        }));
+    }
     Ok(out)
 }
 
@@ -1576,7 +1699,9 @@ fn close_over_ancestors(
 fn serialize(
     hash: gix::hash::Kind,
     entries: &[Entry],
-    write_generation_data: bool,
+    parents: &[Vec<u32>],
+    level: &[u64],
+    corrected: Option<&[u64]>,
     bloom: Option<(
         &[gix::commitgraph::bloom::Filter],
         &gix::commitgraph::bloom::Settings,
@@ -1585,14 +1710,6 @@ fn serialize(
 ) -> std::result::Result<Vec<u8>, ExitCode> {
     let hash_len = hash.len_in_bytes();
     let n = entries.len();
-
-    // A missing parent would be a bug in the ancestor closure, since the format
-    // cannot encode an absent parent.
-    let parents = parent_positions(entries, base).map_err(|missing| {
-        error_exit(&format!("commit has parent {missing} outside the graph"))
-    })?;
-
-    let (level, corrected) = generations(entries, &parents, base);
 
     // --- chunks ---
     let mut oidf = Vec::with_capacity(FAN_LEN * 4);
@@ -1632,14 +1749,14 @@ fn serialize(
         };
         cdat.extend_from_slice(&p1.to_be_bytes());
         cdat.extend_from_slice(&p2.to_be_bytes());
-        let word = (u64::from(level[idx]) << 34) | (e.time & DATE_MASK);
+        let word = (level[idx] << 34) | (e.time & DATE_MASK);
         cdat.extend_from_slice(&word.to_be_bytes());
     }
 
     // The corrected-date chunks are only emitted under generation-number
     // version 2; version 1 keeps the topological level in `CDAT` and writes no
     // `GDA2`/`GDO2`, so their construction is skipped entirely.
-    let (gda2, gdo2) = if write_generation_data {
+    let (gda2, gdo2) = if let Some(corrected) = corrected {
         let mut gda2 = Vec::with_capacity(n * 4);
         let mut gdo2: Vec<u8> = Vec::new();
         for (idx, e) in entries.iter().enumerate() {
@@ -1743,116 +1860,203 @@ fn serialize(
     Ok(out)
 }
 
-/// Put `bytes` at `<objects>/info/commit-graph`, replacing any split chain.
-///
-/// Written to a sibling temporary and renamed, so a reader never sees a partial
-/// file, and left read-only as git leaves it.
-fn install(objects: &Path, bytes: &[u8]) -> Result<()> {
-    let info = objects.join("info");
-    std::fs::create_dir_all(&info)?;
+/// `struct lock_file`: `<path>.lock`, created exclusively and removed again unless it is committed.
+struct Lock {
+    path: PathBuf,
+    lock: PathBuf,
+    committed: bool,
+}
 
-    let tmp = info.join(format!("commit-graph.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444));
+impl Lock {
+    /// `repo_hold_lock_file_for_update_mode(r, lk, path, LOCK_DIE_ON_ERROR, 0444)`, `spelled` being
+    /// the path as git's message names it.
+    fn hold(path: PathBuf, spelled: &Path, shared: i32) -> std::result::Result<(Self, std::fs::File), ExitCode> {
+        let mut lock = path.clone().into_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let file = create_read_only(&lock)
+            .map_err(|e| fatal(&super::maintenance_schedule::unable_to_lock_message(spelled, &e)))?;
+        let held = Lock { path, lock, committed: false };
+        adjust_shared_perm(&held.lock, shared)?;
+        Ok((held, file))
     }
-    let target = info.join("commit-graph");
-    // The old file is read-only, which some filesystems refuse to rename over.
-    let _ = std::fs::remove_file(&target);
-    std::fs::rename(&tmp, &target)?;
 
-    // A non-split write supersedes the chain; git removes its files and leaves
-    // the (now empty) directory behind.
-    let chain_dir = info.join("commit-graphs");
-    if let Ok(entries) = std::fs::read_dir(&chain_dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name == "commit-graph-chain" || (name.starts_with("graph-") && name.ends_with(".graph"))
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
+    /// `commit_lock_file()`.
+    fn commit(mut self) -> std::io::Result<()> {
+        std::fs::rename(&self.lock, &self.path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.lock);
         }
+    }
+}
+
+/// `open(path, O_RDWR | O_CREAT | O_EXCL, 0444)`.
+fn create_read_only(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o444);
+    options.open(path)
+}
+
+/// `adjust_shared_perm()` (path.c:762-789).
+fn adjust_shared_perm(path: &Path, shared: i32) -> std::result::Result<(), ExitCode> {
+    #[cfg(unix)]
+    if shared != 0 && super::init::adjust_shared_perm(path, shared).is_err() {
+        return Err(error_exit(&format!("unable to adjust shared permissions for '{}'", display_path(path))));
     }
     Ok(())
 }
 
-/// Install `bytes` as the one layer of a new commit-graph chain.
-///
-/// A layer lives at `<objects>/info/commit-graphs/graph-<checksum>.graph`, named
-/// after its own trailing hash, and `commit-graph-chain` lists the chain base
-/// first, tip last — one hash per line. Both are left read-only, as git leaves
-/// them. Only the first layer is written here; see the refusal in [`write`] for
-/// what a chain that already exists would need.
-fn install_split(
-    objects: &Path,
-    bytes: &[u8],
-    hash: gix::hash::Kind,
-    surviving: &[Layer],
-) -> Result<()> {
-    let info = objects.join("info");
-    let dir = info.join("commit-graphs");
-    std::fs::create_dir_all(&dir)?;
+/// `write_commit_graph_file()`, `mark_commit_graphs()` and `expire_commit_graphs()`
+/// (commit-graph.c:2095-2280, 2479-2554): one finished graph put in place.
+struct GraphWriter<'a> {
+    odb: &'a Odb<'a>,
+    /// `ctx->odb_source`.
+    target: &'a verify_port::Source,
+    shared: i32,
+    /// `--expire-time`, 0 for none.
+    expire_time: i64,
+}
 
-    let Ok(checksum) = gix::hash::ObjectId::try_from(&bytes[bytes.len() - hash.len_in_bytes()..])
-    else {
-        bail!("commit-graph trailer is not a valid object id");
-    };
-
-    // A surviving layer keeps its bytes: a chain layer is already where it
-    // belongs, and a graph that was never split is *moved* under
-    // `commit-graphs/` under the name its own checksum gives it.
-    for layer in surviving {
-        let want = dir.join(format!("graph-{}.graph", layer.checksum));
-        if layer.path != want {
-            std::fs::rename(&layer.path, &want)?;
+impl GraphWriter<'_> {
+    /// `safe_create_leading_directories()` for a file in `dir`, a directory below the source.
+    fn create_dir(&self, dir: &Path) -> std::result::Result<PathBuf, ExitCode> {
+        let mut at = self.target.real.clone();
+        for part in dir.components() {
+            at.push(part);
+            if at.is_dir() {
+                continue;
+            }
+            if std::fs::create_dir(&at).is_err() && !at.is_dir() {
+                return Err(error_exit(&format!(
+                    "unable to create leading directories of {}",
+                    display_path(&self.target.spelled.join(dir))
+                )));
+            }
+            adjust_shared_perm(&at, self.shared)?;
         }
+        Ok(at)
     }
 
-    // Bottom-first, one checksum per line, with the new tip last.
-    let mut chain = String::new();
-    for layer in surviving {
-        chain.push_str(&format!("{}\n", layer.checksum));
-    }
-    chain.push_str(&format!("{checksum}\n"));
+    /// The single `info/commit-graph`, which supersedes a chain.
+    fn write_single(
+        &self,
+        bytes: impl FnOnce() -> std::result::Result<Vec<u8>, ExitCode>,
+    ) -> std::result::Result<(), ExitCode> {
+        let info = self.create_dir(Path::new("info"))?;
+        let spelled = self.target.spelled.join("info").join("commit-graph");
+        let (lock, mut file) = Lock::hold(info.join("commit-graph"), &spelled, self.shared)?;
+        let bytes = bytes()?;
+        write_all(&mut file, &bytes, &lock.lock)?;
+        let _ = lock.commit();
 
-    let pid = std::process::id();
-    for (name, body) in [
-        (format!("graph-{checksum}.graph"), bytes.to_vec()),
-        ("commit-graph-chain".to_string(), chain.into_bytes()),
-    ] {
-        let tmp = dir.join(format!("{name}.tmp-{pid}"));
-        std::fs::write(&tmp, &body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444));
+        let chains = info.join("commit-graphs");
+        let _ = std::fs::remove_file(chains.join("commit-graph-chain"));
+        self.expire(&chains, &HashSet::new());
+        Ok(())
+    }
+
+    /// A layer over the bottom `kept` of `layers`, and the chain file that names them.
+    fn write_split(
+        &self,
+        bytes: impl FnOnce() -> std::result::Result<Vec<u8>, ExitCode>,
+        layers: &[Layer],
+        kept: usize,
+    ) -> std::result::Result<(), ExitCode> {
+        let dir = self.create_dir(&Path::new("info").join("commit-graphs"))?;
+        let spelled = self.target.spelled.join("info").join("commit-graphs").join("commit-graph-chain");
+        let (lock, mut chain_file) = Lock::hold(dir.join("commit-graph-chain"), &spelled, self.shared)?;
+
+        let bytes = bytes()?;
+        let hash = self.odb.repo.object_hash();
+        let checksum = ObjectId::from_bytes_or_panic(&bytes[bytes.len() - hash.len_in_bytes()..]);
+        let tmp = dir.join(format!("tmp_graph_{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut layer = create_read_only(&tmp).map_err(|_| error_exit("unable to create temporary graph layer"))?;
+        let installed = (|| {
+            adjust_shared_perm(&tmp, self.shared)?;
+            write_all(&mut layer, &bytes, &tmp)?;
+
+            let name = |id: &ObjectId| format!("graph-{id}.graph");
+            match kept.checked_sub(1).map(|top| &layers[top]) {
+                // A chain layer is already where it belongs; a graph that was never split is
+                // *moved* under `commit-graphs/`, under the name its own checksum gives it.
+                Some(top) => {
+                    let want = top.objdir.join("info").join("commit-graphs").join(name(&top.oid));
+                    if top.filename != want && std::fs::rename(&top.filename, &want).is_err() {
+                        return Err(error_exit("failed to rename base commit-graph file"));
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(self.target.real.join("info").join("commit-graph"));
+                }
+            }
+            let tip = dir.join(name(&checksum));
+            std::fs::rename(&tmp, &tip).map_err(|_| error_exit("failed to rename temporary commit-graph file"))?;
+
+            // Bottom-first, one checksum per line, with the new tip last.
+            let chain: String =
+                layers[..kept].iter().map(|l| l.oid).chain([checksum]).map(|id| format!("{id}\n")).collect();
+            write_all(&mut chain_file, chain.as_bytes(), &lock.lock)?;
+            let _ = lock.commit();
+            Ok(tip)
+        })();
+        let tip = installed.inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+
+        // `mark_commit_graphs()`: a layer that dropped out of the chain ages from now on.
+        let now = std::time::SystemTime::now();
+        for dropped in &layers[kept..] {
+            if let Ok(file) = std::fs::File::open(&dropped.filename) {
+                let _ = file.set_modified(now);
+            }
         }
-        let target = dir.join(&name);
-        // The old file is read-only, which some filesystems refuse to rename over.
-        let _ = std::fs::remove_file(&target);
-        std::fs::rename(&tmp, &target)?;
+        let keep = layers[..kept]
+            .iter()
+            .map(|l| l.objdir.join("info").join("commit-graphs").join(format!("graph-{}.graph", l.oid)))
+            .chain([tip])
+            .collect();
+        self.expire(&dir, &keep);
+        Ok(())
     }
 
-    // A chain supersedes the single-file graph, and every layer the merge
-    // strategy folded into the new tip is gone from it.
-    let _ = std::fs::remove_file(info.join("commit-graph"));
-    let keep: HashSet<String> = surviving
-        .iter()
-        .map(|l| format!("graph-{}.graph", l.checksum))
-        .chain(std::iter::once(format!("graph-{checksum}.graph")))
-        .collect();
-    if let Ok(read) = std::fs::read_dir(&dir) {
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("graph-") && name.ends_with(".graph") && !keep.contains(&name) {
-                let _ = std::fs::remove_file(entry.path());
+    /// `expire_commit_graphs()` (commit-graph.c:2497-2554): every `.graph` file the chain no longer
+    /// names and whose mtime is not past the expiry goes.
+    fn expire(&self, dir: &Path, keep: &HashSet<PathBuf>) {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let seconds = |at: SystemTime| at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let expire_time = match self.expire_time {
+            0 => seconds(SystemTime::now()),
+            at => at,
+        };
+        let Ok(read) = std::fs::read_dir(dir) else { return };
+        for path in read.flatten().map(|entry| entry.path()) {
+            let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+            // `timestamp_t` is unsigned: a date before the epoch is the far future.
+            if seconds(mtime) as u64 > expire_time as u64 {
+                continue;
+            }
+            if path.to_string_lossy().ends_with(".graph") && !keep.contains(&path) {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
-    Ok(())
+}
+
+/// `hashwrite()` and `fprintf()` onto a file git holds open: a failure is `die_errno()`.
+fn write_all(file: &mut std::fs::File, bytes: &[u8], path: &Path) -> std::result::Result<(), ExitCode> {
+    use std::io::Write;
+    file.write_all(bytes)
+        .map_err(|e| fatal(&format!("unable to write '{}': {}", display_path(path), crate::external::strerror(&e))))
 }
 
 /// Render a path the way git's `ctx->odb->path` reads: gix records the object
@@ -1864,26 +2068,6 @@ fn display_path(path: &Path) -> String {
 }
 
 // --- object directory ------------------------------------------------------
-
-/// Resolve `--object-dir` against the repository, as git's `odb_find_source_or_die()`
-/// does: the value must name the repository's own object database or one of its
-/// alternates, otherwise git refuses with exit 128.
-fn object_directory(
-    repo: &gix::Repository,
-    dir: Option<&str>,
-) -> std::result::Result<PathBuf, ExitCode> {
-    let repo_objects = repo.objects.store_ref().path().to_owned();
-    let Some(dir) = dir else {
-        return Ok(repo_objects);
-    };
-    let want = object_dir_realpath(repo, dir)?;
-    match verify_port::find_source(verify_port::odb_sources(repo), &want) {
-        Some(_) => Ok(want),
-        None => Err(fatal(&format!(
-            "could not find object directory matching {dir}"
-        ))),
-    }
-}
 
 /// `real_pathdup(obj_dir, 1)` at the head of `odb_find_source()` (odb.c:362).
 fn object_dir_realpath(repo: &gix::Repository, dir: &str) -> std::result::Result<PathBuf, ExitCode> {

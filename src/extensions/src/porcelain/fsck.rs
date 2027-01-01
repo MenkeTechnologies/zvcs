@@ -17,7 +17,8 @@ use super::commit_graph::verify_port::{GraphParse, ProcessGraph};
 const ERROR_OBJECT: u8 = 1;
 /// `builtin/fsck.c`'s `ERROR_REACHABLE` — something reachable is missing.
 const ERROR_REACHABLE: u8 = 2;
-/// `builtin/fsck.c`'s `ERROR_PACK` — a pack failed `verify_pack()` under `--full`.
+/// `builtin/fsck.c`'s `ERROR_PACK` — a pack failed `verify_pack()` under `--full`. Git 2.56.0 sets
+/// `ERROR_OBJECT` instead (builtin/fsck.c:934-935).
 const ERROR_PACK: u8 = 4;
 /// `builtin/fsck.c`'s `ERROR_REFS` — the `git refs verify` child failed.
 const ERROR_REFS: u8 = 8;
@@ -433,7 +434,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                 // Then `snapshot_ref()` calls `parse_object()` on what it resolved to, and a
                 // NULL is `invalid sha1 pointer` like a missing object's (builtin/fsck.c:534-556).
                 if let Err(lines) = parse_object_ops(&repo, &mut state, &mut pre_parsed, &mut graph, id, trace.snapshot_parses)? {
-                    lines.iter().for_each(|line| eprintln!("{line}"));
+                    lines.iter().for_each(|line| crate::fatal::write_report("", line));
                     eprintln!("error: {arg}: invalid sha1 pointer {id}");
                     errors |= ERROR_REACHABLE;
                     continue;
@@ -1300,9 +1301,12 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
     // whether or not the source has a midx, whose failure makes `odb_fsck()` fail and so
     // sets `ERROR_OBJECT` (builtin/fsck.c:934-935). Under `--progress` the child runs among
     // the meters, in [`odb_fsck_progress`].
-    if midx_on && !opt.connectivity_only && !show_progress {
+    if !opt.connectivity_only && !show_progress {
         for objdir in odb_sources(&repo).into_iter().take(if opt.check_full { usize::MAX } else { 1 }) {
-            if !verify_midx_child(&objdir, false) {
+            if !verify_pack_companions(&repo, &objdir, pack_lists.as_ref(), midx_on, |_| ()) {
+                errors |= ERROR_OBJECT;
+            }
+            if midx_on && !verify_midx_child(&objdir, false) {
                 errors |= ERROR_OBJECT;
             }
         }
@@ -1543,7 +1547,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                 None => {
                     let (header, lines) = gix::odb::store::capture_errors(|| repo.find_header(id));
                     match header.is_err() {
-                        true => lines.iter().for_each(|line| eprintln!("{line}")),
+                        true => lines.iter().for_each(|line| crate::fatal::write_report("", line)),
                         false => header_lines = lines,
                     }
                     header.map(|h| h.kind())
@@ -1610,7 +1614,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
             // stops there, as it does at once for a blob.
             if walked_as != kind && !(walked_as == Kind::Tree && state.parsed_trees.contains(&id)) {
                 if walked_as != Kind::Blob {
-                    header_lines.iter().for_each(|line| eprintln!("{line}"));
+                    header_lines.iter().for_each(|line| crate::fatal::write_report("", line));
                     eprintln!("error: Object {id} not a {walked_as}");
                 }
                 break 'traverse;
@@ -1670,7 +1674,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                 Kind::Blob => false,
             };
             if reads {
-                header_lines.iter().for_each(|line| eprintln!("{line}"));
+                header_lines.iter().for_each(|line| crate::fatal::write_report("", line));
                 state.pack_reads.push((Some(id), None));
             }
             // Under `--connectivity-only` nothing but a head was parsed before the walk, so a
@@ -1720,7 +1724,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                 // nothing behind the object walked (fsck.c:410-411, :471-472).
                 let grafted = kind == Kind::Commit && repo.commit_grafts().get(&id).is_some();
                 if let Err(lines) = state.lookup_links(id, kind, &decoded, grafted) {
-                    lines.iter().for_each(|line| eprintln!("{line}"));
+                    lines.iter().for_each(|line| crate::fatal::write_report("", line));
                     break 'traverse;
                 }
             }
@@ -1992,7 +1996,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                 let (header, read_lines) = gix::odb::store::capture_errors(|| repo.find_header(id));
                 let header = match header {
                     Ok(header) => {
-                        read_lines.iter().for_each(|line| eprintln!("{line}"));
+                        read_lines.iter().for_each(|line| crate::fatal::write_report("", line));
                         header
                     }
                     // An object the listing names but no read finds, as in a pack `is_pack_valid()`
@@ -2017,7 +2021,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                                 ),
                             }
                         } else {
-                            read_lines.iter().for_each(|line| eprintln!("{line}"));
+                            read_lines.iter().for_each(|line| crate::fatal::write_report("", line));
                             // `parse_object()` opens with `lookup_object()` (object.c:335).
                             state.note(id);
                             let _ = repo.find_header(id);
@@ -2030,7 +2034,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                         continue;
                     }
                     Err(_) => {
-                        read_lines.iter().for_each(|line| eprintln!("{line}"));
+                        read_lines.iter().for_each(|line| crate::fatal::write_report("", line));
                         if let Some(code) = unreadable_unreachable_object(&repo, id, 3) {
                             return Ok(code);
                         }
@@ -2126,7 +2130,7 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
                     } else {
                         let grafted = kind == Kind::Commit && repo.commit_grafts().get(&id).is_some();
                         if let Err(lines) = state.lookup_links(id, kind, &decoded, grafted) {
-                            lines.iter().for_each(|line| eprintln!("{line}"));
+                            lines.iter().for_each(|line| crate::fatal::write_report("", line));
                             parsed_here.remove(&id);
                             continue;
                         }
@@ -2342,6 +2346,134 @@ pub fn fsck(args: &[String]) -> Result<ExitCode> {
     }
 
     Ok(ExitCode::from(errors))
+}
+
+/// `verify_reverse_indices()` (odb/source-packed.c:926-959) and `verify_bitmap_files()`
+/// (pack-bitmap.c:3413-3433) over the source at `objdir`: every `.rev` that exists has to load and
+/// to hold what the `.idx` says, every `.bitmap` has to match its trailing checksum. `false` after
+/// the `error:` lines of those that do not. `advance` is told each pack the first one is done with.
+fn verify_pack_companions(
+    repo: &gix::Repository,
+    objdir: &Path,
+    pack_lists: Option<&PackLists>,
+    midx_on: bool,
+    mut advance: impl FnMut(usize),
+) -> bool {
+    let hash = repo.object_hash();
+    let dir = objdir.join("pack");
+    // Each pack's `.idx`, in list order where that is known and youngest first otherwise.
+    let packs: Vec<PathBuf> = match pack_lists.and_then(|l| l.sources.iter().find(|(d, _)| d == objdir)) {
+        Some((_, packs)) => packs.iter().map(|p| p.index.path().to_owned()).collect(),
+        None => {
+            let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+                .filter_map(|path| Some((path.with_extension("pack").metadata().ok()?.modified().ok()?, path)))
+                .collect();
+            found.sort_by(|a, b| b.cmp(a));
+            found.into_iter().map(|(_, path)| path).collect()
+        }
+    };
+    let mut ok = true;
+    for (nr, idx) in packs.iter().enumerate() {
+        let pack = loose_label_of(repo, &idx.with_extension("pack"));
+        match check_reverse_index(repo, idx, hash) {
+            RevIndex::Good => {}
+            RevIndex::Unloadable => {
+                crate::fatal::write_report("error: ", &format!("unable to load rev-index for pack '{pack}'"));
+                ok = false;
+            }
+            RevIndex::Wrong => {
+                crate::fatal::write_report("error: ", &format!("invalid rev-index for pack '{pack}'"));
+                ok = false;
+            }
+        }
+        advance(nr + 1);
+    }
+
+    // `midx_bitmap_filename()` names the midx's own checksum.
+    let midx_bitmap = std::fs::read(dir.join("multi-pack-index"))
+        .ok()
+        .filter(|data| midx_on && data.len() > hash.len_in_bytes())
+        .map(|data| {
+            let checksum = ObjectId::from_bytes_or_panic(&data[data.len() - hash.len_in_bytes()..]);
+            dir.join(format!("multi-pack-index-{checksum}.bitmap"))
+        });
+    for bitmap in midx_bitmap.into_iter().chain(packs.iter().map(|idx| idx.with_extension("bitmap"))) {
+        // "It is OK to not have the file."
+        let Ok(data) = std::fs::read(&bitmap) else { continue };
+        if !hashfile_checksum_valid(hash, &data) {
+            crate::fatal::write_report("error: ", &format!("bitmap file '{}' has invalid checksum", loose_label_of(repo, &bitmap)));
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// What [`check_reverse_index`] found.
+enum RevIndex {
+    /// It agrees with the `.idx`, or there is none.
+    Good,
+    /// `load_pack_revindex_from_disk()` failed.
+    Unloadable,
+    /// `verify_pack_revindex()` failed.
+    Wrong,
+}
+
+/// `load_revindex_from_disk()` (pack-revindex.c:206-274) of the `.rev` beside `idx`, and
+/// `verify_pack_revindex()` (pack-revindex.c:325-355) of what it loaded, printing their lines.
+fn check_reverse_index(repo: &gix::Repository, idx: &Path, hash: gix::hash::Kind) -> RevIndex {
+    const HEADER_LEN: usize = 12;
+    let Ok(index) = pack::index::File::at(idx, hash) else { return RevIndex::Unloadable };
+    let path = idx.with_extension("rev");
+    let Ok(data) = std::fs::read(&path) else { return RevIndex::Good };
+    let num_objects = index.num_objects() as usize;
+    let min_size = HEADER_LEN + 2 * hash.len_in_bytes();
+    let word = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().expect("4 bytes"));
+    let problem = if data.len() < min_size {
+        Some("is too small".to_string())
+    } else if data.len() - min_size != num_objects * 4 {
+        Some("is corrupt".to_string())
+    } else if &data[..4] != b"RIDX" {
+        Some("has unknown signature".to_string())
+    } else if word(4) != 1 {
+        Some(format!("has unsupported version {}", word(4)))
+    } else if !matches!(word(8), 1 | 2) {
+        Some(format!("has unsupported hash id {}", word(8)))
+    } else {
+        None
+    };
+    if let Some(problem) = problem {
+        crate::fatal::write_report("error: ", &format!("reverse-index file {} {problem}", loose_label_of(repo, &path)));
+        return RevIndex::Unloadable;
+    }
+
+    let mut found = RevIndex::Good;
+    if !hashfile_checksum_valid(hash, &data) {
+        crate::fatal::write_report("error: ", &format!("invalid checksum"));
+        found = RevIndex::Wrong;
+    }
+    let mut by_offset: Vec<u32> = (0..index.num_objects()).collect();
+    by_offset.sort_by_key(|&nr| index.pack_offset_at_index(nr));
+    for (i, nr) in by_offset.into_iter().enumerate() {
+        let stored = word(HEADER_LEN + 4 * i);
+        if nr != stored {
+            crate::fatal::write_report("error: ", &format!("invalid rev-index position at {i}: {nr} != {stored}"));
+            found = RevIndex::Wrong;
+        }
+    }
+    found
+}
+
+/// `hashfile_checksum_valid()` (csum-file.c:236-253).
+fn hashfile_checksum_valid(hash: gix::hash::Kind, data: &[u8]) -> bool {
+    let Some(len) = data.len().checked_sub(hash.len_in_bytes()) else { return false };
+    let mut hasher = gix::hash::hasher(hash);
+    hasher.update(&data[..len]);
+    hasher.try_finalize().is_ok_and(|got| got.as_bytes() == &data[len..])
 }
 
 /// `verify_midx()`'s child for the source at `objdir` (odb/source-packed.c:961-982):
@@ -3195,7 +3327,7 @@ fn collect_default_heads(
             let info = repo.find_header(id).is_ok();
             present = repo.find_object(id).is_ok() && info;
         } else {
-            refused.iter().for_each(|line| eprintln!("{line}"));
+            refused.iter().for_each(|line| crate::fatal::write_report("", line));
         }
         if !present {
             // Its `lookup_object()` (object.c:335) finds an object created already and creates
@@ -3239,7 +3371,7 @@ fn collect_default_heads(
         let decoded = match decoded {
             Ok(decoded) => decoded,
             Err(lines) => {
-                lines.iter().for_each(|line| eprintln!("{line}"));
+                lines.iter().for_each(|line| crate::fatal::write_report("", line));
                 eprintln!("error: {name}: invalid sha1 pointer {id}");
                 *errors |= ERROR_REACHABLE;
                 return Ok(0);
@@ -3288,7 +3420,7 @@ fn collect_default_heads(
         // file will not parse reaches `snapshot_ref()` with the null id, which
         // `parse_object()` cannot produce, so it is `invalid sha1 pointer <null>`
         // like any other unresolvable ref.
-        let reference = match crate::fatal::ref_walk_entry(reference)? {
+        let mut reference = match crate::fatal::ref_walk_entry(reference)? {
             crate::fatal::RefWalkEntry::Ref(reference) => reference,
             crate::fatal::RefWalkEntry::Broken(name) => {
                 count += snapshot_ref(state, heads, pre_parsed, errors, &name, ObjectId::null(repo.object_hash()))?;
@@ -3296,24 +3428,13 @@ fn collect_default_heads(
             }
             crate::fatal::RefWalkEntry::Omitted => continue,
         };
-        // Bind the direct target first so the borrow of `reference` ends before
-        // the peeling fallback consumes it.
-        let direct: Option<ObjectId> = reference.target().try_id().map(|id| id.to_owned());
         let name = reference.name().as_bstr().to_string();
-        let id = match direct {
-            Some(id) => id,
-            None => match reference.into_fully_peeled_id() {
-                Ok(id) => id.detach(),
-                // `snapshot_ref()` is handed the null id for a ref the store
-                // cannot resolve — a symbolic ref whose target is gone — and
-                // reports it against the *ref*, sets `ERROR_REACHABLE`, and
-                // carries on with the rest of the repository.
-                Err(_) => {
-                    eprintln!("error: {name}: invalid sha1 pointer {}", ObjectId::null(repo.object_hash()));
-                    *errors |= ERROR_REACHABLE;
-                    continue;
-                }
-            },
+        // `ref->oid`: what the reference resolves to, a tag unpeeled. It is the null id for one the
+        // store cannot resolve, a symbolic ref whose target is gone, which `parse_object()` cannot
+        // produce either.
+        let id = match reference.follow_to_object() {
+            Ok(id) => id.detach(),
+            Err(_) => ObjectId::null(repo.object_hash()),
         };
         count += snapshot_ref(state, heads, pre_parsed, errors, &name, id)?;
         // `fsck_handle_ref()` names the head with the reference it came from
@@ -3625,7 +3746,7 @@ fn collect_cache_tree(
             let info = typed || repo.find_header(tree.id).is_ok();
             present = repo.find_object(tree.id).is_ok() && info;
         } else {
-            refused.iter().for_each(|line| eprintln!("{line}"));
+            refused.iter().for_each(|line| crate::fatal::write_report("", line));
         }
         if !present {
             state.pack_reads.push((None, None));
@@ -3647,7 +3768,7 @@ fn collect_cache_tree(
         if !state.parsed_trees.contains(&tree.id) {
             let (object, lines) = gix::odb::store::capture_errors(|| repo.find_object(tree.id));
             if refused.is_empty() {
-                lines.iter().for_each(|line| eprintln!("{line}"));
+                lines.iter().for_each(|line| crate::fatal::write_report("", line));
             }
             read_kind = object.ok().map(|object| object.kind);
         }
@@ -3969,7 +4090,7 @@ fn unreadable_unreachable_object(
     reads: usize,
 ) -> Option<ExitCode> {
     let corrupt = corrupt_loose_object(repo, id)?;
-    for _ in 0..reads {
+    for _ in 0..if corrupt.body { 1 } else { reads } {
         for line in &corrupt.errors {
             eprintln!("{line}");
         }
@@ -3986,6 +4107,8 @@ pub(super) struct CorruptLoose {
     pub(super) errors: Vec<String>,
     /// The message `die()` prints after `fatal: `.
     pub(super) fatal: String,
+    /// The header reads and the contents do not, so only a read of the contents prints `errors`.
+    pub(super) body: bool,
 }
 
 /// The read of `id` that `OBJECT_INFO_DIE_IF_CORRUPT` turns into a `die()`, for a
@@ -3996,6 +4119,7 @@ pub(super) fn corrupt_loose_object(repo: &gix::Repository, id: ObjectId) -> Opti
     let path = loose_object_path(repo, id)?;
     let map = std::fs::read(&path).ok()?;
     let mut diag: Vec<String> = Vec::new();
+    let mut body = false;
     // `read_object_info_from_path()` refuses an empty file before it inflates
     // anything, naming the file (odb/source-loose.c:138-143).
     if map.is_empty() {
@@ -4008,19 +4132,59 @@ pub(super) fn corrupt_loose_object(repo: &gix::Repository, id: ObjectId) -> Opti
             // before anything is printed (odb/source-loose.c:166-172).
             LooseHeader::Ok => match parse_loose_header(&hdr) {
                 Some((None, _)) => {
-                    return Some(CorruptLoose { errors: Vec::new(), fatal: "invalid object type".into() });
+                    return Some(CorruptLoose { errors: Vec::new(), fatal: "invalid object type".into(), body: false });
                 }
-                _ => return None,
+                // `unpack_loose_rest()` (odb/source-loose.c:174-180).
+                Some((Some(_), size)) => {
+                    if unpack_loose_rest(&mut z, &map, &hdr, size, id, &mut diag).is_some() {
+                        return None;
+                    }
+                    body = true;
+                }
+                None => diag.push(format!("error: unable to parse {id} header")),
             },
-            LooseHeader::Bad | LooseHeader::TooLong => {
-                diag.push(format!("error: unable to unpack {id} header"));
-            }
+            LooseHeader::Bad => diag.push(format!("error: unable to unpack {id} header")),
+            LooseHeader::TooLong => diag.push(format!(
+                "error: header for {id} too long, exceeds {MAX_HEADER_LEN} bytes"
+            )),
         }
     }
     Some(CorruptLoose {
         errors: diag,
         fatal: format!("loose object {id} (stored in {}) is corrupt", loose_label_of(repo, &path)),
+        body,
     })
+}
+
+/// `odb_read_object()` (odb.c:737-752): the object, or `None` when no source holds it. One that
+/// exists and cannot be read prints its `error:` lines and comes back as the message of the
+/// `die()` that `OBJECT_INFO_DIE_IF_CORRUPT` makes of it (odb.c:597-605).
+pub(super) fn read_object_or_die<'r>(repo: &'r gix::Repository, id: ObjectId) -> Result<Option<gix::Object<'r>>, String> {
+    if let Ok(object) = repo.find_object(id) {
+        return Ok(Some(object));
+    }
+    match corrupt_loose_object(repo, id) {
+        Some(corrupt) => {
+            corrupt.errors.iter().for_each(|line| crate::fatal::write_report("", line));
+            Err(corrupt.fatal)
+        }
+        None => match die_if_unreadable_loose(repo, id) {
+            Ok(()) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        },
+    }
+}
+
+/// `odb_read_object_info()` (odb.c:715-735): the type, or `None` after the `error:` lines of a
+/// source that holds the object and cannot read its header.
+pub(super) fn read_type(repo: &gix::Repository, id: ObjectId) -> Option<Kind> {
+    if let Ok(header) = repo.find_header(id) {
+        return Some(header.kind());
+    }
+    if let Some(corrupt) = corrupt_loose_object(repo, id).filter(|corrupt| !corrupt.body) {
+        corrupt.errors.iter().for_each(|line| crate::fatal::write_report("", line));
+    }
+    None
 }
 
 /// `parse_object()` of an id the odb does not produce, when a loose file for it
@@ -4093,11 +4257,13 @@ fn zerr_to_string(e: &gix::zlib::DecompressError) -> &'static str {
 }
 
 /// `git-zlib.c::git_inflate`'s diagnostic for a status below `Z_OK`.
-pub(super) fn inflate_error_line(z: &gix::zlib::Decompress, e: &gix::zlib::DecompressError) -> String {
+///
+/// `stream` is the whole zlib stream, which the message is read from.
+pub(super) fn inflate_error_line(stream: &[u8], e: &gix::zlib::DecompressError) -> String {
     format!(
         "error: inflate: {} ({})",
         zerr_to_string(e),
-        z.error_message().unwrap_or("no message")
+        gix::zlib::Decompress::stream_error_message(stream).unwrap_or("no message")
     )
 }
 
@@ -4113,7 +4279,7 @@ pub(super) fn unpack_loose_header(
     let status = match z.decompress(map, hdr, gix::zlib::FlushDecompress::None) {
         Ok(s) => s,
         Err(e) => {
-            diag.push(inflate_error_line(z, &e));
+            diag.push(inflate_error_line(map, &e));
             return LooseHeader::Bad;
         }
     };
@@ -4189,7 +4355,7 @@ fn unpack_loose_rest(
         ) {
             Ok(s) => status = s,
             Err(e) => {
-                diag.push(inflate_error_line(z, &e));
+                diag.push(inflate_error_line(map, &e));
                 break;
             }
         }
@@ -4610,9 +4776,7 @@ fn odb_fsck_progress(
             None => pack_sizes(repo, &objdir).len(),
         };
         let mut meter = Meter::delayed("Verifying reverse pack-indexes", packs, true)?;
-        for nr in 0..packs {
-            meter.set(nr + 1);
-        }
+        ok &= verify_pack_companions(repo, &objdir, pack_lists, midx_on, |nr| meter.set(nr));
         meter.stop("done");
         if midx_on {
             ok &= verify_midx_child(&objdir, true);

@@ -1214,8 +1214,12 @@ pub(super) fn blame_with(args: &[String], cmd: &str) -> Result<ExitCode> {
     // [`ancestry_stamp`]. A shallow clone and a full clone hold the same suspect and
     // blame it to different commits.
     let algo_key = format!(
-        "{:?}|w={}|M={:?}|C={:?}|1p={}|anc={:016x}",
-        opts.diff_algorithm,
+        "{:?}|ih={}|w={}|M={:?}|C={:?}|1p={}|anc={:016x}",
+        match opts.diff_algorithm {
+            Some(a) => a,
+            None => repo.diff_algorithm()?,
+        },
+        opts.indent_heuristic,
         opts.ignore_whitespace,
         opts.detect_moved,
         opts.detect_copied,
@@ -1858,7 +1862,10 @@ fn worktree_line_map(
     } else {
         (head_blob, worktree)
     };
-    let input = gix::diff::blob::InternedInput::new(head_cmp, worktree_cmp);
+    let mut input = gix::diff::blob::InternedInput::new(head_cmp, worktree_cmp);
+    let after_len = input.after.len() as u32;
+    // `diff_hunks()` (blame.c:317-329) asks for no context, so `xdi_diff()` trims.
+    input.trim_common_tail(head_blob, worktree);
     // `--diff-algorithm` applies to the fake-commit diff too, matching git which
     // threads its `xdl_opts` through every diff in the blame.
     let algorithm = match diff_algorithm {
@@ -1868,7 +1875,6 @@ fn worktree_line_map(
     let mut diff = gix::diff::blob::Diff::compute(algorithm, &input);
     diff.postprocess_lines(&input);
 
-    let after_len = input.after.len() as u32;
     let mut mapped: Vec<Option<u32>> = vec![None; after_len as usize];
     let (mut before, mut after) = (0u32, 0u32);
     for hunk in diff.hunks() {

@@ -150,11 +150,6 @@
 //! * Tree-object pairs (`040000` on either side) are rejected with `tree objects not
 //!   supported`, exit 128 — this matches stock git's `builtin/diff-pairs.c`, which dies
 //!   with the same message rather than recursing.
-//! * `--anchored=<text>`: git runs it as a patience diff carrying anchor prefixes
-//!   (`xpp->anchors`). The vendored `gix-imara-diff` takes them now
-//!   (`Diff::compute_with_anchors`, reached through [`set_anchor_texts`]), and
-//!   `git diff` / `git log -p` publish them — but *this* verb still does not parse the
-//!   flag, so it bails rather than silently dropping the anchors.
 //! * `--find-copies-harder` is parsed and fed to `diffcore_rename`, but a `diff-pairs`
 //!   batch only ever contains the pairs stdin listed: git supplies the unmodified pairs
 //!   the option needs from a tree walk, and there is none here, so it behaves as plain
@@ -364,20 +359,7 @@ const IFMT: u32 = 0o170000;
 /// `def_ff`'s scratch-buffer size in `xdiff/xutils.c`; the function name is truncated to it.
 const FUNCNAME_MAX: usize = 80;
 
-/// How lines are compared, mirroring xdiff's `XDF_*` whitespace flags.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Whitespace {
-    Keep,
-    /// `-w` / `--ignore-all-space`: every whitespace byte is ignored.
-    IgnoreAll,
-    /// `-b` / `--ignore-space-change`: runs of whitespace collapse to one space,
-    /// trailing whitespace is ignored.
-    IgnoreChange,
-    /// `--ignore-space-at-eol`: only trailing whitespace is ignored.
-    IgnoreAtEol,
-    /// `--ignore-cr-at-eol`: a single CR before the line terminator is ignored.
-    IgnoreCrAtEol,
-}
+pub(crate) use super::diff::{normalize_line as normalize, Whitespace};
 
 /// Every long option `git diff-pairs` accepts, in `struct option` order. Its own
 /// table is `OPT_END()` alone (builtin/diff-pairs.c:45), so the whole table is what
@@ -875,6 +857,8 @@ impl Pair {
             new_oid_valid: true,
             kind: self.kind(),
             score: self.score(),
+            dirty: [false, false],
+            shown: None,
         }
     }
 
@@ -1098,6 +1082,7 @@ pub(crate) fn render_raw_stream(
     // supported`. The first one seen is the one reported, which is the order the
     // scan used to refuse in.
     let mut unsupported: Option<String> = None;
+    let mut anchors: Vec<String> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1337,10 +1322,10 @@ pub(crate) fn render_raw_stream(
             // -R swaps the two prefixes and, per pair, the two sides at render time.
             "-R" => opts.reverse = true,
             // Whitespace comparison flags.
-            "-w" | "--ignore-all-space" => opts.ws = Whitespace::IgnoreAll,
-            "-b" | "--ignore-space-change" => opts.ws = Whitespace::IgnoreChange,
-            "--ignore-space-at-eol" => opts.ws = Whitespace::IgnoreAtEol,
-            "--ignore-cr-at-eol" => opts.ws = Whitespace::IgnoreCrAtEol,
+            "-w" | "--ignore-all-space" => opts.ws = opts.ws.with(Whitespace::IgnoreAll),
+            "-b" | "--ignore-space-change" => opts.ws = opts.ws.with(Whitespace::IgnoreChange),
+            "--ignore-space-at-eol" => opts.ws = opts.ws.with(Whitespace::IgnoreAtEol),
+            "--ignore-cr-at-eol" => opts.ws = opts.ws.with(Whitespace::IgnoreCrAtEol),
             "--ignore-blank-lines" => opts.ignore_blank_lines = true,
             // `-W` only shapes the unified output; unlike `-U<n>` it does not select the
             // patch format, so `-W --stat` prints a diffstat and nothing else.
@@ -1366,7 +1351,20 @@ pub(crate) fn render_raw_stream(
             // Diff-algorithm selection; the last flag on the command line wins.
             "--minimal" => opts.algo = Some(gix::diff::blob::Algorithm::MyersMinimal),
             "--histogram" => opts.algo = Some(gix::diff::blob::Algorithm::Histogram),
-            "--patience" => opts.algo = Some(gix::diff::blob::Algorithm::Patience),
+            "--patience" => {
+                opts.algo = Some(gix::diff::blob::Algorithm::Patience);
+                // `diff_opt_patience()` frees every anchor named before it (diff.c:5845-5853).
+                anchors.clear();
+            }
+            // `diff_opt_anchored()` (diff.c:5544-5556).
+            _ if s == "--anchored" || s.starts_with("--anchored=") => {
+                let text = match s.strip_prefix("--anchored=") {
+                    Some(v) => v.to_string(),
+                    None => want_value!(s.len()),
+                };
+                opts.algo = Some(gix::diff::blob::Algorithm::Patience);
+                anchors.push(text);
+            }
             "--diff-algorithm" => {
                 let v = want_value!(s.len());
                 match classify_algo(&v) {
@@ -1717,6 +1715,7 @@ pub(crate) fn render_raw_stream(
         }
         i += 1;
     }
+    set_anchor_texts(anchors);
 
     // ---- diff_setup_done() ----
     // `check_mask`: `--name-only`, `--name-status`, `--check` and `-s` are mutually
@@ -3327,8 +3326,14 @@ pub(crate) struct ExtPair {
     pub(crate) new_oid_valid: bool,
     /// The status letter: `M`, `A`, `D`, `R`, `C` or `T`.
     pub(crate) kind: u8,
-    /// `p->score`, in [`super::diffcore_rename::MAX_SCORE`] units.
+    /// `similarity_index(p)`: the percentage.
     pub(crate) score: u32,
+    /// `dirty_submodule` of each side, which `diff_populate_gitlink()` shows as `-dirty`
+    /// (diff.c:4449-4459).
+    pub(crate) dirty: [bool; 2],
+    /// `name` and `other` after `strip_prefix()` (diff.c:5013-5017), when `--relative` shortened
+    /// them. The sides themselves keep their full paths.
+    pub(crate) shown: Option<[BString; 2]>,
 }
 
 impl ExtPair {
@@ -3584,6 +3589,7 @@ fn prepare_temp_file(
     mode: u32,
     valid: bool,
     oid_valid: bool,
+    dirty: bool,
 ) -> std::result::Result<TempSide, String> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -3661,7 +3667,7 @@ fn prepare_temp_file(
     // `diff_populate_filespec()` synthesises a gitlink's content rather than looking
     // it up, which is why a submodule pair reaches the driver as one text line.
     let data = if is_gitlink_mode(mode) {
-        format!("Subproject commit {}\n", id.to_hex()).into_bytes()
+        format!("Subproject commit {}{}\n", id.to_hex(), if dirty { "-dirty" } else { "" }).into_bytes()
     } else {
         read_blob(repo, *id, true).map_err(|_| format!("unable to read {}", id.to_hex()))?
     };
@@ -3764,8 +3770,8 @@ pub(crate) fn run_external_diff(
         });
     }
 
-    let name = p.old_path.clone();
-    let other = (p.old_path != p.new_path).then(|| p.new_path.clone());
+    let [name, new_name] = p.shown.clone().unwrap_or_else(|| [p.old_path.clone(), p.new_path.clone()]);
+    let other = (p.old_path != p.new_path).then_some(new_name);
 
     let one = prepare_temp_file(
         repo,
@@ -3776,6 +3782,7 @@ pub(crate) fn run_external_diff(
         p.old_mode,
         p.old_valid(),
         p.old_oid_valid,
+        p.dirty[0],
     )?;
     let two = match prepare_temp_file(
         repo,
@@ -3786,6 +3793,7 @@ pub(crate) fn run_external_diff(
         p.new_mode,
         p.new_valid(),
         p.new_oid_valid,
+        p.dirty[1],
     ) {
         Ok(t) => t,
         Err(code) => {
@@ -3825,6 +3833,21 @@ pub(crate) fn run_external_diff(
         let _ = std::fs::remove_dir_all(dir);
     }
     Ok(run)
+}
+
+/// `run_external_diff()` for an unmerged path, whose `one` and `two` are NULL: the program is
+/// given the name alone (diff.c:4787-4798, :5022-5026).
+pub(crate) fn run_external_unmerged(
+    pgm: &ExternalDiff,
+    repo: &gix::Repository,
+    ctx: &ExtCtx<'_, '_>,
+    name: &BString,
+    total: usize,
+) -> ExtRun {
+    use std::os::unix::ffi::OsStrExt;
+    ctx.counter.set(ctx.counter.get() + 1);
+    let argv = [std::ffi::OsStr::from_bytes(name).to_os_string()];
+    spawn_external(pgm, name, &argv, repo.workdir(), ctx.counter.get(), total, true)
 }
 
 /// The child half of `run_external_diff()` (diff.c:4779-4811): `argv` is the
@@ -4965,12 +4988,25 @@ pub(crate) fn indent_heuristic_default(repo: &gix::Repository) -> bool {
 /// itself only ever reaches `tokens[i]` through the indent closure, so a synthetic
 /// identity sequence lets the crate's own `IndentHeuristic` score *positions* while
 /// the real tokens keep driving the equality tests in `slide_up`/`slide_down`.
-pub(crate) fn compute_compacted(
+pub(crate) fn compute_compacted<T>(
     algorithm: gix::diff::blob::Algorithm,
-    input: &InternedInput<Vec<u8>>,
+    input: &InternedInput<T>,
     before: &[&[u8]],
     after: &[&[u8]],
     indent_heuristic: bool,
+) -> gix::diff::blob::Diff {
+    compute_compacted_anchored(algorithm, input, before, after, indent_heuristic, anchor_texts())
+}
+
+/// [`compute_compacted`] with `xpp->anchors` given by the caller. `combine_diff()` clears its
+/// `xpparam_t` (combine-diff.c:441), so a combined diff has none even under `--anchored`.
+pub(crate) fn compute_compacted_anchored<T>(
+    algorithm: gix::diff::blob::Algorithm,
+    input: &InternedInput<T>,
+    before: &[&[u8]],
+    after: &[&[u8]],
+    indent_heuristic: bool,
+    anchors: &[String],
 ) -> gix::diff::blob::Diff {
     use gix::diff::blob::{compact, IndentHeuristic, IndentLevel, SliderHeuristic, Token};
 
@@ -4990,7 +5026,6 @@ pub(crate) fn compute_compacted(
     // `--diff-algorithm=histogram` silently drop them. `is_anchor()` matches the *raw*
     // record text, before any whitespace normalization, so the flags are decided from
     // `after` rather than from the interned tokens.
-    let anchors = anchor_texts();
     let mut diff = if algorithm == gix::diff::blob::Algorithm::Patience && !anchors.is_empty() {
         let flags: Vec<bool> = after
             .iter()
@@ -5072,6 +5107,10 @@ fn text_analysis(
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
     input.update_before(before.iter().map(|l| normalize(l, opts.ws)));
     input.update_after(after.iter().map(|l| normalize(l, opts.ws)));
+    // `xdi_diff()` (xdiff-interface.c:141-142) trims a diff without context.
+    if opts.ctx == 0 && !opts.func_context {
+        input.trim_common_tail(old_data, new_data);
+    }
 
     // `--indent-heuristic` (git's default) runs the slider post-processing over the
     // original records; `--no-indent-heuristic` runs the plain one, matching
@@ -5140,7 +5179,7 @@ fn is_blank_rec(line: &[u8], ws: Whitespace) -> bool {
     if ws == Whitespace::Keep {
         return line.len() <= 1;
     }
-    line.iter().all(|b| b.is_ascii_whitespace())
+    line.iter().all(|b| super::remote_fd::is_git_space(*b))
 }
 
 /// `xecfg->find_func`: the driver's compiled `funcname`/`xfuncname` pattern when the
@@ -5468,47 +5507,6 @@ pub(crate) fn byte_lines(data: &[u8]) -> Vec<&[u8]> {
         rest = tail;
     }
     out
-}
-
-/// The form of a line used for *comparison* only; the original bytes are always printed.
-pub(crate) fn normalize(line: &[u8], ws: Whitespace) -> Vec<u8> {
-    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r' | b'\n');
-    match ws {
-        Whitespace::Keep => line.to_vec(),
-        Whitespace::IgnoreAll => line.iter().copied().filter(|b| !is_space(*b)).collect(),
-        Whitespace::IgnoreAtEol => {
-            let end = line
-                .iter()
-                .rposition(|b| !is_space(*b))
-                .map_or(0, |i| i + 1);
-            line[..end].to_vec()
-        }
-        Whitespace::IgnoreCrAtEol => {
-            let body = strip_terminator(line);
-            let end = body.len() - usize::from(body.last() == Some(&b'\r'));
-            body[..end].to_vec()
-        }
-        Whitespace::IgnoreChange => {
-            let end = line
-                .iter()
-                .rposition(|b| !is_space(*b))
-                .map_or(0, |i| i + 1);
-            let mut out = Vec::with_capacity(end);
-            let mut in_space = false;
-            for &b in &line[..end] {
-                if is_space(b) {
-                    in_space = true;
-                    continue;
-                }
-                if in_space {
-                    out.push(b' ');
-                    in_space = false;
-                }
-                out.push(b);
-            }
-            out
-        }
-    }
 }
 
 /// `has_changes()` for `-S`, `diff_grep()` for `-G`, and `pickaxe_match()`'s objfind

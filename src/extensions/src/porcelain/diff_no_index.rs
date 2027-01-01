@@ -1307,7 +1307,7 @@ fn run_with(args: &[String], implicit: bool) -> Result<ExitCode> {
                     return Ok(code);
                 }
             }
-            "--ignore-cr-at-eol" => ws = super::diff::Whitespace::IgnoreCrAtEol,
+            "--ignore-cr-at-eol" => ws = ws.with(super::diff::Whitespace::IgnoreCrAtEol),
             // `OPT_SET_INT_F('s', "no-patch", ..., DIFF_FORMAT_NO_OUTPUT)`: an
             // assignment, so it wipes the formats already chosen and a later one still
             // counts. Measured against 2.55.0: `--stat -s` prints nothing, `-s --stat`
@@ -1323,9 +1323,9 @@ fn run_with(args: &[String], implicit: bool) -> Result<ExitCode> {
             // and without a repository around the paths).
             "--relative" | "--no-relative" => {}
             s if s.starts_with("--relative=") => {}
-            "-w" | "--ignore-all-space" => ws = super::diff::Whitespace::IgnoreAll,
-            "-b" | "--ignore-space-change" => ws = super::diff::Whitespace::IgnoreChange,
-            "--ignore-space-at-eol" => ws = super::diff::Whitespace::IgnoreAtEol,
+            "-w" | "--ignore-all-space" => ws = ws.with(super::diff::Whitespace::IgnoreAll),
+            "-b" | "--ignore-space-change" => ws = ws.with(super::diff::Whitespace::IgnoreChange),
+            "--ignore-space-at-eol" => ws = ws.with(super::diff::Whitespace::IgnoreAtEol),
             "-R" => reverse = true,
             // `diff_opt_find_renames()` (diff.c:5742) and `diff_opt_find_copies()`
             // (diff.c:5722). Both take an optional score; anything left over after

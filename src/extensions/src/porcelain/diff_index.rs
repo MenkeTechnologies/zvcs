@@ -98,7 +98,7 @@
 //! real: the patch and stat are painted from the `color.diff.*` slots with git's
 //! `ws.c` whitespace-error markup.
 //!
-//! Options that only steer patch/stat *shaping* (`--anchored=`, `--color-moved[=]`,
+//! Options that only steer patch/stat *shaping* (`--color-moved[=]`,
 //! `--word-diff` bare, `-B`, `-l<n>`, `-a`/`--text`,
 //! …) are accepted and ignored for the raw, `--name-only` and `--name-status`
 //! listings — stock git's bytes there are identical with and without them. The full
@@ -122,9 +122,8 @@
 //! with the flag on, each side's `diff.<driver>.textconv` program runs and its stdout
 //! is what the patch body is diffed from, while the stat family, `--check` and the
 //! pickaxe keep reading the raw blobs — the split between `builtin_diff()` and
-//! `builtin_diffstat()`. `--ext-diff` remains a refusal for the content formats: the
-//! external-driver protocol is ported in [`super::diff_pairs`] but this module does
-//! not route its pairs through it.
+//! `builtin_diffstat()`. `--ext-diff` hands each patch pair to the program
+//! [`super::diff_pairs::external_for_path`] picks.
 //!
 //! `--ignore-blank-lines` (`XDF_IGNORE_BLANK_LINES`) and `--no-renames` are honoured
 //! rather than ignored. The first marks a change group whose every pre- and
@@ -229,10 +228,6 @@
 //!      not the after side.
 //!
 //!   Nothing is faked: the algorithm the user asked for is the one that runs.
-//! * `--anchored=<text>`: the anchored patience variant *is* implemented — see
-//!   [`super::diff_pairs::set_anchor_texts`] and `gix-imara-diff`'s `patience.rs` — but
-//!   this verb does not parse the flag onto it, so it is recorded and refused for any
-//!   content format rather than silently ignored.
 //! * `-G`/`-I`/`-S --pickaxe-regex` compile with the `regex` crate, not the platform's
 //!   POSIX engine, so a pattern the two engines disagree about (rare metacharacter edge
 //!   cases) can match differently, and an *invalid* pattern's fatal carries a different
@@ -263,6 +258,7 @@ use gix::diff::blob::{Algorithm, Diff, InternedInput};
 use gix::hash::ObjectId;
 use gix::prelude::ObjectIdExt;
 
+use super::diff::{normalize_line, Whitespace};
 use super::diff_color;
 use super::diff_pickaxe;
 use super::filespec::Flush;
@@ -305,25 +301,6 @@ const M_NO_OUTPUT: u8 = 8;
 const CHECK_MASK_CONFLICT: &str =
     "fatal: options '--name-only', '--name-status', '--check', and '-s' cannot be used together";
 
-/// Which whitespace differences the content comparison should fold away.
-#[derive(Clone, Copy, Default)]
-struct Ws {
-    /// `-w` / `--ignore-all-space`
-    all: bool,
-    /// `-b` / `--ignore-space-change`
-    change: bool,
-    /// `--ignore-space-at-eol`
-    at_eol: bool,
-    /// `--ignore-cr-at-eol`
-    cr: bool,
-}
-
-impl Ws {
-    fn any(self) -> bool {
-        self.all || self.change || self.at_eol || self.cr
-    }
-}
-
 /// Parsed command-line options for a single `diff-index` invocation.
 struct Opts {
     cached: bool,                  // --cached: compare against the index, ignore the worktree
@@ -338,6 +315,10 @@ struct Opts {
     /// way `cmd_diff()`'s `git_diff_ui_config()` does, so a `diff.<driver>.textconv`
     /// only reaches the patch when the flag is given.
     allow_textconv: bool,
+    /// `--ext-diff` (`o->flags.allow_external`).
+    allow_external: bool,
+    /// `--submodule[=<format>]` (`o->submodule_format`).
+    submodule_format: super::diff::SubmoduleFormat,
     format: Format,
     nul: bool,                     // -z: NUL field/record terminators, no path quoting
     abbrev: Option<Option<usize>>, // --abbrev[=N]: None=full, Some(None)=auto, Some(Some(n))=N
@@ -358,7 +339,7 @@ struct Opts {
     /// which replaces the cwd prefix `repo_init_revisions()` seeded.
     relative_arg: Option<BString>,
     filter: super::diff_filter::Filter, // --diff-filter, every occurrence or-ed in
-    ws: Ws,
+    ws: Whitespace,
     ignore_lines: Option<diff_pickaxe::Needle>, // -I<s> / --ignore-matching-lines=<s>
     /// `--ignore-blank-lines`: `XDF_IGNORE_BLANK_LINES`, which
     /// `xdl_mark_ignorable_lines()` uses to mark a change group whose every pre-
@@ -700,7 +681,6 @@ fn render_only_option(a: &str) -> bool {
     const EXACT: &[&str] = &[
         "-D",
         "--default-prefix",
-        "--ext-diff",
         "--full-index",
         "--irreversible-delete",
         "--no-diff-merges",
@@ -709,14 +689,12 @@ fn render_only_option(a: &str) -> bool {
         // here, so it cannot change any output this command produces.
         "--no-notes",
         "--no-prefix",
-        "--submodule",
     ];
     // NB: the value-validated options `--color=`, `--word-diff=`, `--ignore-submodules=`,
     // `--submodule=`, `--diff-algorithm=`, `--diff-merges=`, `--skip-to=` and
     // `--rotate-to=` are handled by dedicated arms in the parse loop (they can fail), so
     // they deliberately do *not* appear here.
     const WITH_VALUE: &[&str] = &[
-        "--anchored=",
         "--dst-prefix=",
         "--output-indicator-context=",
         "--output-indicator-new=",
@@ -950,6 +928,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     // refused rather than emitting the wrong bytes. git honours these; this module does
     // not port them, so honesty wins over coverage.
     let mut content_altering: Option<String> = None;
+    let mut anchors: Vec<String> = Vec::new();
     // Each `--find-object=<id>` with the argv index it stood at. git resolves the name
     // inside `diff_opt_find_object()`, i.e. during the option scan — but the repository
     // is not open yet at this point in this function, so the pair is kept and resolved
@@ -1082,6 +1061,9 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             // flag and whose set arm raises it. Only the patch reads it:
             // `builtin_diffstat()`, `builtin_checkdiff()` and `diffcore_pickaxe()`
             // fill their buffers with `fill_mmfile()`, never `fill_textconv()`.
+            "--ext-diff" => opts.allow_external = true,
+            "--no-ext-diff" => opts.allow_external = false,
+            "--submodule" => opts.submodule_format = super::diff::SubmoduleFormat::Log,
             "--textconv" => opts.allow_textconv = true,
             "--no-textconv" => opts.allow_textconv = false,
             "--raw" => {
@@ -1196,10 +1178,10 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             "--no-quiet" => quiet = false,
             "--no-full-index" => opts.full_index = false,
             "-R" => opts.reverse = true,
-            "-w" | "--ignore-all-space" => opts.ws.all = true,
-            "-b" | "--ignore-space-change" => opts.ws.change = true,
-            "--ignore-space-at-eol" => opts.ws.at_eol = true,
-            "--ignore-cr-at-eol" => opts.ws.cr = true,
+            "-w" | "--ignore-all-space" => opts.ws = opts.ws.with(Whitespace::IgnoreAll),
+            "-b" | "--ignore-space-change" => opts.ws = opts.ws.with(Whitespace::IgnoreChange),
+            "--ignore-space-at-eol" => opts.ws = opts.ws.with(Whitespace::IgnoreAtEol),
+            "--ignore-cr-at-eol" => opts.ws = opts.ws.with(Whitespace::IgnoreCrAtEol),
             "--ignore-blank-lines" => opts.ignore_blank_lines = true,
             // `diff_opt_no_renames()`: cancels an earlier `-M`/`-C`, which is the
             // only way rename detection is ever on for this plumbing command.
@@ -1376,7 +1358,27 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             // `--diff-algorithm=` writes, so the last algorithm flag on the line wins.
             "--minimal" => opts.algorithm = Some(Algorithm::MyersMinimal),
             "--histogram" => opts.algorithm = Some(Algorithm::Histogram),
-            "--patience" => opts.algorithm = Some(Algorithm::Patience),
+            "--patience" => {
+                opts.algorithm = Some(Algorithm::Patience);
+                // `diff_opt_patience()` frees every anchor named before it (diff.c:5845-5853).
+                anchors.clear();
+            }
+            // `diff_opt_anchored()` (diff.c:5544-5556).
+            s if s == "--anchored" || s.starts_with("--anchored=") => {
+                let value = match s.strip_prefix("--anchored=") {
+                    Some(v) => v.to_owned(),
+                    None => {
+                        let Some(v) = args.get(i) else {
+                            eprintln!("error: option `anchored' requires a value");
+                            return Ok(ExitCode::from(129));
+                        };
+                        i += 1;
+                        v.clone()
+                    }
+                };
+                opts.algorithm = Some(Algorithm::Patience);
+                anchors.push(value);
+            }
             // `XDL_EMIT_FUNCCONTEXT` (diff.c:4039-4040).
             "-W" | "--function-context" => opts.func_context = true,
             "--no-function-context" => opts.func_context = false,
@@ -1563,7 +1565,9 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                 // argv index rather than raised now, so a bad revision earlier in argv
                 // still wins with git's 128, matching git's single left-to-right parse.
                 let val = &s["--submodule=".len()..];
-                if !matches!(val, "short" | "log" | "diff") {
+                if let Some(format) = super::diff::parse_submodule_params(val) {
+                    opts.submodule_format = format;
+                } else {
                     deferred.get_or_insert((
                         cur,
                         129,
@@ -1791,6 +1795,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     if opts.format == Format::Silent {
         bad_format = None;
     }
+    super::diff_pairs::set_anchor_texts(anchors);
     // A content format alongside an accepted-but-unported content-shaping option would
     // render bytes that diverge from git; decline the run rather than emit them. The raw
     // and name listings are unaffected, so those keep ignoring the option.
@@ -2240,7 +2245,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         // `builtin_checkdiff()` reads both sides too.
         || opts.format == Format::Check)
         && opts.format != Format::Silent;
-    let content_driven = opts.ws.any()
+    let content_driven = opts.ws != Whitespace::Keep
         || opts.ignore_lines.is_some()
         || opts.pickaxe.is_some()
         || content_output
@@ -2303,8 +2308,49 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     if opts.rename.detect_rename != 0 || opts.rename.break_opt != -1 {
         apply_rename_detection(&repo, &mut deltas, &opts)?;
     }
-    if content_driven {
-        apply_content_filter(&repo, &mut deltas, &opts)?;
+    let ext_drivers = opts
+        .allow_external
+        .then(|| super::cat_file::Textconv::new(&repo).map(std::cell::RefCell::new))
+        .transpose()?;
+    // `diff-index` loads `git_diff_basic_config()`, so only the environment names a program.
+    let ext = match &ext_drivers {
+        Some(drivers) => {
+            let ctx = super::diff::ext_context(drivers, super::diff_pairs::external_diff_env().map_err(crate::fatal::die)?);
+            ctx.index_read.set(true);
+            Some(ctx)
+        }
+        None => None,
+    };
+    let ext_naming = super::diff_pairs::IndexNaming {
+        base_abbrev: crate::abbrev::configured_abbrev(&repo, repo.object_hash().len_in_hex()),
+        full_index: opts.full_index,
+        abbrev_explicit: opts.abbrev.flatten(),
+    };
+    if content_driven || diff_from_contents(&opts) {
+        let total = deltas.len();
+        // `diff_flush_patch_quietly()` runs for a listing or no output at all
+        // (diff.c:7180-7192, :7243-7252); a patch asks the program once, as it prints.
+        let probes = !content_output || raw_explicit;
+        let mut external = |d: &Delta| -> Result<Option<bool>> {
+            let Some(ctx) = ext.as_ref().filter(|_| !d.unmerged) else { return Ok(None) };
+            let pgm = super::diff_pairs::external_for_path(&repo, ctx.drivers, d.src_path().as_bstr(), ctx.env.as_ref())
+                .map_err(crate::fatal::die)?;
+            let Some(pgm) = pgm else { return Ok(None) };
+            if !probes {
+                return Ok(Some(true));
+            }
+            let workdir = repo.workdir();
+            let pair = ext_pair(
+                d,
+                fill_oid_info(&repo, workdir, d.src_mode, d.src_id, d.src_path())?,
+                fill_oid_info(&repo, workdir, d.dst_mode, d.dst_id, &d.path)?,
+                &opts,
+            );
+            super::diff_pairs::run_external_diff(&pgm, &repo, ctx, &pair, &ext_naming, total, false)
+                .map(|run| Some(run.found_changes))
+                .map_err(crate::fatal::die)
+        };
+        apply_content_filter(&repo, &mut deltas, &opts, &mut external)?;
     }
     apply_pickaxe(&repo, &mut deltas, &opts)?;
     // `diffcore_apply_filter()` (diff.c:7283-7321): `match_filter()` reads `p->score`,
@@ -2344,6 +2390,8 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         }
     }
 
+    // Pairs whose external program, asked through its exit status, found no change.
+    let mut unchanged = 0;
     if let Some(flag) = &bad_format {
         // `--check`/`--binary` are still declined rather than approximated. Both are
         // content-driven in git, so an all-clean pair list renders as nothing; only a run
@@ -2475,7 +2523,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         let mut out: Vec<u8> = Vec::new();
         let mut rest: Vec<u8> = Vec::new();
         // The span of `rest` the painter wrote, already carrying `--line-prefix`.
-        let mut painted: Option<(usize, usize)> = None;
+        let mut painted: Vec<(usize, usize)> = Vec::new();
         let mut separator = false;
         // `whitespace_rule()`'s one `static struct attr_check` (ws.c:84-90), which `--check`
         // and the patch share, built by its first lookup; and the `die()` a lookup ended in.
@@ -2506,6 +2554,12 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                 &opts.line_prefix,
                 &colors,
                 opts.allow_textconv,
+                super::diff::CombinedXdl {
+                    ws: opts.ws,
+                    algorithm: opts.algorithm.unwrap_or(Algorithm::Myers),
+                    indent_heuristic: opts.indent_heuristic,
+                    blank_lines: opts.ignore_blank_lines,
+                },
             )?;
             // `convert_to_git()` died inside the walk: the sections ahead of that
             // path are out, and the queue is never flushed.
@@ -2625,11 +2679,109 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             let mut word_res = std::collections::HashMap::new();
             for (i, (d, an)) in deltas.iter().zip(&analyses).enumerate() {
                 let whole = [(d, an)];
+                // A program from the environment takes the pair whole (diff.c:5031).
+                let whole_pair = ext.as_ref().is_some_and(|ctx| ctx.env.is_some());
                 let split: Vec<(&Delta, &IdxAnalysis)> = match halves.get(i) {
-                    Some(Some(h)) => h.iter().map(|(d, an)| (d, an)).collect(),
+                    Some(Some(h)) if !whole_pair => h.iter().map(|(d, an)| (d, an)).collect(),
                     _ => whole.to_vec(),
                 };
+                let mut found = false;
                 for (d, an) in split {
+                    let pgm = match &ext {
+                        Some(ctx) => super::diff_pairs::external_for_path(&repo, ctx.drivers, d.src_path().as_bstr(), ctx.env.as_ref())
+                            .map_err(crate::fatal::die)?,
+                        None => None,
+                    };
+                    if let (Some(ctx), Some(pgm)) = (&ext, pgm) {
+                        let at = rest.len();
+                        rest.extend_from_slice(&diff_color::colorize_patch_ex(
+                            &plain,
+                            &colors,
+                            &paint_opts,
+                            &files,
+                            diff_color::FilePaint::new(ws_rule),
+                            &extra,
+                        ));
+                        plain.clear();
+                        files.clear();
+                        let run = match d.unmerged {
+                            true => {
+                                let name = display_path(&d.path, &opts);
+                                super::diff_pairs::run_external_unmerged(&pgm, &repo, ctx, &name, deltas.len())
+                            }
+                            false => super::diff_pairs::run_external_diff(
+                                &pgm,
+                                &repo,
+                                ctx,
+                                &ext_pair(d, an.src_id, an.dst_id, &opts),
+                                &ext_naming,
+                                deltas.len(),
+                                true,
+                            )
+                            .map_err(crate::fatal::die)?,
+                        };
+                        rest.extend_from_slice(&run.stdout);
+                        painted.push((at, rest.len()));
+                        found |= run.found_changes;
+                        if let Some(msg) = run.died {
+                            ws_died = Some(msg);
+                            break;
+                        }
+                        continue;
+                    }
+                    found = true;
+                    // `builtin_diff()`'s submodule branches (diff.c:3870-3886).
+                    if opts.submodule_format != super::diff::SubmoduleFormat::Short
+                        && !d.unmerged
+                        && (d.src_mode == 0 || d.src_mode & S_IFMT == 0o160000)
+                        && (d.dst_mode == 0 || d.dst_mode & S_IFMT == 0o160000)
+                    {
+                        let at = rest.len();
+                        rest.extend_from_slice(&diff_color::colorize_patch_ex(
+                            &plain,
+                            &colors,
+                            &paint_opts,
+                            &files,
+                            diff_color::FilePaint::new(ws_rule),
+                            &extra,
+                        ));
+                        plain.clear();
+                        files.clear();
+                        // The section below paints its own lines but not the line prefix.
+                        painted.push((at, rest.len()));
+                        let dirty = match d.dirty[1] {
+                            true => super::diff_pairs::DIRTY_SUBMODULE_MODIFIED,
+                            false => 0,
+                        };
+                        let path = display_path(&d.path, &opts);
+                        if opts.submodule_format == super::diff::SubmoduleFormat::Log {
+                            super::diff_pairs::show_submodule_diff_summary(
+                                &mut rest,
+                                &repo,
+                                &path,
+                                &an.src_id,
+                                &an.dst_id,
+                                dirty,
+                                patch_abbrev,
+                                &colors,
+                            );
+                        } else {
+                            super::diff::submodule_inline_section(
+                                &mut rest,
+                                &repo,
+                                &path,
+                                &an.src_id,
+                                &an.dst_id,
+                                dirty,
+                                patch_abbrev,
+                                &colors,
+                                opts.src_prefix.as_bytes(),
+                                opts.dst_prefix.as_bytes(),
+                                repo.object_hash(),
+                            );
+                        }
+                        continue;
+                    }
                     let before = plain.len();
                     render_patch(&mut plain, d, an, &opts, patch_abbrev, zlib_level);
                     // `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a
@@ -2682,6 +2834,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                         });
                     }
                 }
+                unchanged += usize::from(!found);
                 if ws_died.is_some() {
                     break;
                 }
@@ -2704,7 +2857,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                 diff_color::FilePaint::new(ws_rule),
                 &extra,
             ));
-            painted = Some((at, rest.len()));
+            painted.push((at, rest.len()));
         }
 
         // `diff_line_prefix()` precedes every rendered line of the stat/dirstat/summary
@@ -2714,7 +2867,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             rest = super::diff::apply_line_prefix_except(
                 rest,
                 &opts.line_prefix,
-                painted.as_slice(),
+                &painted,
             );
         }
         out.extend_from_slice(&rest);
@@ -2756,7 +2909,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     // `diff_result_code()`: bit 0 is `--exit-code` with something to report, bit 1 is
     // `--check` having found a whitespace error or a conflict marker.
     let mut code = 0u8;
-    if opts.exit_code && !deltas.is_empty() {
+    if opts.exit_code && deltas.len() > unchanged {
         code |= 1;
     }
     if check_failed {
@@ -2858,10 +3011,12 @@ fn buffer_is_binary(buf: &[u8]) -> bool {
 fn line_counts(one: &[u8], two: &[u8], opts: &Opts) -> (u64, u64) {
     let before = diff_pickaxe::split_lines(one);
     let after = diff_pickaxe::split_lines(two);
-    let fold = opts.ws.any();
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
-    input.update_before(before.iter().map(|l| if fold { fold_line(l, opts.ws) } else { l.to_vec() }));
-    input.update_after(after.iter().map(|l| if fold { fold_line(l, opts.ws) } else { l.to_vec() }));
+    input.update_before(before.iter().map(|l| normalize_line(l, opts.ws)));
+    input.update_after(after.iter().map(|l| normalize_line(l, opts.ws)));
+    if opts.ctx == 0 && !opts.func_context {
+        input.trim_common_tail(one, two);
+    }
     let diff = Diff::compute(opts.algorithm.unwrap_or(Algorithm::Myers), &input);
     (u64::from(diff.count_additions()), u64::from(diff.count_removals()))
 }
@@ -2880,6 +3035,8 @@ fn plumbing_opts() -> Opts {
         match_missing: false,
         ita_invisible: false,
         allow_textconv: false,
+        allow_external: false,
+        submodule_format: super::diff::SubmoduleFormat::Short,
         format: Format::Raw,
         nul: false,
         abbrev: None,
@@ -2891,7 +3048,7 @@ fn plumbing_opts() -> Opts {
         relative_name: false,
         relative_arg: None,
         filter: super::diff_filter::Filter::default(),
-        ws: Ws::default(),
+        ws: Whitespace::Keep,
         ignore_lines: None,
         ignore_blank_lines: false,
         pickaxe: None,
@@ -3485,13 +3642,19 @@ fn stat_data_changed(
 /// generates each patch quietly before the raw/name block runs — which incidentally
 /// fills in the object id of any side that had none.
 fn diff_from_contents(opts: &Opts) -> bool {
-    opts.ws.any() || opts.ignore_lines.is_some()
+    opts.ws != Whitespace::Keep || opts.ignore_lines.is_some() || (opts.allow_external && opts.exit_code)
 }
 
 /// Drop every pair whose two sides carry the same content once the requested folding is
 /// applied, and give the surviving worktree side the object id git had to compute in
 /// order to decide that.
-fn apply_content_filter(repo: &gix::Repository, deltas: &mut Vec<Delta>, opts: &Opts) -> Result<()> {
+fn apply_content_filter(
+    repo: &gix::Repository,
+    deltas: &mut Vec<Delta>,
+    opts: &Opts,
+    // Whether the pair's external program found changes, `None` for a pair that has none.
+    external: &mut dyn FnMut(&Delta) -> Result<Option<bool>>,
+) -> Result<()> {
     let null = ObjectId::null(repo.object_hash());
     let workdir = repo.workdir().map(Path::to_path_buf);
     let mut keep = Vec::with_capacity(deltas.len());
@@ -3505,12 +3668,15 @@ fn apply_content_filter(repo: &gix::Repository, deltas: &mut Vec<Delta>, opts: &
         // identical its bytes are — `diff_flush_patch_quietly()` still writes its
         // `similarity index`/`rename from` header. A `-B`-broken pair (`score != 0`)
         // is likewise always interesting.
-        let same = d.rename.is_none()
+        let same = match external(&d)? {
+            Some(found) => !found,
+            None => d.rename.is_none()
             && d.score == 0
             && d.src_mode != 0
             && d.dst_mode != 0
             && d.src_mode == d.dst_mode
-            && sides_match(repo, workdir.as_deref(), &d, opts)?;
+            && sides_match(repo, workdir.as_deref(), &d, opts)?,
+        };
         if same {
             continue;
         }
@@ -3525,9 +3691,14 @@ fn apply_content_filter(repo: &gix::Repository, deltas: &mut Vec<Delta>, opts: &
         // Everywhere else the worktree side still reads `oid_valid == 0` when the raw
         // block prints, so it shows the null id and only the patch's `index` line —
         // which fills lazily, see [`analyze_index_delta`] — carries the real hash.
-        if diff_from_contents(opts) && d.dst_id == null && d.dst_mode != 0 {
-            if let Some(id) = hash_worktree(repo, workdir.as_deref(), &d.path)? {
-                d.dst_id = id;
+        if diff_from_contents(opts) && !d.unmerged {
+            if d.src_id == null && d.src_mode != 0 {
+                d.src_id = fill_oid_info(repo, workdir.as_deref(), d.src_mode, null, d.src_path())?;
+                d.hashed[0] = true;
+            }
+            if d.dst_id == null && d.dst_mode != 0 {
+                d.dst_id = fill_oid_info(repo, workdir.as_deref(), d.dst_mode, null, &d.path)?;
+                d.hashed[1] = true;
             }
         }
         keep.push(d);
@@ -3712,21 +3883,25 @@ fn side_content(
     source: bool,
 ) -> Result<Option<Vec<u8>>> {
     let null = ObjectId::null(repo.object_hash());
-    let (mode, id) = if source { (d.src_mode, d.src_id) } else { (d.dst_mode, d.dst_id) };
+    let (mode, id, path) = match source {
+        true => (d.src_mode, d.src_id, d.src_path()),
+        false => (d.dst_mode, d.dst_id, &d.path),
+    };
     if mode == 0 {
         return Ok(None);
     }
     if (mode & S_IFMT) == 0o160000 {
         let dirty = d.dirty[usize::from(!source)];
-        return Ok(Some(gitlink_text(repo, workdir, id, &d.path, dirty)));
+        return Ok(Some(gitlink_text(repo, workdir, id, path, dirty)));
     }
-    if id != null {
+    // A hashed side names bytes only the worktree has.
+    if id != null && !d.hashed[usize::from(!source)] {
         return Ok(Some(repo.find_object(id)?.data.clone()));
     }
     let Some(workdir) = workdir else {
         return Ok(None);
     };
-    Ok(read_worktree(workdir, &d.path))
+    Ok(read_worktree(workdir, path))
 }
 
 /// `true` when the two sides of `d` hold the same content under the requested folding.
@@ -3739,7 +3914,7 @@ fn sides_match(repo: &gix::Repository, workdir: Option<&Path>, d: &Delta, opts: 
         if d.src_id == d.dst_id && d.dirty == [false, false] {
             return Ok(true);
         }
-        if !opts.ws.any() && opts.ignore_lines.is_none() {
+        if opts.ws == Whitespace::Keep && opts.ignore_lines.is_none() {
             return Ok(false);
         }
     }
@@ -3750,6 +3925,26 @@ fn sides_match(repo: &gix::Repository, workdir: Option<&Path>, d: &Delta, opts: 
         return Ok(false);
     };
     Ok(contents_match(&one, &two, opts))
+}
+
+/// The pair as `run_external_diff()` takes it, `old_id` and `new_id` being
+/// `diff_fill_oid_info()`'s answers.
+fn ext_pair(d: &Delta, old_id: ObjectId, new_id: ObjectId, opts: &Opts) -> super::diff_pairs::ExtPair {
+    let worktree = |id: &ObjectId, i: usize| id.is_null() || d.hashed[i];
+    super::diff_pairs::ExtPair {
+        old_path: d.src_path().clone(),
+        new_path: d.path.clone(),
+        old_id,
+        new_id,
+        old_mode: d.src_mode,
+        new_mode: d.dst_mode,
+        old_oid_valid: !worktree(&d.src_id, 0),
+        new_oid_valid: !worktree(&d.dst_id, 1),
+        kind: d.status(),
+        score: diffcore_rename::similarity_index(d.score),
+        dirty: d.dirty,
+        shown: Some([display_path(d.src_path(), opts), display_path(&d.path, opts)]),
+    }
 }
 
 /// The hash the worktree file at `path` would get as a blob.
@@ -3779,11 +3974,11 @@ fn read_worktree(workdir: &Path, path: &BString) -> Option<Vec<u8>> {
 /// `true` when the two blobs carry the same content once `opts`' whitespace folding and
 /// `-I` line filtering are applied.
 fn contents_match(one: &[u8], two: &[u8], opts: &Opts) -> bool {
-    if !opts.ws.any() && opts.ignore_lines.is_none() {
+    if opts.ws == Whitespace::Keep && opts.ignore_lines.is_none() {
         return one == two;
     }
-    let before: Vec<Vec<u8>> = diff_pickaxe::split_lines(one).into_iter().map(|l| fold_line(l, opts.ws)).collect();
-    let after: Vec<Vec<u8>> = diff_pickaxe::split_lines(two).into_iter().map(|l| fold_line(l, opts.ws)).collect();
+    let before: Vec<Vec<u8>> = diff_pickaxe::split_lines(one).into_iter().map(|l| normalize_line(l, opts.ws)).collect();
+    let after: Vec<Vec<u8>> = diff_pickaxe::split_lines(two).into_iter().map(|l| normalize_line(l, opts.ws)).collect();
     if before == after {
         return true;
     }
@@ -3802,45 +3997,6 @@ fn contents_match(one: &[u8], two: &[u8], opts: &Opts) -> bool {
     });
     all_match
 }
-
-/// Apply one line's worth of git's `XDF_IGNORE_*` folding.
-fn fold_line(line: &[u8], ws: Ws) -> Vec<u8> {
-    let mut s = line;
-    if s.last() == Some(&b'\n') {
-        s = &s[..s.len() - 1];
-    }
-    if ws.cr && s.last() == Some(&b'\r') {
-        s = &s[..s.len() - 1];
-    }
-    if ws.all {
-        return s.iter().copied().filter(|c| *c != b' ' && *c != b'\t').collect();
-    }
-    if ws.change {
-        let mut out = Vec::with_capacity(s.len());
-        let mut pending_blank = false;
-        for &c in s {
-            if c == b' ' || c == b'\t' {
-                pending_blank = true;
-            } else {
-                if pending_blank && !out.is_empty() {
-                    out.push(b' ');
-                }
-                pending_blank = false;
-                out.push(c);
-            }
-        }
-        return out;
-    }
-    if ws.at_eol {
-        let mut end = s.len();
-        while end > 0 && (s[end - 1] == b' ' || s[end - 1] == b'\t') {
-            end -= 1;
-        }
-        return s[..end].to_vec();
-    }
-    s.to_vec()
-}
-
 
 /// The repository-relative directory the command was invoked from, with a trailing
 /// slash, or empty when it was run at the root.
@@ -4302,10 +4458,13 @@ fn index_hunks(
 ) -> (u32, u32, Vec<u8>) {
     let before = diff_pickaxe::split_lines(old_data);
     let after = diff_pickaxe::split_lines(&new_data);
-    let fold = opts.ws.any();
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
-    input.update_before(before.iter().map(|l| if fold { fold_line(l, opts.ws) } else { l.to_vec() }));
-    input.update_after(after.iter().map(|l| if fold { fold_line(l, opts.ws) } else { l.to_vec() }));
+    input.update_before(before.iter().map(|l| normalize_line(l, opts.ws)));
+    input.update_after(after.iter().map(|l| normalize_line(l, opts.ws)));
+    // `xdi_diff()` (xdiff-interface.c:141-142) trims a diff without context.
+    if opts.ctx == 0 && !opts.func_context {
+        input.trim_common_tail(old_data, new_data);
+    }
 
     // `xdl_change_compact()` scores `xdf->recs[i]->ptr`, the *original* record, so the
     // indents come from `before`/`after` rather than the whitespace-folded interner.
@@ -4366,11 +4525,11 @@ fn index_hunks(
 
 /// `xdl_blankline()` (`xdiff/xutils.c`): with no whitespace flag in force a record is
 /// blank only when it is the bare terminator; with one, when every byte is space.
-fn is_blank_record(line: &[u8], ws: Ws) -> bool {
-    if !ws.any() {
+fn is_blank_record(line: &[u8], ws: Whitespace) -> bool {
+    if ws == Whitespace::Keep {
         return line.len() <= 1;
     }
-    line.iter().all(u8::is_ascii_whitespace)
+    line.iter().all(|b| super::remote_fd::is_git_space(*b))
 }
 
 /// `diff_fill_oid_info()` (diff.c:4990) for one side of a pair.

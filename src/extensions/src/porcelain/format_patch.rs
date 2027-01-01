@@ -245,10 +245,6 @@
 //!     that it never becomes a bogus revision error, but limiting the walk and
 //!     the patch to it is not ported, so a pathspec that reaches a non-empty
 //!     commit list is fatal.
-//!   * `--anchored=<text>`, blocked on the vendored differ: the anchors would have
-//!     to reach xdiff's patience pass, and `gix-imara-diff`'s `patience.rs` omits
-//!     every anchor branch (its header records that `is_anchor()` is constantly
-//!     false), so accepting the flag would silently drop them.
 //!   * `--textconv`, which needs `fill_textconv()` to run a `diff.<name>.textconv`
 //!     program over each side before the differ sees it. `--ext-diff` *is* ported:
 //!     it replaces a pair's whole section with the driver's stdout, which needs no
@@ -1723,11 +1719,6 @@ const DEFERRED: &[&str] = &[
     // over each side before the differ sees it; `--ext-diff`, which replaces the
     // whole section with a program's stdout instead, is ported.
     "--textconv",
-    // `--anchored` is xdiff's `xpp->anchors`, carried into the patience pass
-    // (`xdiff/xpatience.c:74-76`). The vendored `gix-imara-diff` has the patience
-    // algorithm but omits every anchor branch — its `patience.rs:21-22` records that
-    // `is_anchor()` is constantly false — so the anchors would be silently dropped.
-    "--anchored",
 ];
 
 /// Short diff options whose value is *required*, so `parse_short_opt()` takes it
@@ -2231,6 +2222,7 @@ fn parse<'r>(repo: &'r gix::Repository, args: &[String]) -> Result<Parsed<'r>> {
     let mut pathspec_mode = false;
     // `setup_revisions()`'s `seen_end_of_options` (revision.c:3049).
     let mut end_of_options = false;
+    let mut anchors: Vec<String> = Vec::new();
     // `handle_revision_pseudo_opt()`'s `*flags ^= UNINTERESTING | BOTTOM`: `--not`
     // reverses the sense of everything after it and toggles again at the next one.
     let mut negate = false;
@@ -2636,7 +2628,27 @@ fn parse<'r>(repo: &'r gix::Repository, args: &[String]) -> Result<Parsed<'r>> {
             // same knob `--diff-algorithm=<name>` does and the last one on the
             // line wins.
             "--minimal" => o.algorithm = Algorithm::MyersMinimal,
-            "--patience" => o.algorithm = Algorithm::Patience,
+            "--patience" => {
+                o.algorithm = Algorithm::Patience;
+                // `diff_opt_patience()` frees every anchor named before it (diff.c:5845-5853).
+                anchors.clear();
+            }
+            // `diff_opt_anchored()` (diff.c:5544-5556).
+            s if s == "--anchored" || s.starts_with("--anchored=") => {
+                let value = match s.strip_prefix("--anchored=") {
+                    Some(v) => v.to_owned(),
+                    None => {
+                        i += 1;
+                        let Some(v) = args.get(i) else {
+                            eprintln!("error: option `anchored' requires a value");
+                            return Ok(Parsed::Exit(ExitCode::from(129)));
+                        };
+                        v.clone()
+                    }
+                };
+                o.algorithm = Algorithm::Patience;
+                anchors.push(value);
+            }
             "--histogram" => o.algorithm = Algorithm::Histogram,
             "-a" | "--text" => o.text = true,
             s if s.starts_with("--output-directory=") => {
@@ -2939,10 +2951,10 @@ fn parse<'r>(repo: &'r gix::Repository, args: &[String]) -> Result<Parsed<'r>> {
             }
             // xdiff's `XDF_WHITESPACE_FLAGS`. Each is a plain assignment in
             // `diff_opt_parse()`, so the last one on the command line decides.
-            "-w" | "--ignore-all-space" => o.ws = super::diff_pairs::Whitespace::IgnoreAll,
-            "-b" | "--ignore-space-change" => o.ws = super::diff_pairs::Whitespace::IgnoreChange,
-            "--ignore-space-at-eol" => o.ws = super::diff_pairs::Whitespace::IgnoreAtEol,
-            "--ignore-cr-at-eol" => o.ws = super::diff_pairs::Whitespace::IgnoreCrAtEol,
+            "-w" | "--ignore-all-space" => o.ws = o.ws.with(super::diff_pairs::Whitespace::IgnoreAll),
+            "-b" | "--ignore-space-change" => o.ws = o.ws.with(super::diff_pairs::Whitespace::IgnoreChange),
+            "--ignore-space-at-eol" => o.ws = o.ws.with(super::diff_pairs::Whitespace::IgnoreAtEol),
+            "--ignore-cr-at-eol" => o.ws = o.ws.with(super::diff_pairs::Whitespace::IgnoreCrAtEol),
             // `--full-index` pins the `index` line to the full object name;
             // `diff_setup_done()` lets it win over any `--abbrev` that was given.
             "--full-index" => o.full_index = true,
@@ -3537,6 +3549,7 @@ fn parse<'r>(repo: &'r gix::Repository, args: &[String]) -> Result<Parsed<'r>> {
         o.output_format = FMT_DIFFSTAT | FMT_SUMMARY;
     }
 
+    super::diff_pairs::set_anchor_texts(anchors);
     Ok(Parsed::Ready(Box::new(o)))
 }
 
@@ -5890,6 +5903,12 @@ fn emit_combined_diff(
             full_index: opts.full_index,
             a_prefix: opts.src_prefix.clone().into_bytes(),
             b_prefix: opts.dst_prefix.clone().into_bytes(),
+            xdl: super::diff::CombinedXdl {
+                ws: opts.ws,
+                algorithm: opts.algorithm,
+                indent_heuristic: opts.indent_heuristic,
+                blank_lines: opts.ignore_blank_lines,
+            },
             ..Default::default()
         },
     )?;
@@ -7677,6 +7696,8 @@ fn ext_pair(
         new_oid_valid: true,
         kind,
         score,
+        dirty: [false, false],
+        shown: None,
     }
 }
 
@@ -9222,6 +9243,10 @@ fn emit_text_hunks(
                 .iter()
                 .map(|l| super::diff_pairs::normalize(l, opts.ws)),
         );
+        // `xdi_diff()` (xdiff-interface.c:141-142) trims a diff without context.
+        if opts.context == 0 && !opts.function_context {
+            input.trim_common_tail(old, new);
+        }
         // `xdl_change_compact()`'s `get_indent()` reads the unmodified record, so
         // the slider heuristic scores the raw lines, not the normalized tokens.
         let diff =
@@ -9229,9 +9254,14 @@ fn emit_text_hunks(
         return emit_hunks_with_ignorable(out, &diff, &before, &after, opts);
     }
 
-    let input = InternedInput::new(old, new);
-    let diff = diff_with_slider_heuristics(opts.algorithm, &input);
+    let mut input = InternedInput::new(old, new);
+    let after_lines: Vec<&[u8]> = input.after.iter().map(|&t| input.interner[t]).collect();
     let before_lines: Vec<&[u8]> = input.before.iter().map(|&t| input.interner[t]).collect();
+    if opts.context == 0 && !opts.function_context {
+        input.trim_common_tail(old, new);
+    }
+    let diff =
+        super::diff_pairs::compute_compacted(opts.algorithm, &input, &before_lines, &after_lines, opts.indent_heuristic);
 
     // gix's `UnifiedDiff` emits xdiff's default hunk shape only; `-I`,
     // `--ignore-blank-lines`, `-W` and `--inter-hunk-context` each change which
@@ -9242,7 +9272,6 @@ fn emit_text_hunks(
         || opts.function_context
         || opts.inter_hunk_ctx != 0
     {
-        let after_lines: Vec<&[u8]> = input.after.iter().map(|&t| input.interner[t]).collect();
         return emit_hunks_with_ignorable(out, &diff, &before_lines, &after_lines, opts);
     }
 
@@ -9295,7 +9324,7 @@ fn emit_hunks_with_ignorable(
     let ws_on = opts.ws != super::diff_pairs::Whitespace::Keep;
     let blank = |line: &[u8]| -> bool {
         if ws_on {
-            line.iter().all(|b| b.is_ascii_whitespace())
+            line.iter().all(|b| super::remote_fd::is_git_space(*b))
         } else {
             line.len() <= 1
         }

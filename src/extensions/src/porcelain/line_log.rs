@@ -235,6 +235,7 @@ fn collect_diff(parent: &[u8], target: &[u8]) -> DiffRanges {
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
     input.update_before(before.iter().map(|l| l.to_vec()));
     input.update_after(after.iter().map(|l| l.to_vec()));
+    input.trim_common_tail(parent, target);
 
     let mut diff = Diff::compute(Algorithm::Myers, &input);
     diff.postprocess_no_heuristic(&input);

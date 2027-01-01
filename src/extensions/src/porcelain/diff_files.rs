@@ -152,7 +152,6 @@ use gix::diff::blob::{Algorithm, InternedInput, ResourceKind};
 use gix::hash::ObjectId;
 use gix::objs::tree::EntryKind;
 use gix::prelude::ObjectIdExt;
-use regex::bytes::Regex;
 
 use super::diff_color;
 use super::diffcore_rename;
@@ -189,20 +188,7 @@ const F_POSITIVE: u32 = F_RAW | F_NUMSTAT | F_DIFFSTAT | F_SHORTSTAT | F_DIRSTAT
 /// Every output-format bit `-s`/`--no-patch` clears when it sets `NO_OUTPUT`.
 const F_ALL_FORMATS: u32 = F_POSITIVE | F_NAME | F_NAME_STATUS | F_CHECKDIFF;
 
-/// How lines are compared, mirroring xdiff's `XDF_*` whitespace flags.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Whitespace {
-    Keep,
-    /// `-w` / `--ignore-all-space`: every whitespace byte is ignored.
-    IgnoreAll,
-    /// `-b` / `--ignore-space-change`: runs of whitespace collapse to one space,
-    /// trailing whitespace is ignored.
-    IgnoreChange,
-    /// `--ignore-space-at-eol`: only trailing whitespace is ignored.
-    IgnoreAtEol,
-    /// `--ignore-cr-at-eol`: a single CR before the line terminator is ignored.
-    IgnoreCrAtEol,
-}
+use super::diff::{normalize_line as normalize, Whitespace};
 
 /// How the change list should be rendered.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -386,6 +372,10 @@ struct Opts {
     /// `-a`/`--text` (`o->flags.text`): `builtin_diff()` renders a binary pair as text.
     text: bool,
     line_prefix: Vec<u8>,          // --line-prefix=<s>, emitted before every record
+    /// `--ext-diff` (`o->flags.allow_external`).
+    allow_external: bool,
+    /// Every `--anchored=<text>` (`o->anchors`).
+    anchors: Vec<String>,
     /// `--submodule[=<format>]` (`o->submodule_format`). `Short` is git's default.
     submodule_format: super::diff::SubmoduleFormat,
     anchor: Option<Anchor>,
@@ -509,7 +499,7 @@ struct Opts {
 impl Opts {
     /// `diff_setup_done()`: `-w` and friends force git to look inside contents.
     fn diff_from_contents(&self) -> bool {
-        self.ws != Whitespace::Keep || !self.ignore_lines.is_empty()
+        self.ws != Whitespace::Keep || !self.ignore_lines.is_empty() || (self.allow_external && self.exit_code)
     }
 }
 
@@ -1024,6 +1014,8 @@ fn parse(repo: &gix::Repository, args: &[String]) -> Result<Parsed, Fatal> {
         exit_code: false,
         binary: false,
         line_prefix: Vec::new(),
+        allow_external: false,
+        anchors: Vec::new(),
         submodule_format: super::diff::SubmoduleFormat::Short,
         anchor: None,
         relative: Relative::default(),
@@ -1473,8 +1465,6 @@ const ACCEPTED_NOOP: &[&str] = &[
     "--submodule",
     // Colored *moves* are not detected by this port; the flag is left in the
     // unsupported list below rather than silently accepted.
-    "--ext-diff",
-    "--no-ext-diff",
     "--no-prefix",
     "--default-prefix",
     // `revision.c`'s `--no-notes` turns off a display that is off by default here,
@@ -1504,7 +1494,6 @@ const PICKAXE_KIND_OBJFIND: u8 = 4;
 
 /// Prefixes of valued options in the same category as [`ACCEPTED_NOOP`].
 const ACCEPTED_NOOP_VALUED: &[&str] = &[
-    "--anchored=",
     "--submodule=",
 ];
 
@@ -1517,7 +1506,7 @@ const ACCEPTED_NOOP_VALUED: &[&str] = &[
 /// [`classify_valued`], so each callback has exactly one implementation. The
 /// colour/word-diff members of the same family live in
 /// [`diff_color::needs_separate_value`], which predates this list.
-const GLUED_WHEN_SEPARATED: &[&str] = &["--diff-algorithm", "--find-object"];
+const GLUED_WHEN_SEPARATED: &[&str] = &["--anchored", "--diff-algorithm", "--find-object"];
 
 /// The same for the short spellings, whose value is glued on without an `=`.
 ///
@@ -1630,6 +1619,8 @@ fn classify(
         // `diff_opt_textconv()` (diff.c:5338-5348). Only `builtin_diff()` reads the
         // flag: `builtin_diffstat()`, `builtin_checkdiff()` and `diffcore_pickaxe()`
         // fill their buffers with `fill_mmfile()`, never `fill_textconv()`.
+        "--ext-diff" => opts.allow_external = true,
+        "--no-ext-diff" => opts.allow_external = false,
         "--textconv" => opts.allow_textconv = true,
         "--no-textconv" => opts.allow_textconv = false,
         "-D" | "--irreversible-delete" => opts.irreversible_delete = true,
@@ -1650,10 +1641,10 @@ fn classify(
         // The grep dialect flags beside it (revision.c:2686-2696) only choose
         // `grep_filter.pattern_type_option`, which a diff never reads.
         "-E" | "--extended-regexp" | "-F" | "--fixed-strings" | "-P" | "--perl-regexp" | "--basic-regexp" => {}
-        "-w" | "--ignore-all-space" => opts.ws = Whitespace::IgnoreAll,
-        "-b" | "--ignore-space-change" => opts.ws = Whitespace::IgnoreChange,
-        "--ignore-space-at-eol" => opts.ws = Whitespace::IgnoreAtEol,
-        "--ignore-cr-at-eol" => opts.ws = Whitespace::IgnoreCrAtEol,
+        "-w" | "--ignore-all-space" => opts.ws = opts.ws.with(Whitespace::IgnoreAll),
+        "-b" | "--ignore-space-change" => opts.ws = opts.ws.with(Whitespace::IgnoreChange),
+        "--ignore-space-at-eol" => opts.ws = opts.ws.with(Whitespace::IgnoreAtEol),
+        "--ignore-cr-at-eol" => opts.ws = opts.ws.with(Whitespace::IgnoreCrAtEol),
         "--ignore-blank-lines" => opts.ignore_blank_lines = true,
         // `diff_opt_find_renames()`/`diff_opt_find_copies()`/`diff_opt_break_rewrites()`
         // (diff.c:5470-5545) with no value: the default score. A second `-C` is
@@ -1719,7 +1710,11 @@ fn classify(
         // `--diff-algorithm=` writes, so the last algorithm flag on the line wins.
         "--minimal" => opts.algorithm = Some(Algorithm::MyersMinimal),
         "--histogram" => opts.algorithm = Some(Algorithm::Histogram),
-        "--patience" => opts.algorithm = Some(Algorithm::Patience),
+        "--patience" => {
+            opts.algorithm = Some(Algorithm::Patience);
+            // `diff_opt_patience()` frees every anchor named before it (diff.c:5845-5853).
+            opts.anchors.clear();
+        }
         // `XDL_EMIT_FUNCCONTEXT` (diff.c:4039-4040).
         "-W" | "--function-context" => opts.func_context = true,
         "--no-function-context" => opts.func_context = false,
@@ -2035,6 +2030,12 @@ fn classify_valued(repo: &gix::Repository, s: &str, opts: &mut Opts) -> Result<F
     // default/none, deciding which sides get whitespace-error markup.
     if let Some(v) = s.strip_prefix("--ws-error-highlight=") {
         opts.ws_error_highlight = parse_ws_error_highlight_opt(v)?;
+        return Ok(Flag::Handled);
+    }
+    // `diff_opt_anchored()` (diff.c:5544-5556).
+    if let Some(v) = s.strip_prefix("--anchored=") {
+        opts.algorithm = Some(Algorithm::Patience);
+        opts.anchors.push(v.to_owned());
         return Ok(Flag::Handled);
     }
     // `--submodule[=<format>]` (`diff_opt_submodule()`, diff.c:6269): a bare flag is
@@ -2397,6 +2398,44 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
     // `diff_flush()`: with diff_from_contents each pair is run through the patch
     // machinery quietly first; pairs that produce nothing are not listed at all,
     // and the ones that survive carry the destination id it hashed.
+    // `run_diff()`'s `external_diff()` and the drivers it defers to. `diff-files` loads
+    // `git_diff_basic_config()`, so only the environment names a program here.
+    let ext_drivers = opts
+        .allow_external
+        .then(|| super::cat_file::Textconv::new(repo).map(std::cell::RefCell::new))
+        .transpose()?;
+    let ext = match &ext_drivers {
+        Some(drivers) => {
+            let ctx = super::diff::ext_context(drivers, super::diff_pairs::external_diff_env().map_err(crate::fatal::die)?);
+            // `run_diff_files()` read the index, so `reuse_worktree_file()` may borrow.
+            ctx.index_read.set(true);
+            Some(ctx)
+        }
+        None => None,
+    };
+    let ext_naming = super::diff_pairs::IndexNaming {
+        base_abbrev: crate::abbrev::configured_abbrev(repo, repo.object_hash().len_in_hex()),
+        full_index: opts.full_index,
+        abbrev_explicit: opts.abbrev.flatten(),
+    };
+    let total = deltas.len();
+    // `diff_flush_patch_quietly()` runs for these formats alone (diff.c:7180-7192, :7243-7252).
+    let probes = opts.fmt & (F_RAW | F_NAME | F_NAME_STATUS | F_CHECKDIFF | F_NO_OUTPUT) != 0;
+    if let Some(ctx) = ext.as_ref().filter(|_| opts.diff_from_contents()) {
+        for (d, an) in deltas.iter().zip(analyses.iter_mut()).filter(|(d, _)| !d.unmerged) {
+            let pgm = super::diff_pairs::external_for_path(repo, ctx.drivers, d.src_disk().as_bstr(), ctx.env.as_ref())
+                .map_err(crate::fatal::die)?;
+            let Some(pgm) = pgm else { continue };
+            an.changed = match probes {
+                true => {
+                    super::diff_pairs::run_external_diff(&pgm, repo, ctx, &ext_pair(d, an), &ext_naming, total, false)
+                        .map_err(crate::fatal::die)?
+                        .found_changes
+                }
+                false => true,
+            };
+        }
+    }
     if opts.diff_from_contents() {
         let keep: Vec<bool> = analyses.iter().map(|a| a.changed).collect();
         retain_by(&mut deltas, &mut analyses, &keep);
@@ -2406,10 +2445,13 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
             }
             // Only the side git had left unset gets filled: under `-R` that is
             // the source column, otherwise the destination column.
+            // `oid_valid` stays clear: the id names bytes only the worktree has.
             if d.old_valid() {
+                d.hashed[0] |= d.src_id.is_null();
                 d.src_id = an.src_id;
             }
             if d.new_valid() {
+                d.hashed[1] |= d.dst_id.is_null();
                 d.dst_id = an.dst_id;
             }
         }
@@ -2615,7 +2657,12 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
                 .allow_textconv
                 .then(|| drv.as_ref().and_then(|x| x.settings.textconv.as_deref()))
                 .flatten();
-            splits.push(match (split_type_change(d), cache.as_mut()) {
+            // A program from the environment takes the pair whole (diff.c:5031).
+            let halves = match ext.as_ref().is_some_and(|ctx| ctx.env.is_some()) {
+                true => None,
+                false => split_type_change(d),
+            };
+            splits.push(match (halves, cache.as_mut()) {
                 (Some((del, add)), Some(cache)) => {
                     let del_an = analyze(
                         cache,
@@ -2647,12 +2694,44 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
             });
         }
         let mut word_res = std::collections::HashMap::new();
+        let mut ext_found = false;
         for ((d, an), split) in deltas.iter().zip(&analyses).zip(&splits) {
             let steps: Vec<(&Delta, &Analysis)> = match split {
                 Some((del, del_an, add, add_an)) => vec![(del, del_an), (add, add_an)],
                 None => vec![(d, an)],
             };
             for (d, an) in steps {
+                if let Some(ctx) = &ext {
+                    let pgm = super::diff_pairs::external_for_path(repo, ctx.drivers, d.src_disk().as_bstr(), ctx.env.as_ref())
+                        .map_err(crate::fatal::die)?;
+                    if let Some(pgm) = pgm {
+                        let at = rest.len();
+                        rest.extend_from_slice(&diff_color::colorize_patch_ex(
+                            &plain,
+                            &colors,
+                            &paint_opts,
+                            &files,
+                            diff_color::FilePaint::new(ws_rule),
+                            &extra,
+                        ));
+                        plain.clear();
+                        files.clear();
+                        let run = match d.unmerged {
+                            true => super::diff_pairs::run_external_unmerged(&pgm, repo, ctx, &d.path, total),
+                            false => super::diff_pairs::run_external_diff(&pgm, repo, ctx, &ext_pair(d, an), &ext_naming, total, true)
+                                .map_err(crate::fatal::die)?,
+                        };
+                        rest.extend_from_slice(&run.stdout);
+                        painted.push((at, rest.len()));
+                        ext_found |= run.found_changes;
+                        if let Some(msg) = run.died {
+                            ws_died = Some(msg);
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                ext_found |= an.changed;
                 // `builtin_diff()`'s submodule branches (diff.c:3870), which sit
                 // downstream of `run_diff()`'s type-change split so each half is
                 // tested on its own. Under the default `short` format a gitlink pair
@@ -2681,15 +2760,20 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
                     files.clear();
                     // `p->two->oid` for a worktree gitlink is the commit the
                     // submodule has checked out; `dst_id` was nulled once it moved.
-                    let two = d.new_commit.unwrap_or(d.dst_id);
+                    // Under `-R` the worktree side is `p->one`, dirtiness included
+                    // (diff.c:7633-7640).
+                    let (one, two, dirty) = match d.src_id.is_null() || d.hashed[0] {
+                        true => (d.new_commit.unwrap_or(d.src_id), d.dst_id, 0),
+                        false => (d.src_id, d.new_commit.unwrap_or(d.dst_id), if opts.reverse { 0 } else { d.dirty_submodule }),
+                    };
                     if opts.submodule_format == super::diff::SubmoduleFormat::Log {
                         super::diff_pairs::show_submodule_diff_summary(
                             &mut rest,
                             &repo,
                             &d.path,
-                            &d.src_id,
+                            &one,
                             &two,
-                            d.dirty_submodule,
+                            dirty,
                             patch_abbrev,
                             &colors,
                         );
@@ -2698,9 +2782,9 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
                             &mut rest,
                             &repo,
                             &d.path,
-                            &d.src_id,
+                            &one,
                             &two,
-                            d.dirty_submodule,
+                            dirty,
                             patch_abbrev,
                             &colors,
                             opts.src_prefix.as_bytes(),
@@ -2764,6 +2848,9 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
             if ws_died.is_some() {
                 break;
             }
+        }
+        if ext.is_some() && opts.diff_from_contents() && !probes && !ext_found {
+            analyses.iter_mut().for_each(|a| a.changed = false);
         }
         // Under `--color-moved` the patch is held in `o->emitted_symbols` until the
         // last pair (diff.c:7088-7120), so a `die()` on the way leaves none of it.
@@ -2845,6 +2932,27 @@ fn run(repo: &gix::Repository, opts: Opts, paths: Vec<BString>) -> Result<ExitCo
         code |= 2;
     }
     Ok(ExitCode::from(code))
+}
+
+/// The pair as `run_external_diff()` takes it, after `diff_fill_oid_info()`.
+fn ext_pair(d: &Delta, an: &Analysis) -> super::diff_pairs::ExtPair {
+    let worktree = |id: &ObjectId, i: usize| id.is_null() || d.hashed[i];
+    let dirty = d.dirty_submodule != 0;
+    let source_is_worktree = d.old_valid() && worktree(&d.src_id, 0);
+    super::diff_pairs::ExtPair {
+        old_path: d.src_disk().clone(),
+        new_path: d.disk.clone(),
+        old_id: an.src_id,
+        new_id: an.dst_id,
+        old_mode: d.src_mode,
+        new_mode: d.dst_mode,
+        old_oid_valid: !worktree(&d.src_id, 0),
+        new_oid_valid: !worktree(&d.dst_id, 1),
+        kind: d.status,
+        score: super::diffcore_rename::similarity_index(d.score),
+        dirty: [dirty && source_is_worktree, dirty && !source_is_worktree],
+        shown: Some([d.src_path().clone(), d.path.clone()]),
+    }
 }
 
 /// The pair's side `diff_fill_oid_info()` (diff.c:4969-4985) would hash and cannot:
@@ -4443,6 +4551,10 @@ fn internal_diff(
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
     input.update_before(before.iter().map(|l| normalize(l, opts.ws)));
     input.update_after(after.iter().map(|l| normalize(l, opts.ws)));
+    // `xdi_diff()` (xdiff-interface.c:141-142) trims a diff without context.
+    if opts.ctx == 0 && !opts.func_context {
+        input.trim_common_tail(old_data, new_data);
+    }
 
     // The algorithm is whatever the command line asked for, defaulting to
     // Myers — gix's `algorithm` here is the repository's `diff.algorithm`,
@@ -4554,7 +4666,7 @@ fn is_blank_record(line: &[u8], ws: Whitespace) -> bool {
     if ws == Whitespace::Keep {
         return line.len() <= 1;
     }
-    line.iter().all(u8::is_ascii_whitespace)
+    line.iter().all(|b| super::remote_fd::is_git_space(*b))
 }
 
 /// Split `data` into lines the way `imara_diff::sources::byte_lines` does: the
@@ -4569,42 +4681,6 @@ fn byte_lines(data: &[u8]) -> Vec<&[u8]> {
         rest = tail;
     }
     out
-}
-
-/// The form of a line used for *comparison* only; the original bytes are always
-/// what gets printed.
-fn normalize(line: &[u8], ws: Whitespace) -> Vec<u8> {
-    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r' | b'\n');
-    match ws {
-        Whitespace::Keep => line.to_vec(),
-        Whitespace::IgnoreAll => line.iter().copied().filter(|b| !is_space(*b)).collect(),
-        Whitespace::IgnoreAtEol => {
-            let end = line.iter().rposition(|b| !is_space(*b)).map_or(0, |i| i + 1);
-            line[..end].to_vec()
-        }
-        Whitespace::IgnoreCrAtEol => {
-            let body = strip_terminator(line);
-            let end = body.len() - usize::from(body.last() == Some(&b'\r'));
-            body[..end].to_vec()
-        }
-        Whitespace::IgnoreChange => {
-            let end = line.iter().rposition(|b| !is_space(*b)).map_or(0, |i| i + 1);
-            let mut out = Vec::with_capacity(end);
-            let mut in_space = false;
-            for &b in &line[..end] {
-                if is_space(b) {
-                    in_space = true;
-                    continue;
-                }
-                if in_space {
-                    out.push(b' ');
-                    in_space = false;
-                }
-                out.push(b);
-            }
-            out
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5648,494 +5724,15 @@ fn emit_file_line(out: &mut Vec<u8>, lead: &[u8], label: &[u8]) {
 // ---------------------------------------------------------------------------
 // combined diff (combine-diff.c)
 //
-// A faithful port of `combine_diff()`, `make_hunks()`/`give_context()`,
-// `dump_sline()` and `show_combined_header()`/`show_raw_diff()`. It is driven only
+// The header and raw halves; the hunks are `diff.rs`'s. It is driven only
 // for an unmerged path that kept both stage #2 and stage #3, which is the sole way
 // `git diff-files` reaches `show_combined_diff()`.
 // ---------------------------------------------------------------------------
-
-/// `struct lline`: a line lost from one or more parents relative to the result.
-#[derive(Clone, Default)]
-struct Lline {
-    line: Vec<u8>,
-    /// Bit `p` on = parent `p` had this line.
-    parent_map: u64,
-}
-
-/// `struct sline`: one line surviving in the merge result, plus the lines lost
-/// from the parents that hang in front of it.
-#[derive(Default)]
-struct Sline {
-    /// Accumulated, coalesced lost lines (across parents processed so far).
-    lost: Vec<Lline>,
-    /// Lost lines from the parent currently being diffed, before coalescing.
-    plost: Vec<Lline>,
-    /// Offset and length of this line's bytes inside the result buffer; `len`
-    /// excludes the trailing newline, exactly like `sline[lno].len` in git.
-    bol: usize,
-    len: usize,
-    /// Bit `p` on = parent `p` differs here (a `+` for that column). Bit
-    /// `num_parent` is the "interesting" mark; bit `num_parent+1` is `no_pre_delete`.
-    flag: u64,
-    /// First line number in each parent, per `combine_diff()`'s accounting.
-    p_lno: Vec<u64>,
-}
-
-/// `append_lost()`: strip a trailing newline and record the line as lost from the
-/// parent named by `mask`.
-fn append_lost(sline: &mut Sline, line: &[u8], mask: u64) {
-    let line = if line.last() == Some(&b'\n') {
-        &line[..line.len() - 1]
-    } else {
-        line
-    };
-    sline.plost.push(Lline {
-        line: line.to_vec(),
-        parent_map: mask,
-    });
-}
 
 /// `buffer_is_binary()`: a NUL byte within the first 8000 bytes.
 fn buffer_is_binary(buf: &[u8]) -> bool {
     let n = buf.len().min(8000);
     buf[..n].contains(&0)
-}
-
-/// `combine_diff()` for one parent: diff its blob against the result with zero
-/// context, recording `+` marks on result lines and `-` (lost) lines, then assign
-/// the per-parent line numbers.
-fn combine_diff_parent(
-    parent: &[u8],
-    result: &[u8],
-    sline: &mut [Sline],
-    cnt: usize,
-    n: usize,
-    ws: Whitespace,
-    indent_heuristic: bool,
-) {
-    let before = byte_lines(parent);
-    let after = byte_lines(result);
-    let mut input: InternedInput<Vec<u8>> = InternedInput::default();
-    input.update_before(before.iter().map(|l| normalize(l, ws)));
-    input.update_after(after.iter().map(|l| normalize(l, ws)));
-    // git's combined diff runs xdiff with `xpp.flags = opt->xdl_opts`; Myers is
-    // git's default algorithm. `xdl_change_compact()` measures the original records.
-    let diff = super::diff_pairs::compute_compacted(
-        Algorithm::Myers,
-        &input,
-        &before,
-        &after,
-        indent_heuristic,
-    );
-    let nmask = 1u64 << n;
-
-    // With zero context every hunk is one raw change group. git hangs all of a
-    // hunk's `-` lines on `sline[nb]` where `nb` is the result line the additions
-    // begin at (`after.start`), and marks each `+` line's result position.
-    for hunk in diff.hunks() {
-        let bucket = hunk.after.start as usize;
-        for bi in hunk.before.clone() {
-            append_lost(&mut sline[bucket], before[bi as usize], nmask);
-        }
-        for aj in hunk.after.clone() {
-            sline[aj as usize].flag |= nmask;
-        }
-    }
-
-    // Assign this parent's line numbers, coalescing its lost lines into the
-    // accumulated set as it goes.
-    let mut p_lno = 1u64;
-    for (lno, s) in sline.iter_mut().enumerate().take(cnt + 1) {
-        s.p_lno[n] = p_lno;
-        if !s.plost.is_empty() {
-            let plost = std::mem::take(&mut s.plost);
-            let base = std::mem::take(&mut s.lost);
-            s.lost = coalesce_lines(base, plost, n, ws);
-        }
-        for ll in &s.lost {
-            if ll.parent_map & nmask != 0 {
-                p_lno += 1;
-            }
-        }
-        if lno < cnt && s.flag & nmask == 0 {
-            p_lno += 1;
-        }
-    }
-    sline[cnt + 1].p_lno[n] = p_lno;
-}
-
-/// `reuse_combine_diff()`: parent `i` equals parent `j`, so copy `j`'s marks.
-fn reuse_combine_diff(sline: &mut [Sline], cnt: usize, i: usize, j: usize) {
-    let imask = 1u64 << i;
-    let jmask = 1u64 << j;
-    for s in sline.iter_mut().take(cnt + 1) {
-        s.p_lno[i] = s.p_lno[j];
-        for ll in &mut s.lost {
-            if ll.parent_map & jmask != 0 {
-                ll.parent_map |= imask;
-            }
-        }
-        if s.flag & jmask != 0 {
-            s.flag |= imask;
-        }
-    }
-    sline[cnt + 1].p_lno[i] = sline[cnt + 1].p_lno[j];
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Coalesce {
-    Match,
-    Base,
-    New,
-}
-
-/// `coalesce_lines()`: merge a parent's lost lines into the accumulated set by
-/// LCS, so a line lost from several parents is shown once with all their columns.
-fn coalesce_lines(base: Vec<Lline>, newlines: Vec<Lline>, parent: usize, ws: Whitespace) -> Vec<Lline> {
-    if newlines.is_empty() {
-        return base;
-    }
-    if base.is_empty() {
-        return newlines;
-    }
-    let m = base.len();
-    let k = newlines.len();
-    let mut lcs = vec![vec![0i32; k + 1]; m + 1];
-    let mut dir = vec![vec![Coalesce::Base; k + 1]; m + 1];
-    for cell in dir[0][1..=k].iter_mut() {
-        *cell = Coalesce::New;
-    }
-    for i in 1..=m {
-        for j in 1..=k {
-            if lines_equal(&base[i - 1].line, &newlines[j - 1].line, ws) {
-                lcs[i][j] = lcs[i - 1][j - 1] + 1;
-                dir[i][j] = Coalesce::Match;
-            } else if lcs[i][j - 1] >= lcs[i - 1][j] {
-                lcs[i][j] = lcs[i][j - 1];
-                dir[i][j] = Coalesce::New;
-            } else {
-                lcs[i][j] = lcs[i - 1][j];
-                dir[i][j] = Coalesce::Base;
-            }
-        }
-    }
-    let mut out: Vec<Lline> = Vec::with_capacity(m + k);
-    let (mut i, mut j) = (m, k);
-    while i != 0 || j != 0 {
-        match dir[i][j] {
-            Coalesce::Match => {
-                let mut l = base[i - 1].clone();
-                l.parent_map |= 1u64 << parent;
-                out.push(l);
-                i -= 1;
-                j -= 1;
-            }
-            Coalesce::New => {
-                out.push(newlines[j - 1].clone());
-                j -= 1;
-            }
-            Coalesce::Base => {
-                out.push(base[i - 1].clone());
-                i -= 1;
-            }
-        }
-    }
-    out.reverse();
-    out
-}
-
-/// `match_string_spaces()` reduced to what the whitespace flags require here.
-fn lines_equal(a: &[u8], b: &[u8], ws: Whitespace) -> bool {
-    normalize(a, ws) == normalize(b, ws)
-}
-
-/// `interesting()`.
-fn sline_interesting(sl: &Sline, all_mask: u64) -> bool {
-    sl.flag & all_mask != 0 || !sl.lost.is_empty()
-}
-
-/// `adjust_hunk_tail()`.
-fn adjust_hunk_tail(sline: &[Sline], all_mask: u64, hunk_begin: usize, i: usize) -> usize {
-    if hunk_begin < i && sline[i - 1].flag & all_mask == 0 {
-        i - 1
-    } else {
-        i
-    }
-}
-
-/// `find_next()`.
-fn find_next(sline: &[Sline], mark: u64, mut i: usize, cnt: usize, look_for_uninteresting: bool) -> usize {
-    while i <= cnt {
-        let marked = sline[i].flag & mark != 0;
-        if look_for_uninteresting == !marked {
-            return i;
-        }
-        i += 1;
-    }
-    i
-}
-
-/// `give_context()`.
-fn give_context(sline: &mut [Sline], cnt: usize, num_parent: usize, context: usize) -> bool {
-    let all_mask = (1u64 << num_parent) - 1;
-    let mark = 1u64 << num_parent;
-    let no_pre_delete = 2u64 << num_parent;
-
-    let mut i = find_next(sline, mark, 0, cnt, false);
-    if cnt < i {
-        return false;
-    }
-
-    while i <= cnt {
-        let mut j = i.saturating_sub(context);
-        while j < i {
-            if sline[j].flag & mark == 0 {
-                sline[j].flag |= no_pre_delete;
-            }
-            sline[j].flag |= mark;
-            j += 1;
-        }
-
-        loop {
-            // Where does the next uninteresting line start?
-            let mut j = find_next(sline, mark, i, cnt, true);
-            if cnt < j {
-                return true;
-            }
-            let k = find_next(sline, mark, j, cnt, false);
-            j = adjust_hunk_tail(sline, all_mask, i, j);
-
-            if k < j + context {
-                while j < k {
-                    sline[j].flag |= mark;
-                    j += 1;
-                }
-                i = k;
-                continue;
-            }
-
-            i = k;
-            let kk = if j + context < cnt + 1 { j + context } else { cnt + 1 };
-            while j < kk {
-                sline[j].flag |= mark;
-                j += 1;
-            }
-            break;
-        }
-    }
-    true
-}
-
-/// `make_hunks()`: mark interesting lines, thin single-parent hunks under `dense`,
-/// and expand context.
-fn make_hunks(sline: &mut [Sline], cnt: usize, num_parent: usize, dense: bool, context: usize) -> bool {
-    let all_mask = (1u64 << num_parent) - 1;
-    let mark = 1u64 << num_parent;
-
-    for s in sline.iter_mut().take(cnt + 1) {
-        if sline_interesting(s, all_mask) {
-            s.flag |= mark;
-        } else {
-            s.flag &= !mark;
-        }
-    }
-    if !dense {
-        return give_context(sline, cnt, num_parent, context);
-    }
-
-    let mut i = 0usize;
-    while i <= cnt {
-        while i <= cnt && sline[i].flag & mark == 0 {
-            i += 1;
-        }
-        if cnt < i {
-            break;
-        }
-        let hunk_begin = i;
-        let mut j = i + 1;
-        while j <= cnt {
-            if sline[j].flag & mark == 0 {
-                let mut la = adjust_hunk_tail(sline, all_mask, hunk_begin, j);
-                la = if la + context < cnt + 1 { la + context } else { cnt + 1 };
-                let mut contin = false;
-                while la > 0 && j < la {
-                    la -= 1;
-                    if sline[la].flag & mark != 0 {
-                        contin = true;
-                        break;
-                    }
-                }
-                if !contin {
-                    break;
-                }
-                j = la;
-            }
-            j += 1;
-        }
-        let hunk_end = j;
-
-        // Is the hunk really interesting? Only when the set of parents the result
-        // differs from is not the same on every line.
-        let mut same_diff = 0u64;
-        let mut has_interesting = false;
-        let mut jj = i;
-        while jj < hunk_end && !has_interesting {
-            let this_diff = sline[jj].flag & all_mask;
-            if this_diff != 0 {
-                if same_diff == 0 {
-                    same_diff = this_diff;
-                } else if same_diff != this_diff {
-                    has_interesting = true;
-                    break;
-                }
-            }
-            for ll in &sline[jj].lost {
-                if has_interesting {
-                    break;
-                }
-                let this_diff = ll.parent_map;
-                if same_diff == 0 {
-                    same_diff = this_diff;
-                } else if same_diff != this_diff {
-                    has_interesting = true;
-                }
-            }
-            jj += 1;
-        }
-
-        if !has_interesting && same_diff != all_mask {
-            for s in &mut sline[hunk_begin..hunk_end] {
-                s.flag &= !mark;
-            }
-        }
-        i = hunk_end;
-    }
-
-    give_context(sline, cnt, num_parent, context)
-}
-
-/// `show_parent_lno()`: the ` -<l0>,<len>` field for one parent in the hunk header.
-fn show_parent_lno(out: &mut Vec<u8>, sline: &[Sline], l0: usize, l1: usize, n: usize, null_context: u64) {
-    let a = sline[l0].p_lno[n];
-    let b = sline[l1].p_lno[n];
-    out.extend_from_slice(format!(" -{},{}", a, b - a - null_context).as_bytes());
-}
-
-/// The bytes of result line `sl`, without its terminator.
-fn sline_text<'a>(sl: &Sline, result: &'a [u8]) -> &'a [u8] {
-    &result[sl.bol..sl.bol + sl.len]
-}
-
-/// `dump_sline()`: render every combined hunk. `ind_*` carry the
-/// `--output-indicator-*` overrides that the two-way writer also honors.
-#[allow(clippy::too_many_arguments)]
-fn dump_sline(
-    out: &mut Vec<u8>,
-    sline: &[Sline],
-    cnt: usize,
-    num_parent: usize,
-    result: &[u8],
-    result_deleted: bool,
-    context: usize,
-    line_prefix: &[u8],
-) {
-    let mark = 1u64 << num_parent;
-    let no_pre_delete = 2u64 << num_parent;
-    if result_deleted {
-        return;
-    }
-
-    let mut lno = 0usize;
-    loop {
-        let mut hunk_comment: Option<usize> = None;
-        while lno <= cnt && sline[lno].flag & mark == 0 {
-            if super::diff::is_hunk_comment_line(sline_text(&sline[lno], result)) {
-                hunk_comment = Some(lno);
-            }
-            lno += 1;
-        }
-        if cnt < lno {
-            break;
-        }
-        let mut hunk_end = lno + 1;
-        while hunk_end <= cnt {
-            if sline[hunk_end].flag & mark == 0 {
-                break;
-            }
-            hunk_end += 1;
-        }
-        let mut rlines = (hunk_end - lno) as u64;
-        if cnt < hunk_end {
-            rlines -= 1; // pointing at the last delete hunk
-        }
-
-        let mut null_context = 0u64;
-        if context == 0 {
-            for s in &sline[lno..hunk_end] {
-                if s.flag & (mark - 1) == 0 {
-                    null_context += 1;
-                }
-            }
-            rlines -= null_context;
-        }
-
-        out.extend_from_slice(line_prefix);
-        for _ in 0..=num_parent {
-            out.push(b'@');
-        }
-        for i in 0..num_parent {
-            show_parent_lno(out, sline, lno, hunk_end, i, null_context);
-        }
-        out.extend_from_slice(format!(" +{},{} ", lno + 1, rlines).as_bytes());
-        for _ in 0..=num_parent {
-            out.push(b'@');
-        }
-
-        // `printf("%s%s %s%s", c_reset, c_context, c_reset, c_func)` ahead of the
-        // comment (combine-diff.c:825-827); [`super::diff::colorize_combined`] paints it.
-        let comment = hunk_comment.map_or(&[][..], |hc| super::diff::combined_hunk_comment(sline_text(&sline[hc], result)));
-        if !comment.is_empty() {
-            out.push(b' ');
-            out.extend_from_slice(comment);
-        }
-        out.push(b'\n');
-
-        while lno < hunk_end {
-            let sl = &sline[lno];
-            lno += 1;
-            let lost: &[Lline] = if sl.flag & no_pre_delete != 0 {
-                &[]
-            } else {
-                &sl.lost
-            };
-            for ll in lost {
-                out.extend_from_slice(line_prefix);
-                for j in 0..num_parent {
-                    out.push(if ll.parent_map & (1u64 << j) != 0 { b'-' } else { b' ' });
-                }
-                out.extend_from_slice(&ll.line);
-                out.push(b'\n');
-            }
-            if cnt < lno {
-                break;
-            }
-            out.extend_from_slice(line_prefix);
-            if sl.flag & (mark - 1) == 0 {
-                // Present in every parent: a context line only there to hang the
-                // lost lines. Under --unified=0 it must not be printed at all.
-                if context == 0 {
-                    continue;
-                }
-            }
-            let mut p_mask = 1u64;
-            for _ in 0..num_parent {
-                out.push(if p_mask & sl.flag != 0 { b'+' } else { b' ' });
-                p_mask <<= 1;
-            }
-            out.extend_from_slice(&result[sl.bol..sl.bol + sl.len]);
-            out.push(b'\n');
-        }
-    }
 }
 
 /// `repo_find_unique_abbrev()` for a combined header id (combine-diff.c:944-953):
@@ -6274,73 +5871,26 @@ fn render_combined_patch(
         return Ok(());
     }
 
-    // Split the result into lines; `len` excludes the newline, and a final line
-    // without one is still a line, mirroring show_patch_diff()'s sline setup.
-    let mut cnt = result.iter().filter(|&&b| b == b'\n').count();
-    if !result.is_empty() && *result.last().unwrap() != b'\n' {
-        cnt += 1;
-    }
-    let mut sline: Vec<Sline> = (0..cnt + 2)
-        .map(|_| Sline {
-            p_lno: vec![0; NUM_PARENT],
-            ..Sline::default()
-        })
-        .collect();
-    if cnt > 0 {
-        let mut lno = 0usize;
-        for (i, &b) in result.iter().enumerate() {
-            if b == b'\n' {
-                sline[lno].len = i - sline[lno].bol;
-                lno += 1;
-                if lno < cnt {
-                    sline[lno].bol = i + 1;
-                }
-            }
-        }
-        if *result.last().unwrap() != b'\n' {
-            sline[cnt - 1].len = result.len() - sline[cnt - 1].bol;
-        }
-    }
-
-    // `n` indexes both `c.parents` and `parents`, bounds the inner `0..n`, and is
-    // passed by value to the combine helpers — not a plain single-slice index.
-    #[allow(clippy::needless_range_loop)]
-    for n in 0..NUM_PARENT {
-        let mut reused = false;
-        for j in 0..n {
-            if c.parents[n].0 == c.parents[j].0 {
-                reuse_combine_diff(&mut sline, cnt, n, j);
-                reused = true;
-                break;
-            }
-        }
-        if !reused {
-            combine_diff_parent(
-                &parents[n],
-                result,
-                &mut sline,
-                cnt,
-                n,
-                opts.ws,
-                opts.indent_heuristic,
-            );
-        }
-    }
-
-    // working_tree_file is always true for diff-files, so the header and body are
-    // shown regardless of make_hunks()'s verdict.
-    let _ = make_hunks(&mut sline, cnt, NUM_PARENT, opts.dense_combined, opts.ctx as usize);
-    show_combined_header(out, repo, c, result_mode, opts, &opts.line_prefix, true);
-    dump_sline(
-        out,
-        &sline,
-        cnt,
-        NUM_PARENT,
+    let sides: Vec<_> = c.parents.iter().zip(parents).map(|((id, _), bytes)| (*id, bytes.as_slice())).collect();
+    let (sline, cnt) = super::diff::build_combined_sline(
         result,
-        result_deleted,
-        opts.ctx as usize,
-        &opts.line_prefix,
+        &sides,
+        opts.ctx,
+        opts.dense_combined,
+        super::diff::CombinedXdl {
+            ws: opts.ws,
+            algorithm: opts.algorithm.unwrap_or(Algorithm::Myers),
+            indent_heuristic: opts.indent_heuristic,
+            blank_lines: opts.ignore_blank_lines,
+        },
     );
+    // `working_tree_file` is always set here, so the header prints with or without hunks.
+    show_combined_header(out, repo, c, result_mode, opts, &opts.line_prefix, true);
+    if !result_deleted {
+        let mut hunks = Vec::new();
+        super::diff::dump_sline(super::diff::Marks::new(NUM_PARENT), &mut hunks, &sline, cnt, opts.ctx);
+        out.extend_from_slice(&super::diff::apply_line_prefix(hunks, opts.line_prefix.as_ref()));
+    }
     Ok(())
 }
 

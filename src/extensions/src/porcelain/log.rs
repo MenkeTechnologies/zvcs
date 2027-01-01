@@ -9,7 +9,7 @@ use gix::hash::ObjectId;
 use gix::object::tree::diff::ChangeDetached;
 use gix::objs::tree::EntryKind;
 
-use super::filespec::{content_of, count_changed_lines_ws, fill_mmfile_again, filespec_is_binary, is_binary, populate};
+use super::filespec::{content_of, fill_mmfile_again, filespec_is_binary, is_binary, populate};
 use super::diff_color;
 // `--color=<when>` (and `--color`/`--no-color`): whether `%C`/`%d` emit ANSI.
 // One tri-state for the whole port, so the value grammar cannot drift.
@@ -2566,13 +2566,13 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         } else if a == "-z" {
             z = true;
         } else if a == "-w" || a == "--ignore-all-space" {
-            patch_opts.ws = super::diff::Whitespace::IgnoreAll;
+            patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreAll);
         } else if a == "-b" || a == "--ignore-space-change" {
-            patch_opts.ws = super::diff::Whitespace::IgnoreChange;
+            patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreChange);
         } else if a == "--ignore-space-at-eol" {
-            patch_opts.ws = super::diff::Whitespace::IgnoreAtEol;
+            patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreAtEol);
         } else if a == "--ignore-cr-at-eol" {
-            patch_opts.ws = super::diff::Whitespace::IgnoreCrAtEol;
+            patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreCrAtEol);
         } else if a == "--full-index" {
             patch_opts.full_index = true;
         } else if a == "-a" || a == "--text" {
@@ -6416,6 +6416,10 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
         let combined_record = node.parents.len() > 1
             && !remerge
             && matches!(diff_merges, DiffMerges::Combined | DiffMerges::DenseCombined);
+        // combine-diff.c:1495-1497, ahead of this record's header.
+        if combined_record && !patch_opts.ignore_lines.is_empty() {
+            return Err(crate::fatal::die(super::diff::COMBINED_IGNORE_LINES));
+        }
         // `--graph` with `-S`/`-G`: git walked this commit and ran `graph_update()`
         // on it, then `log_tree_commit()` found nothing to print. The row is
         // dropped but the columns still move — the gap is what the `...` skip row
@@ -6743,7 +6747,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                             &commit,
                             diff_parent,
                             false,
-                            super::diff::Whitespace::Keep,
+                            &super::diff::PatchOpts::default(),
                             Some(&probe),
                             Some(m),
                             None,
@@ -6790,8 +6794,8 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                     &repo,
                     &commit,
                     diff_parent,
-                    count_formats || patch_opts.ws != super::diff::Whitespace::Keep,
-                    patch_opts.ws,
+                    count_formats || patch_opts.from_contents(),
+                    &patch_opts,
                     Some(follow_opts.as_ref().unwrap_or(&patch_opts)),
                     pre,
                     Some(warn_slot),
@@ -6801,7 +6805,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                         Some(d) => d,
                         None => diff_drivers.insert(super::cat_file::Textconv::new(&repo)?),
                     };
-                    apply_diff_drivers(&repo, drivers, &mut files, patch_opts.ws)?;
+                    apply_diff_drivers(&repo, drivers, &mut files, &patch_opts)?;
                 }
                 if let Some(m) = followed.as_mut() {
                     files.retain(|f| m.matches(&f.path));
@@ -6882,8 +6886,8 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                             &repo,
                             &commit,
                             Some(*parent),
-                            count_formats || patch_opts.ws != super::diff::Whitespace::Keep,
-                            patch_opts.ws,
+                            count_formats || patch_opts.from_contents(),
+                            &patch_opts,
                             Some(&patch_opts),
                             limit.as_mut(),
                             Some(&mut combined_warn),
@@ -6924,7 +6928,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                 if show_conflict_headers && !remerge_headers.is_empty() {
                     queue_nonempty = true;
                 }
-                if patch_opts.ws != super::diff::Whitespace::Keep {
+                if patch_opts.from_contents() {
                     files.retain(reports_change);
                 }
                 // `o->flags.has_changes`, the `01` bit of `diff_result_code()`.
@@ -6966,7 +6970,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                             DiffMerges::Combined | DiffMerges::DenseCombined
                         ))
                 {
-                    let changed = match patch_opts.ws != super::diff::Whitespace::Keep {
+                    let changed = match patch_opts.from_contents() {
                         true => !files.is_empty(),
                         false => queue_nonempty,
                     };
@@ -13499,7 +13503,7 @@ fn commit_changes_count(
         &commit,
         node.parents.first().copied(),
         false,
-        super::diff::Whitespace::Keep,
+        &super::diff::PatchOpts::default(),
         Some(detect),
         Some(m),
         None,
@@ -14944,7 +14948,7 @@ pub fn warm_caches(repo: &gix::Repository, limit: usize) -> usize {
             // Stores into the tree-diff cache as a side effect (see
             // `collect_changes`), with the counts every `--stat`-style format
             // needs — the expensive half, one blob read per changed file.
-            let _ = collect_changes(repo, &commit, parents.first().copied(), true, super::diff::Whitespace::Keep, None, None, None);
+            let _ = collect_changes(repo, &commit, parents.first().copied(), true, &super::diff::PatchOpts::default(), None, None, None);
         }
         warmed += 1;
     }
@@ -15050,7 +15054,7 @@ pub(super) fn prefetch_diff_pairs(
         &commit,
         parent,
         false,
-        super::diff::Whitespace::Keep,
+        &super::diff::PatchOpts::default(),
         None,
         limit,
         None,
@@ -15117,7 +15121,7 @@ fn collect_changes(
     // `-w`/`-b`/`--ignore-space-at-eol`: the tallies are computed the way the patch
     // would compute them, and the cache is bypassed so a whitespace-insensitive run
     // never stores its counts under the plain key.
-    ws: super::diff::Whitespace,
+    xdl: &super::diff::PatchOpts,
     // `diffcore_rename()`: `None` for `--follow`, which runs its own rename search
     // over the raw change list; otherwise the settings the command was given.
     detect: Option<&super::diff::PatchOpts>,
@@ -15159,7 +15163,7 @@ fn collect_changes(
     // The cached list is the raw one the tree walk produced; rename detection runs on
     // the way out, so `--follow` (which does its own rename search on the raw list) and
     // the reporting formats can share one cache entry.
-    let cacheable = ws == super::diff::Whitespace::Keep;
+    let cacheable = xdl.plain_counts();
     if let Some(text) = cacheable
         .then(|| crate::rcache::treediff_load(&old_key, &new_key, with_counts))
         .flatten()
@@ -15207,7 +15211,7 @@ fn collect_changes(
     let mut out = Vec::with_capacity(changes.len());
     let mut null_read = false;
     for change in &changes {
-        let f = prepare_change(repo, change, with_counts, ws, &mut null_read).map_err(|e| match with_counts && !renames_read {
+        let f = prepare_change(repo, change, with_counts, xdl, &mut null_read).map_err(|e| match with_counts && !renames_read {
             true => super::diff::died_in_flush(e, Vec::new()),
             false => e,
         })?;
@@ -15268,7 +15272,7 @@ fn apply_diff_drivers(
     repo: &gix::Repository,
     drivers: &mut super::cat_file::Textconv<'_>,
     files: &mut [FileChange],
-    ws: super::diff::Whitespace,
+    xdl: &super::diff::PatchOpts,
 ) -> Result<()> {
     let side_content = |side: Option<(u32, ObjectId)>| -> Result<Vec<u8>> {
         match side {
@@ -15304,7 +15308,7 @@ fn apply_diff_drivers(
         (f.added, f.deleted) = if f.is_binary || !may_differ {
             (0, 0)
         } else {
-            count_changed_lines_ws(&old_content, &new_content, ws)?
+            xdl.changed_lines(&old_content, &new_content)?
         };
     }
     Ok(())
@@ -15349,7 +15353,7 @@ fn detect_renames(
     {
         return Ok(super::diffcore_rename::Warnings::default());
     }
-    let ws = opts.ws;
+    let xdl = opts;
     let opts = super::diffcore_rename::Options {
         detect_rename: detect,
         rename_score: opts.rename_score,
@@ -15485,7 +15489,7 @@ fn detect_renames(
             f.is_binary = is_binary(&old_content) || is_binary(&new_content);
             if !f.is_binary && source.oid != dest.oid {
                 let (added, deleted) =
-                    count_changed_lines_ws(&old_content, &new_content, ws)?;
+                    xdl.changed_lines(&old_content, &new_content)?;
                 f.added = added;
                 f.deleted = deleted;
             }
@@ -15613,7 +15617,7 @@ fn follow_source(
         commit,
         Some(parent),
         false,
-        super::diff::Whitespace::Keep,
+        &super::diff::PatchOpts::default(),
         Some(&opts),
         None,
         None,
@@ -15650,7 +15654,7 @@ pub(crate) fn changes_match(
     parent: Option<ObjectId>,
     specs: &mut PathspecMatcher,
 ) -> Result<bool> {
-    let files = collect_changes(repo, commit, parent, false, super::diff::Whitespace::Keep, None, None, None)?;
+    let files = collect_changes(repo, commit, parent, false, &super::diff::PatchOpts::default(), None, None, None)?;
     Ok(files.iter().any(|f| specs.matches(&f.path)))
 }
 
@@ -16171,7 +16175,7 @@ fn prepare_change(
     repo: &gix::Repository,
     change: &ChangeDetached,
     with_counts: bool,
-    ws: super::diff::Whitespace,
+    xdl: &super::diff::PatchOpts,
     null_read: &mut bool,
 ) -> Result<Option<FileChange>> {
     let (path, status, old, new) = match change {
@@ -16267,7 +16271,7 @@ fn prepare_change(
         if !f.is_binary && !mode_only {
             let null_sides = [old.filter(|_| old_null), new.filter(|_| new_null)];
             fill_mmfile_again(repo, null_sides.into_iter().flatten().map(|(id, _)| id))?;
-            let (added, deleted) = count_changed_lines_ws(&old_content, &new_content, ws)?;
+            let (added, deleted) = xdl.changed_lines(&old_content, &new_content)?;
             f.added = added;
             f.deleted = deleted;
         }

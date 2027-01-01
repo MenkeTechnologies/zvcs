@@ -82,6 +82,35 @@ impl<T> InternedInput<T> {
         self.after.clear();
         self.interner.clear();
     }
+
+    /// `xdi_diff()`'s `trim_common_tail()` (`xdiff-interface.c:112-150`) for line tokens:
+    /// drop the lines of the common end of `before` and `after`, the original bytes of the
+    /// two sides, from both token lists.
+    ///
+    /// Git does this for every diff without context lines or function context. The end
+    /// goes in whole 1024-byte blocks, and the line the last block starts in stays. A
+    /// change next to that boundary can therefore not slide past it, which places it
+    /// differently from the untrimmed diff.
+    pub fn trim_common_tail(&mut self, before: &[u8], after: &[u8]) {
+        const BLOCK: usize = 1024;
+        let smaller = before.len().min(after.len());
+        let mut trimmed = 0;
+        while BLOCK + trimmed <= smaller
+            && before[before.len() - trimmed - BLOCK..before.len() - trimmed]
+                == after[after.len() - trimmed - BLOCK..after.len() - trimmed]
+        {
+            trimmed += BLOCK;
+        }
+        let tail = &before[before.len() - trimmed..];
+        let recovered = tail.iter().position(|b| *b == b'\n').map_or(trimmed, |at| at + 1);
+        let dropped = &tail[recovered..];
+        if dropped.is_empty() {
+            return;
+        }
+        let lines = dropped.iter().filter(|b| **b == b'\n').count() + usize::from(!dropped.ends_with(b"\n"));
+        self.before.truncate(self.before.len() - lines);
+        self.after.truncate(self.after.len() - lines);
+    }
 }
 
 impl<T: Eq + Hash> InternedInput<T> {

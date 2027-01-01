@@ -151,9 +151,6 @@
 //!
 //! * `-v`, `--pretty`/`--format` — these need commit-message formatting, which belongs
 //!   to the `log`/`show` machinery, not the tree diff.
-//! * `--anchored=<text>` — git runs an anchored patience diff (`xpp->anchors`); the
-//!   vendored `gix-imara-diff` has the patience algorithm but no way to pass anchors
-//!   in, so the flag is recorded and refused rather than silently dropped.
 //! * `--relative`.
 //! * `--full-index`, `--no-prefix`, `--default-prefix`, `--src-prefix=`/`--dst-prefix=`
 //!   and `--combined-all-paths` *under a combined patch*: `show_combined_header()`
@@ -609,6 +606,7 @@ fn run(args: &[String], warn_rename_limit: bool) -> Result<ExitCode> {
         if !seen_end_of_options
             && (a == "--ws-error-highlight"
             || a == "--diff-algorithm"
+            || a == "--anchored"
             || SHORT_GLUED_WHEN_SEPARATED.contains(&a)
             || super::diff_color::needs_separate_value(a))
         {
@@ -619,7 +617,7 @@ fn run(args: &[String], warn_rename_limit: bool) -> Result<ExitCode> {
             if let Some(code) = validate_render_value(a, v) {
                 return Ok(code);
             }
-            if a == "--diff-algorithm" {
+            if a == "--diff-algorithm" || a == "--anchored" {
                 diff_args.push(format!("{a}={v}"));
             } else if SHORT_GLUED_WHEN_SEPARATED.contains(&a) {
                 diff_args.push(format!("{a}{v}"));
@@ -2083,6 +2081,7 @@ fn is_ignorable(a: &str) -> bool {
         "--src-prefix=",
         "--dst-prefix=",
         "--diff-algorithm=",
+        "--anchored=",
         "--inter-hunk-context=",
         "--output-indicator-new=",
         "--output-indicator-old=",
@@ -2156,9 +2155,6 @@ fn is_known_unsupported(a: &str) -> bool {
         "--full-diff",
         "--max-depth",
         "--max-count",
-        // `--anchored=<text>` needs the anchored variant of the patience algorithm,
-        // which is not ported anywhere in this tree.
-        "--anchored",
     ];
     const PREFIX: &[&str] = &[
         "--stat=",
@@ -2172,7 +2168,6 @@ fn is_known_unsupported(a: &str) -> bool {
         "--ignore-submodules=",
         "--ignore-matching-lines=",
         "--line-prefix=",
-        "--anchored=",
         "--pretty=",
         "--format=",
         "--diff-merges=",
@@ -2785,7 +2780,7 @@ fn combined_commit(
             &colors,
             &super::diff::CombinedHeaderOpts {
                 scan,
-                ..combined_header_opts(&opts.diff_args, opts.combined_all_paths)
+                ..combined_header_opts(repo, &opts.diff_args, opts.combined_all_paths)
             },
         )?;
         if needsep {
@@ -2807,10 +2802,33 @@ fn combined_commit(
 /// `--default-prefix` puts `a/`/`b/` back, and `--src-prefix=`/`--dst-prefix=`
 /// replace one each — with the last spelling on the line winning, which is how
 /// `diff_opt_parse()` assigns `opt->a_prefix`/`opt->b_prefix`.
-fn combined_header_opts(diff_args: &[String], all_paths: bool) -> super::diff::CombinedHeaderOpts {
+fn combined_header_opts(
+    repo: &gix::Repository,
+    diff_args: &[String],
+    all_paths: bool,
+) -> super::diff::CombinedHeaderOpts {
+    use super::diff::Whitespace;
     let mut hdr = super::diff::CombinedHeaderOpts { all_paths, ..Default::default() };
-    for a in diff_args {
+    hdr.xdl.indent_heuristic = super::diff_pairs::indent_heuristic_default(repo);
+    for (i, a) in diff_args.iter().enumerate() {
         match a.as_str() {
+            "-w" | "--ignore-all-space" => hdr.xdl.ws = hdr.xdl.ws.with(Whitespace::IgnoreAll),
+            "-b" | "--ignore-space-change" => hdr.xdl.ws = hdr.xdl.ws.with(Whitespace::IgnoreChange),
+            "--ignore-space-at-eol" => hdr.xdl.ws = hdr.xdl.ws.with(Whitespace::IgnoreAtEol),
+            "--ignore-cr-at-eol" => hdr.xdl.ws = hdr.xdl.ws.with(Whitespace::IgnoreCrAtEol),
+            "--ignore-blank-lines" => hdr.xdl.blank_lines = true,
+            "--indent-heuristic" => hdr.xdl.indent_heuristic = true,
+            "--no-indent-heuristic" => hdr.xdl.indent_heuristic = false,
+            "--minimal" => hdr.xdl.algorithm = Algorithm::MyersMinimal,
+            "--patience" => hdr.xdl.algorithm = Algorithm::Patience,
+            "--histogram" => hdr.xdl.algorithm = Algorithm::Histogram,
+            s if s == "--anchored" || s.starts_with("--anchored=") => hdr.xdl.algorithm = Algorithm::Patience,
+            s if s == "--diff-algorithm" || s.starts_with("--diff-algorithm=") => {
+                let value = s.strip_prefix("--diff-algorithm=").or_else(|| diff_args.get(i + 1).map(String::as_str));
+                if let Some(a) = value.and_then(super::diff_optval::parse_algorithm_value) {
+                    hdr.xdl.algorithm = a;
+                }
+            }
             "--textconv" => hdr.textconv = true,
             "--no-textconv" => hdr.textconv = false,
             "--full-index" => hdr.full_index = true,

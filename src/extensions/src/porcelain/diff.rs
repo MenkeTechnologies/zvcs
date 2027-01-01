@@ -1019,6 +1019,8 @@ fn ext_pair(
             b'C' | b'R' | b'M' => diffcore_rename::similarity_index(delta.score),
             _ => 0,
         },
+        dirty: [false, delta.dirty_submodule != 0],
+        shown: None,
     }
 }
 
@@ -2404,9 +2406,9 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             // `--patch-with-raw` / `--patch-with-stat` request two formats at once.
             "--patch-with-raw" => fmt |= F_PATCH | F_RAW,
             "--patch-with-stat" => fmt |= F_PATCH | F_DIFFSTAT,
-            "-w" | "--ignore-all-space" => ws = Whitespace::IgnoreAll,
-            "-b" | "--ignore-space-change" => ws = Whitespace::IgnoreChange,
-            "--ignore-space-at-eol" => ws = Whitespace::IgnoreAtEol,
+            "-w" | "--ignore-all-space" => ws = ws.with(Whitespace::IgnoreAll),
+            "-b" | "--ignore-space-change" => ws = ws.with(Whitespace::IgnoreChange),
+            "--ignore-space-at-eol" => ws = ws.with(Whitespace::IgnoreAtEol),
             "-R" => reverse = true,
             "-z" => z = true,
             // `OPT_BOOL` (diff.c:6256): the negation exists and the last spelling
@@ -2533,7 +2535,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             // `revision.c`'s `--no-notes` turns off a display that is off by
             // default here, so it cannot change any output this command produces.
             "--no-notes" => {}
-            "--ignore-cr-at-eol" => ws = Whitespace::IgnoreCrAtEol,
+            "--ignore-cr-at-eol" => ws = ws.with(Whitespace::IgnoreCrAtEol),
             // `cmd_diff()` (builtin/diff.c) raises `flags.allow_textconv` before
             // parsing, so `--textconv` only restores git's default for this command.
             "--textconv" => allow_textconv = true,
@@ -5032,6 +5034,16 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // lines it prints.
     let mut out = apply_line_prefix_except(out, &line_prefix, &ext_spans);
 
+    // combine-diff.c:1495-1497: `diff_tree_combined()` refuses before it prints anything.
+    if combined && !ignore.lines.is_empty() {
+        return Err(crate::fatal::die(COMBINED_IGNORE_LINES));
+    }
+    let combined_xdl = CombinedXdl {
+        ws,
+        algorithm: algorithm.unwrap_or(gix::diff::blob::Algorithm::Myers),
+        indent_heuristic,
+        blank_lines: ignore.blank_lines,
+    };
     // `show_combined_diff()` printed each combined path while the tree walk was
     // still running (combine-diff.c:1284-1296), so all of them come ahead of
     // whatever `diff_flush()` makes of the queue — raw/name records for those
@@ -5061,6 +5073,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
                 &colors,
                 combined_all_paths,
                 true,
+                combined_xdl,
             )?;
             // `convert_to_git()` died inside the walk: the combined sections ahead of
             // that path were already printed, and the queue is never flushed.
@@ -5090,7 +5103,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // output format with `DIFF_FORMAT_NO_OUTPUT` (diff.c) — the combined half has
     // nothing to print either.
     if combined && !quiet {
-        emit_combined(&mut out, &repo, &combined_req, &paths, ctx, &r, &mut separator, &line_prefix, &colors, allow_textconv)?;
+        emit_combined(&mut out, &repo, &combined_req, &paths, ctx, &r, &mut separator, &line_prefix, &colors, allow_textconv, combined_xdl)?;
     }
 
     lookups.replace(flush_order);
@@ -7246,6 +7259,8 @@ pub(crate) struct PatchOpts {
     /// down, so `GIT_EXTERNAL_DIFF`, `diff.external` and a driver's
     /// `diff.<name>.command` are inert until `--ext-diff` raises it.
     pub allow_external: bool,
+    /// `o->diff_path_counter`, which counts external programs across every commit shown.
+    pub ext_path_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// `--no-prefix`/`--src-prefix=`/`--dst-prefix=`.
     pub src_prefix: Vec<u8>,
     pub dst_prefix: Vec<u8>,
@@ -7345,6 +7360,7 @@ impl Default for PatchOpts {
             func_context: false,
             allow_textconv: true,
             allow_external: false,
+            ext_path_counter: Default::default(),
             src_prefix: b"a/".to_vec(),
             dst_prefix: b"b/".to_vec(),
             renames: None,
@@ -8002,6 +8018,9 @@ fn commit_patch_with(
         false => None,
     };
     let ext = ext_drivers.as_ref().map(|d| ext_context(d, ext_program.clone()));
+    if let Some(ctx) = &ext {
+        ctx.counter.set(opts.ext_path_counter.load(std::sync::atomic::Ordering::Relaxed));
+    }
     let ext_naming = super::diff_pairs::IndexNaming {
         base_abbrev: r.abbrev,
         full_index: r.full_index,
@@ -8070,12 +8089,13 @@ fn commit_patch_with(
                     true,
                 )
                 .map_err(crate::fatal::die)?;
+                opts.ext_path_counter.store(ctx.counter.get(), std::sync::atomic::Ordering::Relaxed);
                 out.extend_from_slice(&run.stdout);
                 if let Some(msg) = run.died {
                     // Everything the child printed before failing has already gone
                     // out in git; this buffer is the caller's, so it travels with the
                     // error rather than being dropped.
-                    return Err(crate::fatal::die(msg));
+                    return Err(died_in_flush(crate::fatal::die(msg), out));
                 }
                 continue;
             }
@@ -9198,6 +9218,39 @@ fn analyze(
     }
 }
 
+impl PatchOpts {
+    /// `flags.diff_from_contents` (diff.c:5261-5265).
+    pub(crate) fn from_contents(&self) -> bool {
+        self.ws != Whitespace::Keep || !self.ignore_lines.is_empty()
+    }
+
+    /// Whether [`PatchOpts::changed_lines`] is the plain Myers count of the two blobs.
+    pub(crate) fn plain_counts(&self) -> bool {
+        !self.from_contents()
+            && !self.blank_lines
+            && self.ctx != 0
+            && matches!(self.algorithm, None | Some(gix::diff::blob::Algorithm::Myers))
+    }
+
+    /// The added and deleted lines `builtin_diffstat()` counts: every `xdl_diff()` option but
+    /// `-W` (diff.c:4215-4232).
+    pub(crate) fn changed_lines(&self, old: &[u8], new: &[u8]) -> Result<(usize, usize)> {
+        if self.plain_counts() {
+            return super::filespec::count_changed_lines(old, new);
+        }
+        let ignore = IgnoreOpts {
+            blank_lines: self.blank_lines,
+            lines: self.ignore_lines.clone(),
+            inter_hunk_ctx: self.inter_hunk_ctx,
+            ..Default::default()
+        };
+        let algorithm = self.algorithm.unwrap_or(gix::diff::blob::Algorithm::Myers);
+        let ((added, deleted), _) =
+            text_hunks(old, new, self.ctx, self.ws, self.indent_heuristic, algorithm, false, &ignore, None)?;
+        Ok((added as usize, deleted as usize))
+    }
+}
+
 /// `xdl_diff()` over two whole images: intern both sides under the active whitespace
 /// rules, run the chosen algorithm, and turn the change script into unified-diff text.
 /// Returns `((additions, removals), hunks)`, with the counts read off the *emitted*
@@ -9230,6 +9283,10 @@ fn text_hunks(
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
     input.update_before(before.iter().map(|l| normalize_line(l, ws)));
     input.update_after(after.iter().map(|l| normalize_line(l, ws)));
+    // `xdi_diff()` (xdiff-interface.c:141-142) trims a diff without context.
+    if ctx == 0 && !func_context {
+        input.trim_common_tail(old_data, new_data);
+    }
 
     // `xdl_change_compact()` measures `xdf->recs[i]->ptr`, the *original* record, not
     // the whitespace-normalized token the comparison used.
@@ -9298,7 +9355,7 @@ pub(crate) fn is_blank_record(line: &[u8], ws: Whitespace) -> bool {
     if ws == Whitespace::Keep {
         return line.len() <= 1;
     }
-    line.iter().all(|b| b.is_ascii_whitespace())
+    line.iter().all(|b| super::remote_fd::is_git_space(*b))
 }
 
 /// `diff_populate_filespec(..., CHECK_SIZE_ONLY)` for the pre-image: the blob's
@@ -9509,6 +9566,10 @@ pub(crate) fn no_index_body(
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
     input.update_before(before.iter().map(|l| normalize_line(l, ws)));
     input.update_after(after.iter().map(|l| normalize_line(l, ws)));
+    // `xdi_diff()` (xdiff-interface.c:141-142) trims a diff without context.
+    if geom.ctx == 0 && !geom.func_context {
+        input.trim_common_tail(old_data, new_data);
+    }
     let diff = super::diff_pairs::compute_compacted(algorithm, &input, &before, &after, indent_heuristic);
     let changes: Vec<super::diff_pairs::Change> = diff
         .hunks()
@@ -9850,7 +9911,8 @@ pub(crate) fn byte_lines(data: &[u8]) -> Vec<&[u8]> {
 /// The form of a line used for *comparison* only; the original bytes are always
 /// what gets printed.
 pub(crate) fn normalize_line(line: &[u8], ws: Whitespace) -> Vec<u8> {
-    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r' | b'\n');
+    // `XDL_ISSPACE()` is git's own `isspace()` (xdiff/xmacros.h:31): space, tab, CR and LF.
+    let is_space = super::remote_fd::is_git_space;
     match ws {
         Whitespace::Keep => line.to_vec(),
         Whitespace::IgnoreAll => line.iter().copied().filter(|b| !is_space(*b)).collect(),
@@ -9865,13 +9927,13 @@ pub(crate) fn normalize_line(line: &[u8], ws: Whitespace) -> Vec<u8> {
         // final line that gained a CR but no newline still differs, and stripping a
         // bare trailing CR here made `diff --quiet --ignore-cr-at-eol` report 0
         // where git reports 1.
-        Whitespace::IgnoreCrAtEol => {
-            let mut out = line.to_vec();
-            if out.last() == Some(&b'\n') && out.len() >= 2 && out[out.len() - 2] == b'\r' {
-                out.remove(out.len() - 2);
-            }
-            out
-        }
+        //
+        // The terminator itself never counts: `xdl_recmatch()` accepts `a` against `a\n`,
+        // and `xdl_hash_record_with_whitespace()` stops ahead of the newline.
+        Whitespace::IgnoreCrAtEol => match line.strip_suffix(b"\n") {
+            Some(body) => body.strip_suffix(b"\r").unwrap_or(body).to_vec(),
+            None => line.to_vec(),
+        },
         Whitespace::IgnoreChange => {
             let end = line.iter().rposition(|b| !is_space(*b)).map_or(0, |i| i + 1);
             let mut out = Vec::with_capacity(end);
@@ -10845,6 +10907,63 @@ fn quote_two(pa: &[u8], a: &BString, pb: &[u8], b: &BString) -> Vec<u8> {
 // combined ("--cc") diff for unmerged worktree paths
 // ---------------------------------------------------------------------------
 
+/// `opt->xdl_opts` as `combine_diff()` hands it to xdiff and to `coalesce_lines()`
+/// (combine-diff.c:442, :471-473).
+#[derive(Clone, Copy)]
+pub(crate) struct CombinedXdl {
+    pub(crate) ws: Whitespace,
+    pub(crate) algorithm: gix::diff::blob::Algorithm,
+    pub(crate) indent_heuristic: bool,
+    pub(crate) blank_lines: bool,
+}
+
+impl Default for CombinedXdl {
+    fn default() -> Self {
+        CombinedXdl {
+            ws: Whitespace::Keep,
+            algorithm: gix::diff::blob::Algorithm::Myers,
+            indent_heuristic: true,
+            blank_lines: false,
+        }
+    }
+}
+
+/// `match_string_spaces()` (combine-diff.c:139-177).
+fn match_string_spaces(one: &[u8], two: &[u8], ws: Whitespace) -> bool {
+    use super::remote_fd::is_git_space;
+    let trim = |line: &[u8]| line.iter().rposition(|b| !is_git_space(*b)).map_or(0, |i| i + 1);
+    let (mut a, mut b) = match ws {
+        Whitespace::Keep => (one.len(), two.len()),
+        _ => (trim(one), trim(two)),
+    };
+    if !matches!(ws, Whitespace::IgnoreAll | Whitespace::IgnoreChange) {
+        return one[..a] == two[..b];
+    }
+    while a > 0 && b > 0 {
+        a -= 1;
+        b -= 1;
+        if is_git_space(one[a]) || is_git_space(two[b]) {
+            if ws == Whitespace::IgnoreChange && !(is_git_space(one[a]) && is_git_space(two[b])) {
+                return false;
+            }
+            while a > 0 && is_git_space(one[a]) {
+                a -= 1;
+            }
+            while b > 0 && is_git_space(two[b]) {
+                b -= 1;
+            }
+        }
+        if one[a] != two[b] {
+            return false;
+        }
+    }
+    if ws == Whitespace::IgnoreAll {
+        a = trim(&one[..a]);
+        b = trim(&two[..b]);
+    }
+    a == 0 && b == 0
+}
+
 /// One line that a parent had but the merge result does not.
 struct LostLine {
     line: Vec<u8>,
@@ -10855,7 +10974,7 @@ struct LostLine {
 /// One line of the merge result, plus everything the parents lost in front of it.
 /// Mirrors `struct sline` in `combine-diff.c`.
 #[derive(Default)]
-struct SLine {
+pub(crate) struct SLine {
     /// The line content without its terminator. Empty for the two trailer slots.
     bol: Vec<u8>,
     lost: Vec<LostLine>,
@@ -10877,11 +10996,13 @@ const NUM_PARENT: usize = 2;
 /// numbered exactly as `show_patch_diff()`'s parent loop, `combine_diff()` and
 /// `make_hunks()` do (combine-diff.c:1184-1204). Returns the table and the result
 /// line count. Shared by the unmerged-worktree (`--cc`) and multi-revision paths.
-fn build_combined_sline(
+pub(crate) fn build_combined_sline(
     result: &[u8],
-    parents: &[CombinedSide],
+    // Each parent's blob id and bytes.
+    parents: &[(ObjectId, &[u8])],
     ctx: u32,
     dense: bool,
+    xdl: CombinedXdl,
 ) -> (Vec<SLine>, usize) {
     // Result lines, terminators stripped; a trailing incomplete line still counts.
     let mut cnt = result.iter().filter(|b| **b == b'\n').count();
@@ -10905,19 +11026,37 @@ fn build_combined_sline(
         // A parent whose blob an earlier parent already had takes that parent's
         // result through `reuse_combine_diff()` (combine-diff.c:1186-1193, 878-903)
         // instead of a diff of its own.
-        if let Some(j) = parents[..n].iter().position(|p| p.id == side.id) {
+        if let Some(j) = parents[..n].iter().position(|p| p.0 == side.0) {
             reuse_combine_diff(&mut sline, cnt, n, j);
             continue;
         }
         let nmask = 1u64 << n;
-        let before = byte_lines(&side.bytes);
+        let before = byte_lines(side.1);
         let mut input: InternedInput<Vec<u8>> = InternedInput::default();
-        input.update_before(before.iter().map(|l| l.to_vec()));
-        input.update_after(result_lines.iter().map(|l| l.to_vec()));
-        // `xdi_diff_outf()` runs with git's default algorithm.
-        let diff = diff_with_slider_heuristics(gix::diff::blob::Algorithm::Myers, &input);
+        input.update_before(before.iter().map(|l| normalize_line(l, xdl.ws)));
+        input.update_after(result_lines.iter().map(|l| normalize_line(l, xdl.ws)));
+        // `xecfg` is cleared (combine-diff.c:443), so `xdi_diff()` trims.
+        input.trim_common_tail(side.1, result);
+        let diff = super::diff_pairs::compute_compacted_anchored(
+            xdl.algorithm,
+            &input,
+            &before,
+            &result_lines,
+            xdl.indent_heuristic,
+            &[],
+        );
 
         for hunk in diff.hunks() {
+            // Without context `xdl_get_hunk()` (xdiff/xemit.c:46-98) drops every change
+            // `xdl_mark_ignorable_lines()` marked.
+            if xdl.blank_lines
+                && before[hunk.before.start as usize..hunk.before.end as usize]
+                    .iter()
+                    .chain(&result_lines[hunk.after.start as usize..hunk.after.end as usize])
+                    .all(|l| is_blank_record(l, xdl.ws))
+            {
+                continue;
+            }
             // Removals hang off the result line that follows them, which for both
             // an empty and a non-empty "after" range is `after.start`.
             let bucket = hunk.after.start as usize;
@@ -10939,7 +11078,7 @@ fn build_combined_sline(
         for lno in 0..=cnt {
             sline[lno].p_lno[n] = p_lno;
             let fresh = std::mem::take(&mut sline[lno].plost);
-            coalesce_lines(&mut sline[lno].lost, fresh, n);
+            coalesce_lines(&mut sline[lno].lost, fresh, n, xdl.ws);
             for ll in &sline[lno].lost {
                 if ll.parent_map & nmask != 0 {
                     p_lno += 1;
@@ -12060,6 +12199,7 @@ pub(crate) fn diff_index_combined_output(
     line_prefix: &[u8],
     colors: &diff_color::DiffColors,
     allow_textconv: bool,
+    xdl: CombinedXdl,
 ) -> Result<(Vec<u8>, Option<anyhow::Error>)> {
     let mut out: Vec<u8> = Vec::new();
     if raw || name_only || name_status {
@@ -12094,6 +12234,7 @@ pub(crate) fn diff_index_combined_output(
         colors,
         combined_all_paths,
         true,
+        xdl,
     )?;
     Ok((out, died.map(|(_, e)| e)))
 }
@@ -12116,6 +12257,7 @@ fn emit_combined(
     line_prefix: &[u8],
     colors: &diff_color::DiffColors,
     allow_textconv: bool,
+    xdl: CombinedXdl,
 ) -> Result<()> {
     // `-s` / `--no-patch` is an assignment, so it leaves nothing to serve unless a
     // later format flag put a bit back.
@@ -12173,6 +12315,7 @@ fn emit_combined(
             colors,
             false,
             false,
+            xdl,
         )?);
     }
     Ok(())
@@ -12243,6 +12386,7 @@ pub(crate) struct CombinedHeaderOpts {
     /// `find_paths_generic()`'s per-parent options when `need_generic_pathscan`
     /// holds, `None` for `find_paths_multitree()`: see [`PatchOpts::generic_scan`].
     pub(crate) scan: Option<GenericScan>,
+    pub(crate) xdl: CombinedXdl,
 }
 
 impl Default for CombinedHeaderOpts {
@@ -12254,6 +12398,7 @@ impl Default for CombinedHeaderOpts {
             all_paths: false,
             textconv: false,
             scan: None,
+            xdl: CombinedXdl::default(),
         }
     }
 }
@@ -12286,6 +12431,12 @@ impl CombinedHeaderOpts {
             all_paths,
             textconv: o.allow_textconv,
             scan: o.generic_scan(repo, generic_filter),
+            xdl: CombinedXdl {
+                ws: o.ws,
+                algorithm: o.algorithm.unwrap_or(gix::diff::blob::Algorithm::Myers),
+                indent_heuristic: o.indent_heuristic,
+                blank_lines: o.blank_lines,
+            },
         }
     }
 }
@@ -12393,6 +12544,7 @@ pub(crate) fn combined_trees_patch_painted(
         colors,
         hdr.all_paths,
         false,
+        hdr.xdl,
     )
 }
 
@@ -12428,6 +12580,7 @@ fn combined_patch(
     // file in the worktree, and its header is printed whether or not a hunk
     // survived `make_hunks()` (combine-diff.c:1206).
     working_tree_file: bool,
+    xdl: CombinedXdl,
 ) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     for cp in set {
@@ -12448,7 +12601,8 @@ fn combined_patch(
         let (sline, cnt) = match binary || result_deleted {
             true => (Vec::new(), 0),
             false => {
-                build_combined_sline(&cp.bytes, &cp.parents, ctx, dense)
+                let parents: Vec<_> = cp.parents.iter().map(|p| (p.id, p.bytes.as_slice())).collect();
+                build_combined_sline(&cp.bytes, &parents, ctx, dense, xdl)
             }
         };
         let show_hunks = !binary && !result_deleted && sline_has_marks(m, &sline, cnt);
@@ -12724,7 +12878,7 @@ fn grab_blob(repo: &gix::Repository, kind: EntryKind, id: ObjectId) -> Result<Ve
 
 /// `coalesce_lines()`: LCS-merge `fresh` (the lines parent `parent` lost) into the
 /// already-merged `base`, so a line lost by several parents is shown once.
-fn coalesce_lines(base: &mut Vec<LostLine>, fresh: Vec<Vec<u8>>, parent: usize) {
+fn coalesce_lines(base: &mut Vec<LostLine>, fresh: Vec<Vec<u8>>, parent: usize, ws: Whitespace) {
     if fresh.is_empty() {
         return;
     }
@@ -12750,7 +12904,7 @@ fn coalesce_lines(base: &mut Vec<LostLine>, fresh: Vec<Vec<u8>>, parent: usize) 
     }
     for i in 1..=n {
         for j in 1..=m {
-            if base[i - 1].line == fresh[j - 1] {
+            if match_string_spaces(&base[i - 1].line, &fresh[j - 1], ws) {
                 lcs[i][j] = lcs[i - 1][j - 1] + 1;
                 dir[i][j] = 2;
             } else if lcs[i][j - 1] >= lcs[i - 1][j] {
@@ -12808,7 +12962,7 @@ fn coalesce_lines(base: &mut Vec<LostLine>, fresh: Vec<Vec<u8>>, parent: usize) 
 /// two bits above them are `mark` and `no_pre_delete`. `unsigned long` in git, so
 /// a 64-bit word here.
 #[derive(Clone, Copy)]
-struct Marks {
+pub(crate) struct Marks {
     num_parent: usize,
     /// `all_mask = (1UL<<num_parent) - 1`.
     all: u64,
@@ -12819,7 +12973,7 @@ struct Marks {
 }
 
 impl Marks {
-    fn new(num_parent: usize) -> Self {
+    pub(crate) fn new(num_parent: usize) -> Self {
         Self {
             num_parent,
             all: (1u64 << num_parent) - 1,
@@ -13016,7 +13170,7 @@ pub(crate) fn combined_hunk_comment(bol: &[u8]) -> &[u8] {
 }
 
 /// `dump_sline()`.
-fn dump_sline(m: Marks, out: &mut Vec<u8>, sline: &[SLine], cnt: usize, context: u32) {
+pub(crate) fn dump_sline(m: Marks, out: &mut Vec<u8>, sline: &[SLine], cnt: usize, context: u32) {
     let mut lno = 0usize;
     loop {
         // `hunk_comment` starts over for every hunk and follows the unmarked lines

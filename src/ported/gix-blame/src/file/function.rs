@@ -1198,13 +1198,16 @@ fn blob_changes(
     // so a whitespace-only change is not a change. Normalizing per line preserves the
     // line count, so the resulting hunk line-indices still map to the original lines.
     let (old_norm, new_norm);
-    let input = if ignore_whitespace {
+    let mut input = if ignore_whitespace {
         old_norm = strip_whitespace_per_line(old_data);
         new_norm = strip_whitespace_per_line(new_data);
         gix_diff::blob::InternedInput::new(old_norm.as_slice(), new_norm.as_slice())
     } else {
         gix_diff::blob::InternedInput::new(old_data, new_data)
     };
+    let total_number_of_lines = input.after.len() as u32;
+    // `diff_hunks()` (`blame.c:317-329`) asks for no context, so `xdi_diff()` trims.
+    input.trim_common_tail(old_data, new_data);
 
     let diff = gix_diff::blob::Diff::compute(diff_algorithm, &input);
     // Which of several equally minimal placements a slider ends up in decides which commit a line
@@ -1268,8 +1271,7 @@ fn blob_changes(
             hunks
         });
 
-    let total_number_of_lines = input.after.len() as u32;
-    if input.after.len() > last_seen_after_end as usize {
+    if total_number_of_lines > last_seen_after_end {
         changes.push(Change::Unchanged(last_seen_after_end..total_number_of_lines));
     }
 
@@ -1385,7 +1387,7 @@ pub fn strip_whitespace_per_line(data: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = data
         .iter()
         .copied()
-        .filter(|&b| b == b'\n' || !matches!(b, b' ' | b'\t' | b'\r' | 0x0c | 0x0b))
+        .filter(|&b| b == b'\n' || !matches!(b, b' ' | b'\t' | b'\r'))
         .collect();
     if data.last().is_some_and(|&b| b != b'\n') {
         out.push(b'\n');

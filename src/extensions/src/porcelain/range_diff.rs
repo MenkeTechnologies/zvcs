@@ -5630,6 +5630,8 @@ fn flush_pair(
                 new_oid_valid: false,
                 kind: b'M',
                 score: 0,
+                dirty: [false, false],
+                shown: None,
             };
             let naming = diff_pairs::IndexNaming {
                 base_abbrev: abbrev_len,
@@ -5729,6 +5731,10 @@ fn outer_changes(before: &[&[u8]], after: &[&[u8]], opts: &Opts) -> Vec<diff_pai
     let mut input: InternedInput<Vec<u8>> = InternedInput::default();
     input.update_before(before.iter().map(|l| diff::normalize_line(l, opts.ws)));
     input.update_after(after.iter().map(|l| diff::normalize_line(l, opts.ws)));
+    // `xdi_diff()` (xdiff-interface.c:141-142) trims a diff without context.
+    if opts.context == 0 {
+        input.trim_common_tail(&before.concat(), &after.concat());
+    }
     let diff = diff_pairs::compute_compacted(opts.algorithm, &input, before, after, opts.indent_heuristic);
     diff.hunks()
         .map(|h| {

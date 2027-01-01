@@ -12,7 +12,7 @@ use gix::objs::{Kind, TreeRefIter};
 use gix::prelude::ObjectIdExt;
 use gix::revision::plumbing::Spec as RevSpec;
 
-use super::filespec::{content_of, count_changed_lines_ws, fill_mmfile_again, is_binary, populate};
+use super::filespec::{content_of, fill_mmfile_again, is_binary, populate};
 use super::diff_color;
 use super::diffstat::{self, StatWidths};
 use super::line_log;
@@ -326,6 +326,8 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
     let mut stat_widths = StatWidths::default();
     // The patch-shaping options, handed to the shared renderer.
     let mut patch_opts = super::diff::PatchOpts::default();
+    let mut anchors: Vec<String> = Vec::new();
+    let mut pending_anchor = false;
     // Which prefix slots the command line wrote. `diff_setup()` installs the
     // configured prefixes before any option is parsed, so a slot an option wrote
     // keeps the option's value and the rest take the configuration's, which can
@@ -487,6 +489,7 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
             || pending_find_object
             || pending_line_range
             || pending_ignore_regex
+            || pending_anchor
             || pending_move_word.is_some()
             || pending_indicator.is_some()
             || pending_ws_error_highlight
@@ -588,6 +591,11 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
             }
             Some(Err(message)) => crate::git_fatal!("{message}"),
             None => {}
+        }
+        if std::mem::take(&mut pending_anchor) {
+            patch_opts.algorithm = Some(gix::diff::blob::Algorithm::Patience);
+            anchors.push(a.clone());
+            continue;
         }
         if std::mem::take(&mut pending_line_range) {
             line_ranges.push(a.clone());
@@ -921,13 +929,13 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                 // knobs `diff_opt_parse()` gives to turn it off or retune it.
                 // The patch-shaping options `diff_opt_parse()` takes.
                 } else if s == "-w" || s == "--ignore-all-space" {
-                    patch_opts.ws = super::diff::Whitespace::IgnoreAll;
+                    patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreAll);
                 } else if s == "-b" || s == "--ignore-space-change" {
-                    patch_opts.ws = super::diff::Whitespace::IgnoreChange;
+                    patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreChange);
                 } else if s == "--ignore-space-at-eol" {
-                    patch_opts.ws = super::diff::Whitespace::IgnoreAtEol;
+                    patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreAtEol);
                 } else if s == "--ignore-cr-at-eol" {
-                    patch_opts.ws = super::diff::Whitespace::IgnoreCrAtEol;
+                    patch_opts.ws = patch_opts.ws.with(super::diff::Whitespace::IgnoreCrAtEol);
                 } else if s == "--textconv" {
                     // `cmd_log_init_defaults()` raises `flags.allow_textconv`, so this
                     // only restores the default; `--no-textconv` is what matters.
@@ -951,6 +959,14 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
                     patch_opts.algorithm = Some(gix::diff::blob::Algorithm::MyersMinimal);
                 } else if s == "--patience" {
                     patch_opts.algorithm = Some(gix::diff::blob::Algorithm::Patience);
+                    // `diff_opt_patience()` frees every anchor named before it (diff.c:5845-5853).
+                    anchors.clear();
+                // `diff_opt_anchored()` (diff.c:5544-5556).
+                } else if s == "--anchored" {
+                    pending_anchor = true;
+                } else if let Some(v) = s.strip_prefix("--anchored=") {
+                    patch_opts.algorithm = Some(gix::diff::blob::Algorithm::Patience);
+                    anchors.push(v.to_string());
                 } else if s == "--histogram" {
                     patch_opts.algorithm = Some(gix::diff::blob::Algorithm::Histogram);
                 } else if let Some(v) = s.strip_prefix("--diff-algorithm=") {
@@ -1384,6 +1400,11 @@ pub fn show(args: &[String]) -> Result<ExitCode> {
             return Ok(fatal("-L<range>:<file> cannot be used with pathspec\n"));
         }
     }
+    if pending_anchor {
+        eprintln!("error: option `anchored' requires a value");
+        return Ok(ExitCode::from(129));
+    }
+    super::diff_pairs::set_anchor_texts(anchors);
     if pending_line_range {
         eprintln!("error: switch `L' requires a value");
         return Ok(ExitCode::from(129));
@@ -4237,7 +4258,7 @@ fn show_commit_record(
         // writes them, one by one, in `diff_flush()`.
         let content = pickaxe_path
             || selection == Selection::Check
-            || disp.patch.ws != super::diff::Whitespace::Keep
+            || disp.patch.from_contents()
             || matches!(
                 selection,
                 Selection::Blocks { numstat, stat, shortstat, dirstat, .. } if numstat || stat || shortstat || dirstat
@@ -4303,7 +4324,7 @@ fn show_commit_record(
             super::diff::retain_diff_filter(filter, &mut f, |c| (c.status, c.score));
         }
         queue_nonempty = !f.is_empty();
-        if disp.patch.ws != super::diff::Whitespace::Keep {
+        if disp.patch.from_contents() {
             f.retain(reports_change);
         }
         f
@@ -4337,7 +4358,7 @@ fn show_commit_record(
     // never flushes leave the flag alone, which is why this sits under the same
     // gates the flush does.
     if !combined && selection != Selection::Check {
-        let changed = match disp.patch.ws != super::diff::Whitespace::Keep {
+        let changed = match disp.patch.from_contents() {
             true => !files.is_empty(),
             false => queue_nonempty,
         };
@@ -5115,7 +5136,6 @@ fn collect_changes(
     // The `diff` check whose stack `diff_filespec_is_binary()` asks through.
     checks: &std::cell::RefCell<super::diff::AttrChecks<'_>>,
 ) -> Result<Vec<FileChange>> {
-    let ws = opts.ws;
     // `diff_tree_oid()`'s two trees, read as `fill_tree_descriptor()` reads them (tree-walk.c:85-99).
     let new_tree = super::log::diff_tree_side(repo, commit.id)?;
     let old_tree = match parent {
@@ -5166,7 +5186,7 @@ fn collect_changes(
                 ChangeDetached::Addition { .. } | ChangeDetached::Deletion { .. } => paired || copies_or_break,
                 _ => copies_or_break,
             };
-        let f = prepare_change(repo, change, ws, content || renames_read).map_err(|e| match renames_read {
+        let f = prepare_change(repo, change, opts, content || renames_read).map_err(|e| match renames_read {
             false => super::diff::died_in_flush(e, Vec::new()),
             true => e,
         })?;
@@ -5175,7 +5195,7 @@ fn collect_changes(
         }
     }
     *warn = detect_renames(repo, &mut out, opts, old_tree.as_ref(), specs)?;
-    let mut judge = || apply_diff_drivers(checks.borrow_mut().drivers()?.textconv(), &mut out, ws, sizes);
+    let mut judge = || apply_diff_drivers(checks.borrow_mut().drivers()?.textconv(), &mut out, opts, sizes);
     match content {
         true => judge()?,
         // No diffstat reads the queue: the patch asks as it writes each pair.
@@ -5199,7 +5219,7 @@ fn collect_changes(
 fn apply_diff_drivers(
     drivers: &mut super::cat_file::Textconv<'_>,
     files: &mut [FileChange],
-    ws: super::diff::Whitespace,
+    xdl: &super::diff::PatchOpts,
     sizes: bool,
 ) -> Result<()> {
     for f in files {
@@ -5221,7 +5241,7 @@ fn apply_diff_drivers(
         (f.added, f.deleted) = if f.is_binary || f.mode_only {
             (0, 0)
         } else {
-            count_changed_lines_ws(&f.old_content, &f.new_content, ws)?
+            xdl.changed_lines(&f.old_content, &f.new_content)?
         };
     }
     Ok(())
@@ -5278,7 +5298,6 @@ fn detect_renames(
         hash_kind: repo.object_hash(),
         ..Default::default()
     };
-    let ws = popts.ws;
 
     let mut q = super::diffcore_rename::Queue::default();
     for f in files.iter() {
@@ -5393,7 +5412,7 @@ fn detect_renames(
             added: 0,
             deleted: 0,
         };
-        fill_counts(&mut f, ws)?;
+        fill_counts(&mut f, popts)?;
         rebuilt.push(f);
     }
     rebuilt.sort_by(|a, b| a.path.cmp(&b.path));
@@ -5406,7 +5425,7 @@ fn detect_renames(
 fn prepare_change(
     repo: &gix::Repository,
     change: &ChangeDetached,
-    ws: super::diff::Whitespace,
+    xdl: &super::diff::PatchOpts,
     // Whether the blobs are read: only a format that shows content, the pickaxe or
     // `diffcore_rename()` reads them (diff.c:4596-4598 is the read).
     read: bool,
@@ -5527,7 +5546,7 @@ fn prepare_change(
         ChangeDetached::Rewrite { .. } => bail!("rename/copy detection is not supported"),
     };
 
-    fill_counts(&mut f, ws)?;
+    fill_counts(&mut f, xdl)?;
     // The tallies are `builtin_diffstat()`'s, whose `fill_mmfile()` reads a `NULL` side again.
     if !f.is_binary && !f.mode_only {
         fill_mmfile_again(repo, null_sides.into_inner())?;
@@ -5551,11 +5570,11 @@ fn reports_change(f: &FileChange) -> bool {
 
 /// The per-file tallies every format needs: whether the pair is binary, and the
 /// insert/delete counts when it is not.
-fn fill_counts(f: &mut FileChange, ws: super::diff::Whitespace) -> Result<()> {
+fn fill_counts(f: &mut FileChange, xdl: &super::diff::PatchOpts) -> Result<()> {
     f.is_binary = (!f.old_is_sub && is_binary(&f.old_content))
         || (!f.new_is_sub && is_binary(&f.new_content));
     if !f.is_binary && !f.mode_only {
-        let (added, deleted) = count_changed_lines_ws(&f.old_content, &f.new_content, ws)?;
+        let (added, deleted) = xdl.changed_lines(&f.old_content, &f.new_content)?;
         f.added = added;
         f.deleted = deleted;
     }

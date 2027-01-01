@@ -112,13 +112,15 @@ pub(super) fn find_copy_in_blob(
     let target = &blamed_blob[starts[range_in_blamed.start as usize]..starts[range_in_blamed.end as usize]];
 
     let (parent_norm, target_norm);
-    let input = if ignore_whitespace {
+    let mut input = if ignore_whitespace {
         parent_norm = strip_whitespace_per_line(parent_blob);
         target_norm = strip_whitespace_per_line(target);
         gix_diff::blob::InternedInput::new(parent_norm.as_slice(), target_norm.as_slice())
     } else {
         gix_diff::blob::InternedInput::new(parent_blob, target)
     };
+    // `diff_hunks()` (`blame.c:317-329`) asks for no context, so `xdi_diff()` trims.
+    input.trim_common_tail(parent_blob, target);
     let diff = gix_diff::blob::Diff::compute(diff_algorithm, &input);
     // `XDF_INDENT_HEURISTIC` reaches this diff too: `cmd_blame()` keeps one `xdl_opts` and
     // `find_copy_in_blob()` passes it to `xdi_diff_hunks()` unchanged (`blame.c:1189-1196`).

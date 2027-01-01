@@ -324,6 +324,10 @@ struct IgnoreOpts {
     /// never produced. The other half of the flag — a real deletion stopping at its
     /// header — is a render-time test and lives in [`Render`].
     irreversible_delete: bool,
+    /// Whether the flush loads both sides before it asks `diff_filespec_is_binary()`, which then
+    /// judges the content and not the size: `--check` (diff.c:4283-4293) and a `--binary` patch
+    /// (diff.c:4892-4906).
+    loaded: bool,
 }
 
 /// `diff_opt_output`'s `xfopen(arg, "w")`: create or truncate the file the whole diff
@@ -523,6 +527,57 @@ struct Delta {
     /// printed, and `diff_populate_filespec()` returns early for a filespec that
     /// holds data (diff.c:4498-4499) — no later read of the pair warns again.
     populated: bool,
+    /// Whether each side's `is_binary` is settled by its content when the queue is flushed, so that
+    /// `core.bigFileThreshold` is not asked about it: [`skip_stat_unmatch`] held its data, or
+    /// `diffcore_rename()` judged it ([`diffcore_rename::FileSpec::judged`]).
+    judged: (bool, bool),
+}
+
+impl Delta {
+    /// The pair's two filespecs as [`super::filespec::ThresholdRefusal`] weighs them, and how
+    /// `flush` treats it; `None` for an unmerged pair, which is never filled (diff.c:5022-5026).
+    /// The pair as [`super::filespec::flush_lookups`] walks it, or `None` for an unmerged one.
+    fn flush_pair(&self) -> Option<super::filespec::FlushPair> {
+        let (one, two, _) = self.threshold_pair(false, super::filespec::Flush::Stat)?;
+        let one = super::filespec::Side { path: self.full_old_path().as_bstr(), ..one };
+        let two = super::filespec::Side { path: self.full_path().as_bstr(), ..two };
+        Some(super::filespec::FlushPair::new(&one, &two, self.path.as_bstr()))
+    }
+
+    fn threshold_pair(
+        &self,
+        textconv: bool,
+        flush: super::filespec::Flush,
+    ) -> Option<(super::filespec::Side<'_>, super::filespec::Side<'_>, super::filespec::Flush)> {
+        use super::filespec::{Flush, Side};
+        if self.unmerged {
+            return None;
+        }
+        let one = Side {
+            path: self.old_path().as_bstr(),
+            mode: self.old.map_or(0, |(_, kind)| kind_mode(kind)),
+            worktree: self.old_worktree,
+            textconv,
+            judged: self.judged.0,
+        };
+        let two = Side {
+            path: self.path.as_bstr(),
+            mode: self.new_kind().map_or(0, kind_mode),
+            worktree: matches!(self.new, NewSide::Worktree(_)),
+            textconv,
+            judged: self.judged.1,
+        };
+        let flush = match flush {
+            Flush::Patch { text, loads, irreversible_delete, .. } => Flush::Patch {
+                rewrite: self.complete_rewrite(),
+                text,
+                loads: loads && !matches!((self.old, &self.new), (Some((old, _)), NewSide::Blob(new, _)) if old == *new),
+                irreversible_delete,
+            },
+            other => other,
+        };
+        Some((one, two, flush))
+    }
 }
 
 /// `userdiff_find_by_path()` for a pair's two filespecs. git looks the two sides up
@@ -547,28 +602,11 @@ impl PairDrivers {
             .and_then(|d| d.funcname.as_ref())
             .or_else(|| self.two.as_ref().and_then(|d| d.funcname.as_ref()))
     }
-
-    /// `init_diff_words_data()` (diff.c:2347-2348), which asks the two sides in the
-    /// same order and for the same reason the funcname pattern is asked for above:
-    ///
-    /// ```c
-    /// if (!o->word_regex) o->word_regex = userdiff_word_regex(one, o->repo->index);
-    /// if (!o->word_regex) o->word_regex = userdiff_word_regex(two, o->repo->index);
-    /// ```
-    ///
-    /// The assignment lands in a `memcpy`'d *copy* of the options (diff.c:2336-2337),
-    /// so a pattern found for one pair does not carry over to the next one — which is
-    /// why this is answered per pair rather than latched.
-    fn word_regex(&self) -> Option<&str> {
-        self.one
-            .as_ref()
-            .and_then(|d| d.settings.word_regex.as_deref())
-            .or_else(|| self.two.as_ref().and_then(|d| d.settings.word_regex.as_deref()))
-    }
 }
 
 /// One pair's driver word regex, compiled the way `init_diff_words_data()` compiles
-/// it — `regcomp(…, REG_EXTENDED | REG_NEWLINE)` — and memoised per pattern, since a
+/// it — the pre-image side's driver, then the post-image's (diff.c:2347-2348),
+/// `regcomp(…, REG_EXTENDED | REG_NEWLINE)` — and memoised per pattern, since a
 /// run over a thousand files of one language would otherwise compile the same text a
 /// thousand times.
 ///
@@ -578,15 +616,16 @@ impl PairDrivers {
 /// the driver's pattern would not have compiled.
 ///
 /// `die(_("invalid regular expression: %s"))` (diff.c:2358) is the refusal.
-fn driver_word_regex(
+pub(super) fn driver_word_regex(
     cache: &mut std::collections::HashMap<String, std::sync::Arc<diff_color::WordRegex>>,
-    drivers: &PairDrivers,
+    one: Option<&crate::userdiff::Driver>,
+    two: Option<&crate::userdiff::Driver>,
     want: bool,
-) -> Result<Option<std::sync::Arc<diff_color::WordRegex>>> {
+) -> std::result::Result<Option<std::sync::Arc<diff_color::WordRegex>>, String> {
     if !want {
         return Ok(None);
     }
-    let Some(pat) = drivers.word_regex() else {
+    let Some(pat) = [one, two].into_iter().flatten().find_map(|d| d.settings.word_regex.as_deref()) else {
         return Ok(None);
     };
     if let Some(hit) = cache.get(pat) {
@@ -594,7 +633,7 @@ fn driver_word_regex(
     }
     let re = std::sync::Arc::new(
         diff_color::compile_word_regex(pat)
-            .map_err(|_| crate::fatal::die(format!("invalid regular expression: {pat}")))?,
+            .map_err(|_| format!("invalid regular expression: {pat}"))?,
     );
     cache.insert(pat.to_string(), re.clone());
     Ok(Some(re))
@@ -704,6 +743,7 @@ impl Delta {
             textconv: None,
             unstripped: None,
             populated: false,
+            judged: (false, false),
         }
     }
 
@@ -1236,11 +1276,36 @@ pub(crate) struct AttrChecks<'repo> {
     repo: &'repo gix::Repository,
     drivers: Option<DriverCache<'repo>>,
     ws: Option<WsRules<'repo>>,
+    /// Whether `core.bigFileThreshold` is set to something that does not parse.
+    bad_threshold: std::cell::OnceCell<bool>,
 }
 
 impl<'repo> AttrChecks<'repo> {
     pub(crate) fn new(repo: &'repo gix::Repository) -> Self {
-        Self { repo, drivers: None, ws: None }
+        Self { repo, drivers: None, ws: None, bad_threshold: std::cell::OnceCell::new() }
+    }
+
+    pub(crate) fn repo(&self) -> &'repo gix::Repository {
+        self.repo
+    }
+
+    /// The `die()` of the first `diff_filespec_is_binary()` that asks for a
+    /// `core.bigFileThreshold` that does not parse while `delta` is rendered as a patch.
+    fn refused_threshold(&self, delta: &Delta, opts: &PatchOpts, r: &Render) -> Result<()> {
+        if !self.bad_threshold.get_or_init(|| crate::config::big_file_threshold_refusal(self.repo).is_some()) {
+            return Ok(());
+        }
+        let flush = super::filespec::Flush::Patch {
+            rewrite: false,
+            text: opts.text,
+            loads: r.binary,
+            irreversible_delete: opts.irreversible_delete,
+        };
+        let Some((one, two, flush)) = delta.threshold_pair(opts.allow_textconv, flush) else { return Ok(()) };
+        match super::filespec::threshold_refusal_at(self.repo, &one, &two, flush)? {
+            Some(message) => Err(crate::fatal::die(message)),
+            None => Ok(()),
+        }
     }
 
     /// The `diff` check, with the driver table it resolves names in.
@@ -1364,6 +1429,7 @@ fn split_type_change(d: &Delta) -> Option<(Delta, Delta)> {
         textconv: d.textconv.as_ref().map(|(o, _)| (o.clone(), Vec::new())),
         unstripped: d.unstripped.clone(),
         populated: d.populated,
+        judged: d.judged,
     };
     let creation = Delta {
         path: d.path.clone(),
@@ -1387,6 +1453,7 @@ fn split_type_change(d: &Delta) -> Option<(Delta, Delta)> {
         textconv: d.textconv.as_ref().map(|(_, n)| (Vec::new(), n.clone())),
         unstripped: d.unstripped.clone(),
         populated: d.populated,
+        judged: d.judged,
     };
     Some((deletion, creation))
 }
@@ -1570,6 +1637,10 @@ fn skip_stat_unmatch(repo: &gix::Repository, deltas: &mut Vec<Delta>, quick_quit
                         },
                         Err(_) => None,
                     };
+                    // `diff_filespec_is_identical()` loads both sides once their sizes agree.
+                    if bytes.as_ref().is_some_and(|b| repo.find_header(*old_id).is_ok_and(|h| h.size() == b.len() as u64)) {
+                        d.judged = (true, true);
+                    }
                     match bytes {
                         Some(bytes) => gix::objs::compute_hash(hash_kind, gix::objs::Kind::Blob, &bytes)? == *old_id,
                         None => false,
@@ -3407,13 +3478,42 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             return Ok(usage_error());
         }
         if blob_vs_file {
-            // `builtin_diff_b_f()` (builtin/diff.c:76-109) — a blob against a file in
-            // the worktree — is not ported, and is refused rather than approximated
-            // with the tree machinery below, which cannot express it.
-            bail!("unsupported: diff of a blob against a working-tree file");
+            // `builtin_diff_b_f()` (builtin/diff.c:81-113): the one pathspec is a literal path
+            // of the work tree, and a blob named without a path or a mode takes the file's.
+            use std::os::unix::fs::PermissionsExt;
+            let path = crate::pathspec::prefix_path(&repo, paths[0].as_str().into()).map_err(crate::fatal::die)?;
+            let root = repo.workdir().ok_or_else(|| crate::fatal::need_work_tree())?;
+            let meta = match std::fs::symlink_metadata(root.join(gix::path::from_bstr(path.as_bstr()))) {
+                Ok(meta) => meta,
+                Err(e) => crate::git_fatal!("failed to stat '{path}': {}", crate::external::strerror(&e)),
+            };
+            let kind = match () {
+                () if meta.is_symlink() => EntryKind::Link,
+                () if meta.is_file() && meta.permissions().mode() & 0o100 != 0 => EntryKind::BlobExecutable,
+                () if meta.is_file() => EntryKind::Blob,
+                () => crate::git_fatal!("'{path}': not a regular file or symlink"),
+            };
+            let one = &blob_ops[0];
+            let (old_path, old_kind) = match one.found {
+                true => (one.path.clone(), one.kind),
+                false => (path.clone(), kind),
+            };
+            // `stuff_change()` swaps the ids under `-R` but not their `oid_valid`
+            // (builtin/diff.c:62-76), so the pre-image is the null id taken for a real one, and
+            // the first read of the pair dies.
+            if reverse {
+                crate::git_fatal!("unable to read {}", repo.object_hash().null());
+            }
+            let mut d = Delta::plain(path, Some((one.id, old_kind)), NewSide::Worktree(kind));
+            if old_path != d.path {
+                d.src_path = Some(old_path);
+            }
+            blob_pair = Some(d);
         }
         blob_run = true;
-        let (one, two) = (&blob_ops[0], &blob_ops[1]);
+    }
+    if let [one, two] = &blob_ops[..] {
+        let (one, two) = (one, two);
         // ```c
         //         if (!is_null_oid(old_oid) && !is_null_oid(new_oid) &&
         //             oideq(old_oid, new_oid) && (old_mode == new_mode))
@@ -3622,7 +3722,13 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     //
     // Every letter here was read back from stock git 2.55.0 rather than inferred.
     {
-        let (a, b): (&[u8], &[u8]) = if cached {
+        let (a, b): (&[u8], &[u8]) = if blob_run {
+            // `builtin_diff_b_f()` (builtin/diff.c:100); two blobs make no mnemonic call.
+            match blob_ops.len() {
+                1 => (b"o/", b"w/"),
+                _ => (b"a/", b"b/"),
+            }
+        } else if cached {
             (b"c/", b"i/")
         } else if revs.len() >= 2 {
             // Tree vs tree: no mnemonic call, so `builtin_diff()`'s fallback.
@@ -3703,7 +3809,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // pairs git's tree walk emits under `DIFF_OPT_FIND_COPIES_HARDER`.
     let mut old_tree_id: Option<ObjectId> = None;
 
-    if blob_run {
+    if blob_run && blob_ops.len() == 2 {
         // `builtin_diff_blobs()` queues the one pair itself and goes straight to
         // `diffcore_std()`/`diff_flush()`; there is no tree, index or worktree to
         // walk, and no pathspec — the arity check above already refused one. Two
@@ -3735,7 +3841,9 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             .workdir()
             .ok_or_else(|| crate::fatal::need_work_tree())?
             .to_owned();
-        if revs.len() == 1 {
+        if blob_run {
+            deltas.extend(blob_pair.take());
+        } else if revs.len() == 1 {
             old_tree_id = Some(tree_id_for(&repo, revs.first())?);
             collect_tree_worktree(
                 &repo,
@@ -3763,13 +3871,15 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
         // The gitlinks this pass hands to `match_stat_with_submodule()`
         // (diff-lib.c:88-107), each of which is a child `git status` inside the
         // submodule — and a second reader of `diff.submodule`.
-        submodule_probe_warnings(
-            &repo,
-            &workdir,
-            &paths,
-            &mut ignore_submodules,
-            fmt & F_PATCH != 0,
-        );
+        if !blob_run {
+            submodule_probe_warnings(
+                &repo,
+                &workdir,
+                &paths,
+                &mut ignore_submodules,
+                fmt & F_PATCH != 0,
+            );
+        }
         // The side the platform resolves by *reading the path* rather than by id.
         // `-R` swaps the two filespecs, so the worktree side becomes the pre-image
         // and the root has to travel with it.
@@ -3856,7 +3966,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // of the queue's own reads, and only when the combined patch is what it prints
     // (`show_combined_diff()`, combine-diff.c:1284-1296).
     let combined_die = match !quiet && fmt & (F_RAW | F_NAME | F_NAME_STATUS) == 0 && fmt & F_PATCH != 0 {
-        true => convert_combined_results(&repo, &mut walk_combined, allow_textconv)?,
+        true => convert_combined_results(&repo, &mut walk_combined, allow_textconv, true)?,
         false => None,
     };
 
@@ -4021,8 +4131,8 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
                 // listed it and `-G NEEDLE` did not.
                 let skip_binary = matches!(pickaxe, super::diff_pickaxe::Kind::Grep(_))
                     && !ignore.text
-                    && (pickaxe_binary_side(&repo, &mut conv, d.old_path(), &one)?
-                        || pickaxe_binary_side(&repo, &mut conv, &d.path, &two)?);
+                    && (pickaxe_binary_side(&mut conv, d.old_path(), &one, d.judged.0)?
+                        || pickaxe_binary_side(&mut conv, &d.path, &two, d.judged.1)?);
                 hits.push(!skip_binary && pickaxe.content_hit(one.side.as_deref(), two.side.as_deref()));
             }
             // `DIFF_OPT_PICKAXE_ALL`: one hit keeps the whole queue.
@@ -4078,6 +4188,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // names — `run_diff()` reads `attr_path` off `p->one->path` before
     // `strip_prefix()` shortens anything (diff.c:5036-5038), and `--relative`'s
     // shortening here happens later still.
+    let lookups = crate::unpack_sparse::HeldLookups::new(&repo);
     let mut drivers = DriverCache::new(&repo)?;
     resolve_drivers(&mut drivers, &mut deltas)?;
 
@@ -4124,15 +4235,37 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // `diff_fill_oid_info()` on both sides, so the first pair whose worktree file
     // cannot be hashed ends the command there: what the formats printed for the
     // pairs ahead of it stays, nothing after it is reached. See [`first_unhashable`].
-    // `show_dirstat()` reads the filespecs without filling them and is left alone.
-    let fills_oids = check
-        || exit_needs_patch
-        || names_need_patch
-        || fmt & (F_NUMSTAT | F_DIFFSTAT | F_SHORTSTAT | F_PATCH) != 0;
+    // `show_dirstat()` reads the filespecs without filling them and is left alone;
+    // `--dirstat=lines` is `show_dirstat_by_line()` over the diffstat.
+    let counts = fmt & (F_NUMSTAT | F_DIFFSTAT | F_SHORTSTAT) != 0 || want_dirstat && dirstat.by_line;
+    let fills_oids = check || exit_needs_patch || names_need_patch || counts || fmt & F_PATCH != 0;
     let unhashable = match (!quiet || exit_needs_patch) && fills_oids {
-        true => first_unhashable(workdir.as_deref(), &deltas),
+        true => {
+            use super::filespec::Flush;
+            let env = match allow_external {
+                true => external_diff_program(&repo)?,
+                false => None,
+            };
+            let quiet_patch = exit_needs_patch || names_need_patch;
+            let pairs = deltas.iter().map(|d| {
+                d.threshold_pair(
+                    allow_textconv,
+                    match () {
+                        () if check => Flush::Check,
+                        () if counts && !quiet_patch => Flush::Stat,
+                        () if allow_external && external_for_pair(d, env.as_ref()).is_some() => match counts {
+                            true => Flush::Stat,
+                            false => Flush::External,
+                        },
+                        () => Flush::Patch { rewrite: false, text: ignore.text, loads: binary, irreversible_delete: ignore.irreversible_delete },
+                    },
+                )
+            });
+            Unhashable::or_threshold(first_unhashable(workdir.as_deref(), &deltas), &repo, pairs)?
+        }
         false => None,
     };
+    ignore.loaded = check || binary && !counts;
     let analyzed = unhashable.as_ref().map_or(deltas.len(), |u| u.index);
     let mut analyses: Vec<Analysis> = Vec::new();
     if (!quiet || exit_needs_patch) && want_analysis {
@@ -4156,27 +4289,6 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             func_context,
             &ignore,
         )?;
-        // `diff --cached` reads the index, so each blob `diff_populate_filespec()` reads by
-        // id first goes through `reuse_worktree_file()`, whose `would_convert_to_git()`
-        // (diff.c:4409) asks `convert_attrs()`'s one check about the path. The other modes
-        // answer that check elsewhere: a tree-to-tree diff reads no index, and a worktree
-        // diff converts its worktree side.
-        if cached {
-            let index = repo.index_or_empty()?;
-            let mut convert = crate::untracked_cache::Convert::new(&repo, &index)?;
-            for d in deltas[..analyzed].iter().filter(|d| !d.unmerged) {
-                if let Some((_, kind)) = d.old {
-                    if kind != EntryKind::Commit {
-                        convert.would_convert_to_git(d.old_path().as_bstr());
-                    }
-                }
-                if let NewSide::Blob(_, kind) = d.new {
-                    if kind != EntryKind::Commit {
-                        convert.would_convert_to_git(d.path.as_bstr());
-                    }
-                }
-            }
-        }
     }
     // `builtin_checkdiff()` (diff.c:4296-4307) runs xdiff with its own zeroed
     // `xpp`/`xecfg`: `xpp.flags = 0`, no `ignore_regex`, `ctxlen = 1`. So neither
@@ -4210,9 +4322,29 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             false,
             false,
             false,
-            &IgnoreOpts::default(),
+            &IgnoreOpts { loaded: true, ..IgnoreOpts::default() },
         )?),
         false => None,
+    };
+
+    let passes: Vec<super::filespec::Pass> = {
+        use super::filespec::Pass;
+        let shown = !quiet || exit_needs_patch;
+        [
+            (names_need_patch || exit_needs_patch, Pass::Patch),
+            (shown && check, Pass::Check),
+            (shown && counts, Pass::Stat),
+            (shown && want_dirstat && !dirstat.by_line && !dirstat.by_file, Pass::Dirstat),
+            (shown && !exit_needs_patch && fmt & F_PATCH != 0, Pass::Patch),
+        ]
+        .into_iter()
+        .filter_map(|(runs, pass)| runs.then_some(pass))
+        .collect()
+    };
+    let flushed: Vec<_> = deltas.iter().take(analyzed).filter_map(Delta::flush_pair).collect();
+    // A diff of two trees or two blobs reads no index.
+    let flush_order = |held: Vec<crate::unpack_sparse::Lookup>| {
+        super::filespec::flush_lookups(&repo, cached || worktree_mode, &flushed, &passes, &held)
     };
 
     // `external_diff()` (diff.c:5026), read once for the whole command as git's
@@ -4480,6 +4612,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
             let analysis = check_analyses.as_ref().and_then(|a| a.get(i)).unwrap_or(analysis);
             found |= report_whitespace_to(&mut buf, delta, analysis, rule, marker_size, &colors);
         }
+        lookups.replace(flush_order);
         // `checkdiff_consume()` writes through `emit_line()` like every other
         // format, so `--line-prefix` reaches these lines too.
         let buf = apply_line_prefix(buf, &line_prefix);
@@ -4562,7 +4695,7 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
         // count, so the unhashable pair ends the command ahead of the whole block
         // and of everything after it.
         let halted = unhashable.is_some()
-            && (names_need_patch || fmt & (F_NUMSTAT | F_DIFFSTAT | F_SHORTSTAT) != 0);
+            && (names_need_patch || counts);
         if !halted && fmt & (F_NUMSTAT | F_DIFFSTAT | F_SHORTSTAT) != 0 {
             let stat_pairs = diffstat_pairs(&deltas, &analyses);
             // `compute_diffstat()` (diff.c:7168) *assigns* `found_changes` from the
@@ -4841,9 +4974,11 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
                             blank_at_eof: an.blank_at_eof,
                             word_regex: driver_word_regex(
                                 &mut word_res,
-                                &delta.drivers,
+                                delta.drivers.one.as_deref(),
+                                delta.drivers.two.as_deref(),
                                 want_driver_words,
-                            )?,
+                            )
+                            .map_err(crate::fatal::die)?,
                         });
                         // Every `builtin_diff()` arm that emits a header or a hunk sets
                         // `o->found_changes`, so having written anything is the answer.
@@ -4955,8 +5090,10 @@ fn cmd_diff(args: &[String], refresh: &mut Option<gix::Repository>) -> Result<Ex
     // output format with `DIFF_FORMAT_NO_OUTPUT` (diff.c) — the combined half has
     // nothing to print either.
     if combined && !quiet {
-        emit_combined(&mut out, &repo, &combined_req, &paths, ctx, &r, &mut separator, &line_prefix, &colors)?;
+        emit_combined(&mut out, &repo, &combined_req, &paths, ctx, &r, &mut separator, &line_prefix, &colors, allow_textconv)?;
     }
+
+    lookups.replace(flush_order);
 
     // `--output=<file>` pointed git's output `FILE*` at a file back at parse time;
     // every rendered byte goes there instead of to stdout, while the exit status is
@@ -5250,6 +5387,9 @@ fn run_diffcore_rename(
         BTreeMap::new();
     // The worktree specs [`skip_stat_unmatch`] already read ([`Delta::populated`]).
     let mut populated_specs: BTreeSet<usize> = BTreeSet::new();
+    // The specs whose data it still holds. `diffcore_break()` frees what it held
+    // (diffcore-break.c:229-230).
+    let mut held_specs: BTreeSet<usize> = BTreeSet::new();
 
     for d in deltas.drain(..) {
         // `p->one->path`, which is `p->two->path` for every pair a tree, index or
@@ -5314,6 +5454,9 @@ fn run_diffcore_rename(
         new_sides.insert(two, clone_new_side(&d.new));
         if d.populated {
             populated_specs.insert(if d.old_worktree { one } else { two });
+        }
+        if opts.break_opt == -1 {
+            held_specs.extend([(d.judged.0, one), (d.judged.1, two)].into_iter().filter_map(|(held, spec)| held.then_some(spec)));
         }
         if d.dirty_submodule != 0 || d.new_commit.is_some() {
             submodule_state.insert(two, (d.dirty_submodule, d.new_commit, d.new_id));
@@ -5382,6 +5525,7 @@ fn run_diffcore_rename(
             textconv: None,
             unstripped: None,
             populated: populated_specs.contains(&p.one) || populated_specs.contains(&p.two),
+            judged: (one.judged || held_specs.contains(&p.one), two.judged || held_specs.contains(&p.two)),
         });
     }
     Ok(warnings)
@@ -5508,6 +5652,7 @@ fn collect_tree_index(
             textconv: None,
             unstripped: None,
             populated: false,
+            judged: (false, false),
         });
     }
     Ok(())
@@ -5522,10 +5667,14 @@ fn collect_tree_index(
 /// Past that lookup `index_fd()` asks for `core.bigFileThreshold` unless a required filter driver
 /// streams the path (object-file.c:952-957), so an unparsable value dies there, before anything
 /// is queued: [`super::read_tree::HashRefusal`].
-fn racy_content_check_attrs(repo: &gix::Repository, index: &gix::index::File, paths: &[String]) -> Result<()> {
+pub(super) fn racy_content_check_attrs(
+    repo: &gix::Repository,
+    index: &gix::index::File,
+    paths: &[impl AsRef<[u8]>],
+) -> Result<()> {
     use gix::index::entry::Flags;
     let Some(workdir) = repo.workdir() else { return Ok(()) };
-    let patterns: Vec<BString> = paths.iter().map(|p| BString::from(p.as_str())).collect();
+    let patterns: Vec<BString> = paths.iter().map(|p| BString::from(p.as_ref())).collect();
     let Ok(mut ps) = repo.pathspec(
         false,
         &patterns,
@@ -5706,6 +5855,9 @@ struct BlobOperand {
     ///                 blob[0]->mode = mode;
     /// ```
     kind: EntryKind,
+    /// Whether the name carried a path, and so a mode: without one `builtin_diff_b_f()` takes both
+    /// from the file it compares with.
+    found: bool,
 }
 
 /// Resolve one blob operand's `oc.path` and `oc.mode`.
@@ -5719,6 +5871,7 @@ fn blob_operand(repo: &gix::Repository, name: &str, id: ObjectId) -> BlobOperand
         id,
         path: BString::from(name),
         kind: EntryKind::Blob,
+        found: false,
     };
     let Ok(canonical) = crate::objpath::canonical_paths(repo, name) else {
         return fallback;
@@ -5736,6 +5889,7 @@ fn blob_operand(repo: &gix::Repository, name: &str, id: ObjectId) -> BlobOperand
                 id,
                 path: BString::from(path),
                 kind: mode.unwrap_or(EntryKind::Blob),
+                found: true,
             }
         }
         crate::objpath::Split::Tree { rev, path } => {
@@ -5748,6 +5902,7 @@ fn blob_operand(repo: &gix::Repository, name: &str, id: ObjectId) -> BlobOperand
                 id,
                 path: BString::from(path),
                 kind: kind.unwrap_or(EntryKind::Blob),
+                found: true,
             }
         }
         _ => fallback,
@@ -6040,7 +6195,7 @@ fn collect_index_worktree(
                 patch_kind,
                 result_deleted,
                 convert_result,
-                textconv: false,
+                binary: None,
                 id,
                 bytes,
                 parents,
@@ -6068,6 +6223,7 @@ fn collect_index_worktree(
             textconv: None,
             unstripped: None,
             populated: false,
+            judged: (false, false),
         });
         // ```c
         // pair = diff_unmerge(&revs->diffopt, ce->name);
@@ -7370,7 +7526,7 @@ pub(crate) fn commit_patches(
     }
 
     let cursor = std::sync::atomic::AtomicUsize::new(0);
-    let mut done: Vec<(usize, Vec<u8>)> = Vec::with_capacity(jobs.len());
+    let mut done: Vec<(usize, (Vec<u8>, Vec<crate::unpack_sparse::Lookup>))> = Vec::with_capacity(jobs.len());
     let mut failure: Option<anyhow::Error> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -7378,7 +7534,7 @@ pub(crate) fn commit_patches(
             let proto = repo.clone();
             let cursor = &cursor;
             let matcher = &matcher;
-            handles.push(scope.spawn(move || -> Result<Vec<(usize, Vec<u8>)>> {
+            handles.push(scope.spawn(move || -> Result<Vec<(usize, (Vec<u8>, Vec<crate::unpack_sparse::Lookup>))>> {
                 let repo = proto;
                 let mut cache = repo.diff_resource_cache_for_tree_diff()?;
                 let r = patch_render(&repo, opts);
@@ -7388,10 +7544,10 @@ pub(crate) fn commit_patches(
                 loop {
                     let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((id, parent)) = jobs.get(i) else { break };
-                    mine.push((
-                        i,
-                        commit_patch_with(&repo, &mut cache, &mut checks, &r, *id, *parent, opts, specs.as_mut(), follow, None)?,
-                    ));
+                    let (patch, lookups) = crate::unpack_sparse::record_lookups(|| {
+                        commit_patch_with(&repo, &mut cache, &mut checks, &r, *id, *parent, opts, specs.as_mut(), follow, None)
+                    });
+                    mine.push((i, (patch?, lookups)));
                 }
                 Ok(mine)
             }));
@@ -7415,7 +7571,9 @@ pub(crate) fn commit_patches(
     }
 
     let mut out: Vec<Vec<u8>> = vec![Vec::new(); jobs.len()];
-    for (i, patch) in done {
+    done.sort_unstable_by_key(|(i, _)| *i);
+    for (i, (patch, lookups)) in done {
+        crate::unpack_sparse::replay_lookups(repo, lookups);
         out[i] = patch;
     }
     Ok(out)
@@ -7424,6 +7582,9 @@ pub(crate) fn commit_patches(
 /// One commit's patch computed ahead of its record: what git would have printed to stderr while it
 /// read the commit's objects, and the patch, or how `log_tree_diff()` ended for it.
 pub(crate) struct Ahead {
+    /// The attribute lookups the patch made, whose `.gitattributes` reads report when the record is
+    /// due.
+    pub(crate) lookups: Vec<crate::unpack_sparse::Lookup>,
     pub(crate) errors: Vec<String>,
     pub(crate) patch: Result<Vec<u8>>,
     /// What the commit's `diffcore_rename()` left for `diff_warn_rename_limit()`.
@@ -7433,8 +7594,11 @@ pub(crate) struct Ahead {
 impl Ahead {
     /// Work `f` that runs ahead of git's order, its `die()` and `error()` lines held for the record.
     pub(crate) fn run(f: impl FnOnce() -> Result<Vec<u8>>) -> Ahead {
-        let (patch, errors) = gix::odb::store::capture_errors(|| gix::odb::store::defer_die(f));
+        let ((patch, errors), lookups) = crate::unpack_sparse::record_lookups(|| {
+            gix::odb::store::capture_errors(|| gix::odb::store::defer_die(f))
+        });
         Ahead {
+            lookups,
             errors,
             patch: patch.unwrap_or_else(|message| Err(crate::fatal::die(message))),
             rename_warn: Default::default(),
@@ -7443,7 +7607,7 @@ impl Ahead {
 
     /// The slot of a commit with no patch to compute.
     pub(crate) fn empty() -> Ahead {
-        Ahead { errors: Vec::new(), patch: Ok(Vec::new()), rename_warn: Default::default() }
+        Ahead { lookups: Vec::new(), errors: Vec::new(), patch: Ok(Vec::new()), rename_warn: Default::default() }
     }
 }
 
@@ -7670,7 +7834,8 @@ fn commit_deltas(
     // `userdiff_find_by_path()` runs on `attr_path`, which `run_diff()` captures
     // *before* `strip_prefix()` (diff.c:5036-5038) — so the lookup has to happen
     // while the pairs still carry their repository-relative names.
-    resolve_drivers(drivers, &mut deltas)?;
+    // git makes the lookup as it flushes each pair, which is when the caller's renderer makes its.
+    crate::unpack_sparse::record_lookups(|| resolve_drivers(drivers, &mut deltas)).0?;
 
     // `diffcore_order()`, the last step of `diffcore_std()` (diff.c:7519-7520),
     // on the repository-relative names `--relative` has not shortened yet.
@@ -7736,6 +7901,7 @@ pub(crate) fn commit_dirstat(
         let counts_content = !matches!(status_char(delta), b'A' | b'D') && !delta.dirstat_oid_unchanged();
         if ds.by_line || (!ds.by_file && counts_content) {
             crate::userdiff::check_attr_source(repo)?;
+            crate::unpack_sparse::check_attrs(repo, crate::unpack_sparse::Check::Diff, delta.path.as_bstr());
         }
         let an = analyze(
             &mut cache,
@@ -7760,6 +7926,7 @@ pub(crate) fn commit_dirstat(
                 lines: opts.ignore_lines.clone(),
                 inter_hunk_ctx: opts.inter_hunk_ctx,
                 irreversible_delete: opts.irreversible_delete,
+                loaded: false,
             },
         )?;
         let damage = if !ds.by_line && delta.dirstat_oid_unchanged() {
@@ -7810,6 +7977,7 @@ fn commit_patch_with(
 ) -> Result<Vec<u8>> {
     let drivers = checks.drivers()?;
     let mut deltas = commit_deltas(repo, cache, drivers, commit_id, parent, opts, specs, follow, true, warn)?;
+    let lookups = crate::unpack_sparse::HeldLookups::new(repo);
     // `fill_textconv()` lives in `builtin_diff()`, so only the patch renderer starts
     // a converter — `commit_dirstat()` shares `commit_deltas` and must not. A
     // tree-to-tree diff has no worktree side, so no filespec is ever read by path.
@@ -7959,7 +8127,7 @@ fn commit_patch_with(
             // A worktree side never arises for a tree diff, so `workdir` is `None`. The pair is
             // read inside `diff_flush()`, so a read that dies here dies with the header and the
             // pairs before this one already written (diff.c:6980-6990, :4596-4598).
-            let an = gix::odb::store::catch_die(|| analyze(
+            let an = gix::odb::store::catch_die(|| checks.refused_threshold(delta, opts, r).and_then(|()| analyze(
                 cache,
                 &repo.objects,
                 delta,
@@ -7980,8 +8148,9 @@ fn commit_patch_with(
                     lines: opts.ignore_lines.clone(),
                     inter_hunk_ctx: opts.inter_hunk_ctx,
                     irreversible_delete: opts.irreversible_delete,
+                    loaded: r.binary,
                 },
-            ))
+            )))
             .unwrap_or_else(|message| Err(crate::fatal::die(message)));
             let an = match an {
                 Ok(an) => an,
@@ -8039,7 +8208,13 @@ fn commit_patch_with(
                 files.push(diff_color::FilePaint {
                     ws_rule: file_ws_rule,
                     blank_at_eof: an.blank_at_eof,
-                    word_regex: driver_word_regex(&mut word_res, &delta.drivers, want_driver_words)?,
+                    word_regex: driver_word_regex(
+                        &mut word_res,
+                        delta.drivers.one.as_deref(),
+                        delta.drivers.two.as_deref(),
+                        want_driver_words,
+                    )
+                    .map_err(crate::fatal::die)?,
                 });
             }
         }
@@ -8055,6 +8230,10 @@ fn commit_patch_with(
         diff_color::FilePaint::new(ws_rule),
         &opts.extra,
     ));
+    lookups.replace(|held| {
+        let pairs: Vec<_> = deltas.iter().filter_map(Delta::flush_pair).collect();
+        super::filespec::flush_lookups(repo, false, &pairs, &[super::filespec::Pass::Patch], &held)
+    });
     Ok(out)
 }
 
@@ -8130,7 +8309,8 @@ pub(crate) fn line_range_patch(
             false,
             r.binary,
             false,
-            &IgnoreOpts::default(),
+            // `fill_line_ends()` (line-log.c:247-256) loaded both sides while it tracked them.
+            &IgnoreOpts { loaded: true, ..IgnoreOpts::default() },
         )?;
         let rule = text_arm_ws_rule(checks.ws_rules(), &delta, &an, &r);
         let before = out.len();
@@ -8263,14 +8443,41 @@ pub(crate) struct Unhashable {
     pub(crate) index: usize,
     /// `one->path`, the repository-relative name `index_path()` opened.
     path: BString,
-    err: std::io::Error,
+    cause: Unfillable,
+}
+
+/// What ends a command at an [`Unhashable`] pair.
+enum Unfillable {
+    /// `open()` of the worktree side failed.
+    Open(std::io::Error),
+    /// `core.bigFileThreshold` does not parse, in the words of the `die()`.
+    Threshold(String),
 }
 
 impl Unhashable {
     /// The `error:` line, then the fatal error that ends the command with 128.
     pub(crate) fn die(self) -> anyhow::Error {
-        eprintln!("error: open(\"{}\"): {}", self.path, crate::external::strerror(&self.err));
-        crate::fatal::die(format!("cannot hash {}", self.path))
+        match self.cause {
+            Unfillable::Open(err) => {
+                eprintln!("error: open(\"{}\"): {}", self.path, crate::external::strerror(&err));
+                crate::fatal::die(format!("cannot hash {}", self.path))
+            }
+            Unfillable::Threshold(message) => crate::fatal::die(message),
+        }
+    }
+
+    /// The earlier of `open` and the first pair of `pairs` whose flush asks for a
+    /// `core.bigFileThreshold` that does not parse ([`super::filespec::first_threshold_refusal`]).
+    pub(crate) fn or_threshold<'a>(
+        open: Option<Self>,
+        repo: &gix::Repository,
+        pairs: impl Iterator<Item = Option<(super::filespec::Side<'a>, super::filespec::Side<'a>, super::filespec::Flush)>>,
+    ) -> Result<Option<Self>> {
+        let ahead = open.as_ref().map_or(usize::MAX, |u| u.index);
+        Ok(match super::filespec::first_threshold_refusal(repo, pairs.take(ahead))? {
+            Some((index, message)) => Some(Unhashable { index, path: BString::default(), cause: Unfillable::Threshold(message) }),
+            None => open,
+        })
     }
 }
 
@@ -8288,7 +8495,7 @@ pub(crate) fn unhashable_worktree_file(
         return None;
     }
     let err = std::fs::File::open(&full).err()?;
-    Some(Unhashable { index, path: path.clone(), err })
+    Some(Unhashable { index, path: path.clone(), cause: Unfillable::Open(err) })
 }
 
 /// The first queued pair whose worktree side [`unhashable_worktree_file`] rejects.
@@ -8676,15 +8883,20 @@ fn analyze(
     // checks `userdiff_find_by_path()` and `convert_attrs()` own, whose stacks the
     // driver lookup and the worktree filters already hold here, so the platform's
     // parse is one git never makes and reports nothing (attr.c:910-913).
-    let (old_null, new_null) = gix::attrs::search::without_parse_reports(|| -> Result<(bool, bool)> {
+    let limit = cache.filter.options.large_file_threshold_bytes;
+    let read = gix::attrs::search::without_parse_reports(|| -> Result<(bool, bool)> {
         // Whether each side's read came back `NULL`.
         let (mut old_null, mut new_null) = (false, false);
+        // A side whose data is loaded, or whose `is_binary` is settled, is not weighed by its
+        // size (diff.c:3698-3706).
+        cache.filter.options.large_file_threshold_bytes = if ignore.loaded || delta.judged.0 { 0 } else { limit };
         match delta.old {
             Some((id, k)) => old_null = read_side(cache, (id, k), old_side_path, ResourceKind::OldOrSource, objects, null)?,
             // An addition's pre-image is git's invalid filespec — `diff_populate_filespec()`
             // returns an empty one without touching the worktree. See [`set_absent_resource`].
             None => set_absent_resource(cache, ResourceKind::OldOrSource, old_kind, old_side_path, objects, null)?,
         };
+        cache.filter.options.large_file_threshold_bytes = if ignore.loaded || delta.judged.1 { 0 } else { limit };
         match &delta.new {
             NewSide::Blob(id, k) => {
                 new_null = read_side(cache, (*id, *k), path, ResourceKind::NewOrDestination, objects, null)?;
@@ -8700,7 +8912,9 @@ fn analyze(
             }
         };
         Ok((old_null, new_null))
-    })?;
+    });
+    cache.filter.options.large_file_threshold_bytes = limit;
+    let (old_null, new_null) = read?;
     // A `NULL` side facing another `NULL` side or an invalid one is two empty buffers to xdiff,
     // which the platform cannot be handed as two absent resources; `fill_mmfile()` populates each
     // `NULL` side once more first, the two ids differing (diff.c:681-695, 4190-4235).
@@ -9210,21 +9424,13 @@ fn pickaxe_textconv(
 /// `!textconv_<side> && diff_filespec_is_binary(o->repo, p-><side>)`, the half of the
 /// `-G` guard that applies to one side (diffcore-pickaxe.c:166-167).
 ///
-/// `diff_filespec_is_binary()` (diff.c:3712-3733) takes the driver's `binary`
-/// tri-state when it is not `-1` and otherwise sniffs the buffer for a NUL in the
-/// first 8000 bytes; a side with no data at all is not binary.
-///
-/// Not modelled: the boolean attribute forms. `userdiff_find_by_path()`
-/// (userdiff.c:540-542) answers `driver_false`, whose `.binary` is 1, for a path
-/// marked `-diff`, so git calls such a path binary whatever its bytes are. The
-/// attribute reader behind [`super::cat_file::Textconv::driver_name`] reports only
-/// *named* drivers, so a `-diff` path is sniffed here instead — visible only as
-/// `git log -G<re>` still considering a `-diff` text file.
+/// A side with no data at all is not binary; the rest is
+/// [`super::cat_file::Textconv::filespec_is_binary`].
 fn pickaxe_binary_side(
-    repo: &gix::Repository,
     conv: &mut super::cat_file::Textconv<'_>,
     path: &BString,
     side: &PickaxeSide,
+    judged: bool,
 ) -> Result<bool> {
     if side.converted {
         return Ok(false);
@@ -9232,16 +9438,7 @@ fn pickaxe_binary_side(
     let Some(data) = side.side.as_deref() else {
         return Ok(false);
     };
-    if let Some(name) = conv.driver_name(path.as_bstr())? {
-        // `parse_tristate()` (userdiff.c:471): `auto` is the `-1` that means "work it
-        // out", anything else is `git_config_bool`.
-        if let Some(v) = super::cat_file::diff_driver_config(repo, &name, "binary") {
-            if !v.trim().eq_ignore_ascii_case("auto") {
-                return Ok(crate::userdiff::config_bool(&v));
-            }
-        }
-    }
-    Ok(looks_binary(data))
+    conv.filespec_is_binary(path.as_bstr(), data, judged)
 }
 
 /// The bytes of a worktree path, with a symlink contributing its target — which is
@@ -10462,6 +10659,8 @@ fn render_patch(
 
     if an.binary && !r.text {
         match (r.binary, &an.images) {
+            // Equal sides end at the header (diff.c:3950-3956, :3971-3977).
+            _ if !content_differs => {}
             // `emit_binary_diff()`: no `---`/`+++` pair, just the payload.
             (true, Some((one, two))) => super::binary_patch::emit(
                 out,
@@ -10844,9 +11043,10 @@ pub(crate) struct CombinedPath {
     /// symlink, so `show_patch_diff()` runs it through `convert_to_git()` before
     /// diffing (combine-diff.c:1097-1107). Never set for a tree result.
     convert_result: bool,
-    /// The result and every parent were read through the path's textconv program
-    /// ([`convert_combined_results`]), which makes `is_binary` 0 (combine-diff.c:1130-1131).
-    textconv: bool,
+    /// What the path's driver says `is_binary` is (combine-diff.c:1129-1132): `Some(false)` under a
+    /// textconv program, else its `binary`; `None` leaves it to the content. Set by
+    /// [`convert_combined_results`].
+    binary: Option<bool>,
     id: ObjectId,
     bytes: Vec<u8>,
     parents: Vec<CombinedSide>,
@@ -11174,7 +11374,7 @@ fn generic_path_set(
             patch_kind: kind,
             result_deleted: false,
             convert_result: false,
-            textconv: false,
+            binary: None,
             id,
             bytes: read(kind, id)?,
             parents,
@@ -11253,7 +11453,7 @@ fn combined_path_set(
         if shared_with_a_parent {
             continue;
         }
-        out.push(CombinedPath { path, kind, patch_kind: kind, result_deleted: false, convert_result: false, textconv: false, id, bytes, parents });
+        out.push(CombinedPath { path, kind, patch_kind: kind, result_deleted: false, convert_result: false, binary: None, id, bytes, parents });
     }
     Ok(out)
 }
@@ -11519,24 +11719,26 @@ fn convert_combined_results(
     repo: &gix::Repository,
     set: &mut [CombinedPath],
     allow_textconv: bool,
+    // `working_tree_file` (combine-diff.c:1014).
+    worktree: bool,
 ) -> Result<Option<(usize, anyhow::Error)>> {
     let mut filter: Option<super::convert_to_git::WorktreeFilter> = None;
     let mut drivers: Option<DriverCache<'_>> = None;
     let mut caches: std::collections::HashMap<String, super::notes::Cache> = std::collections::HashMap::new();
     for (at, cp) in set.iter_mut().enumerate() {
-        if allow_textconv {
-            let lookup = match &mut drivers {
-                Some(l) => l,
-                none => none.insert(DriverCache::new(repo)?),
-            };
-            let driver = lookup.for_path(cp.path.as_bstr()).map_err(crate::fatal::die)?;
-            if let Some(program) = driver.as_ref().and_then(|d| d.settings.textconv.clone()) {
-                match combined_textconv(repo, lookup, &mut caches, driver.as_deref(), &program, cp) {
-                    Ok(()) => continue,
-                    Err(e) => return Ok(Some((at, e))),
-                }
+        let lookup = match &mut drivers {
+            Some(l) => l,
+            none => none.insert(DriverCache::new(repo)?),
+        };
+        let driver = lookup.for_path(cp.path.as_bstr()).map_err(crate::fatal::die)?;
+        let program = driver.as_ref().and_then(|d| d.settings.textconv.clone());
+        if let Some(program) = program.filter(|_| allow_textconv) {
+            match combined_textconv(repo, lookup, &mut caches, driver.as_deref(), &program, cp, worktree) {
+                Ok(()) => continue,
+                Err(e) => return Ok(Some((at, e))),
             }
         }
+        cp.binary = lookup.textconv().binary_attr(cp.path.as_bstr())?;
         if !cp.convert_result {
             continue;
         }
@@ -11553,9 +11755,9 @@ fn convert_combined_results(
     Ok(None)
 }
 
-/// [`convert_combined_results`]'s textconv arm for one worktree-result path: the
-/// result first, as `show_patch_diff()` reads it, then each parent as
-/// `combine_diff()` does.
+/// [`convert_combined_results`]'s textconv arm for one path: the result first, as
+/// `show_patch_diff()` reads it, then each parent as `combine_diff()` does, both through
+/// `grab_blob()`, which leaves a gitlink and a null id alone (combine-diff.c:313-326).
 fn combined_textconv(
     repo: &gix::Repository,
     drivers: &mut DriverCache<'_>,
@@ -11563,7 +11765,15 @@ fn combined_textconv(
     driver: Option<&crate::userdiff::Driver>,
     program: &str,
     cp: &mut CombinedPath,
+    worktree: bool,
 ) -> Result<()> {
+    if !worktree {
+        cp.binary = Some(false);
+        if cp.kind != Some(EntryKind::Commit) && !cp.id.is_null() {
+            cp.bytes = cached_textconv(repo, drivers, caches, driver, program, cp.path.as_bstr(), Some(cp.id), &cp.bytes)?;
+        }
+        return combined_parents_textconv(repo, drivers, caches, driver, program, cp);
+    }
     // `else if (textconv)` sits below the `lstat()`, symlink and directory arms
     // (combine-diff.c:1046-1068), so only a regular file reaches it, and a missing
     // one is still `deleted_file:`.
@@ -11577,27 +11787,40 @@ fn combined_textconv(
     cp.bytes = cached_textconv(repo, drivers, caches, driver, program, cp.path.as_bstr(), None, &cp.bytes)?;
     cp.patch_kind = cp.kind;
     cp.convert_result = false;
+    cp.binary = Some(false);
+    combined_parents_textconv(repo, drivers, caches, driver, program, cp)
+}
+
+/// `combine_diff()`'s `grab_blob()` of each parent under a textconv program
+/// (combine-diff.c:439).
+fn combined_parents_textconv(
+    repo: &gix::Repository,
+    drivers: &mut DriverCache<'_>,
+    caches: &mut std::collections::HashMap<String, super::notes::Cache>,
+    driver: Option<&crate::userdiff::Driver>,
+    program: &str,
+    cp: &mut CombinedPath,
+) -> Result<()> {
     for p in cp.parents.iter_mut() {
         if p.kind == Some(EntryKind::Commit) || p.id.is_null() {
             continue;
         }
         p.bytes = cached_textconv(repo, drivers, caches, driver, program, cp.path.as_bstr(), Some(p.id), &p.bytes)?;
     }
-    cp.textconv = true;
     Ok(())
 }
 
 /// One `diff-files -c|--cc` path as `show_patch_diff()` read it (combine-diff.c:
 /// 1029-1131): `elem->mode` after the worktree read (`None` for `deleted_file:`),
 /// the result bytes `convert_to_git()` or the textconv program left,
-/// `result_deleted`, each parent as `grab_blob()` read it, and whether textconv
-/// ran, which makes the path never binary.
+/// `result_deleted`, each parent as `grab_blob()` read it, and what the path's driver
+/// says about it being binary.
 pub(crate) struct WorktreeCombinedResult {
     pub(crate) mode: Option<EntryKind>,
     pub(crate) bytes: Vec<u8>,
     pub(crate) deleted: bool,
     pub(crate) parents: Vec<Vec<u8>>,
-    pub(crate) textconv: bool,
+    pub(crate) binary: Option<bool>,
 }
 
 /// The reads `show_patch_diff()` makes for `run_diff_files()`'s two-stage paths
@@ -11633,13 +11856,13 @@ pub(crate) fn worktree_combined_results(
             patch_kind,
             result_deleted,
             convert_result,
-            textconv: false,
+            binary: None,
             id: null,
             bytes,
             parents,
         });
     }
-    let died = convert_combined_results(repo, &mut set, allow_textconv)?;
+    let died = convert_combined_results(repo, &mut set, allow_textconv, true)?;
     let results = set
         .into_iter()
         .map(|cp| WorktreeCombinedResult {
@@ -11647,7 +11870,7 @@ pub(crate) fn worktree_combined_results(
             bytes: cp.bytes,
             deleted: cp.result_deleted,
             parents: cp.parents.into_iter().map(|p| p.bytes).collect(),
-            textconv: cp.textconv,
+            binary: cp.binary,
         })
         .collect();
     Ok((results, died))
@@ -11767,7 +11990,7 @@ fn oneway_combined_path(
         patch_kind,
         result_deleted,
         convert_result,
-        textconv: false,
+        binary: None,
         id,
         bytes,
         parents,
@@ -11853,7 +12076,7 @@ pub(crate) fn diff_index_combined_output(
     if !patch {
         return Ok((out, None));
     }
-    let died = convert_combined_results(repo, set, allow_textconv)?;
+    let died = convert_combined_results(repo, set, allow_textconv, true)?;
     let shown = died.as_ref().map_or(set.len(), |(at, _)| *at);
     let hash_len = repo.object_hash().len_in_hex();
     let abbrev = match full_index {
@@ -11892,6 +12115,7 @@ fn emit_combined(
     separator: &mut bool,
     line_prefix: &[u8],
     colors: &diff_color::DiffColors,
+    allow_textconv: bool,
 ) -> Result<()> {
     // `-s` / `--no-patch` is an assignment, so it leaves nothing to serve unless a
     // later format flag put a bit back.
@@ -11924,6 +12148,9 @@ fn emit_combined(
     }
 
     if req.fmt & F_PATCH != 0 {
+        if let Some((_, died)) = convert_combined_results(repo, &mut set, allow_textconv, false)? {
+            return Err(died);
+        }
         if *separator {
             // `printf("%s%c", diff_line_prefix(opt), opt->line_termination)`
             // (combine-diff.c:1621): under `-z` that terminator is a NUL.
@@ -11986,6 +12213,11 @@ pub(crate) fn merge_combined_names(
         .collect())
 }
 
+/// `diff_tree_combined()`'s refusal of `-I`, made before the commit's own header
+/// (combine-diff.c:1495-1497).
+pub(crate) const COMBINED_IGNORE_LINES: &str =
+    "combined diff and '--ignore-matching-lines' cannot be used together";
+
 /// The four `show_combined_header()` inputs that are not the path set: git reads
 /// them straight off `diff_options`/`rev_info` (combine-diff.c:931-933, :985).
 ///
@@ -12006,6 +12238,8 @@ pub(crate) struct CombinedHeaderOpts {
     pub(crate) b_prefix: Vec<u8>,
     /// `rev->combined_all_paths`: one `--- <prefix><path>` per parent.
     pub(crate) all_paths: bool,
+    /// `opt->flags.allow_textconv` (combine-diff.c:1034-1035).
+    pub(crate) textconv: bool,
     /// `find_paths_generic()`'s per-parent options when `need_generic_pathscan`
     /// holds, `None` for `find_paths_multitree()`: see [`PatchOpts::generic_scan`].
     pub(crate) scan: Option<GenericScan>,
@@ -12018,6 +12252,7 @@ impl Default for CombinedHeaderOpts {
             a_prefix: b"a/".to_vec(),
             b_prefix: b"b/".to_vec(),
             all_paths: false,
+            textconv: false,
             scan: None,
         }
     }
@@ -12049,6 +12284,7 @@ impl CombinedHeaderOpts {
             a_prefix,
             b_prefix,
             all_paths,
+            textconv: o.allow_textconv,
             scan: o.generic_scan(repo, generic_filter),
         }
     }
@@ -12135,7 +12371,10 @@ pub(crate) fn combined_trees_patch_painted(
     colors: &diff_color::DiffColors,
     hdr: &CombinedHeaderOpts,
 ) -> Result<Vec<u8>> {
-    let set = tree_combined_path_set(repo, result_tree, parent_trees, paths, hdr.scan.as_ref(), hdr.all_paths)?;
+    let mut set = tree_combined_path_set(repo, result_tree, parent_trees, paths, hdr.scan.as_ref(), hdr.all_paths)?;
+    if let Some((_, died)) = convert_combined_results(repo, &mut set, hdr.textconv, false)? {
+        return Err(died);
+    }
     // `show_combined_header()` (combine-diff.c:933): `opt->flags.full_index` picks
     // the whole hex, everything else `DEFAULT_ABBREV` — which `core.abbrev` moves.
     let hexsz = repo.object_hash().len_in_hex();
@@ -12197,9 +12436,10 @@ fn combined_patch(
         // `buffer_is_binary()` over the result and every parent (combine-diff.c:
         // 1132-1147): a binary path gets the header without its `---`/`+++` pair and
         // `Binary files differ`, and no line diff is run for it.
-        // `if (textconv) is_binary = 0;` comes first (combine-diff.c:1130-1131).
-        let binary =
-            !cp.textconv && (looks_binary(&cp.bytes) || cp.parents.iter().any(|p| looks_binary(&p.bytes)));
+        // The path's driver answers first (combine-diff.c:1129-1132).
+        let binary = cp
+            .binary
+            .unwrap_or_else(|| looks_binary(&cp.bytes) || cp.parents.iter().any(|p| looks_binary(&p.bytes)));
         // `deleted_file:` (combine-diff.c:1111-1116): a worktree result that `lstat()`
         // cannot find is `result_deleted`, which `combine_diff()` and `dump_sline()`
         // both return on at once (combine-diff.c:436-437, 767-768) — the header is
@@ -13112,7 +13352,10 @@ impl<'repo> WsRules<'repo> {
     }
 
     fn check_stack(repo: &'repo gix::Repository) -> Option<gix::AttributeStack<'repo>> {
-        repo.index_or_empty().ok().and_then(|index| {
+        let index = repo.index_or_empty().ok()?;
+        // Quiet: the checks report through the stacks the process shares
+        // ([`crate::unpack_sparse::check_attrs`]).
+        gix::attrs::search::without_parse_reports(|| {
             repo.attributes_only(
                 &index,
                 gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
@@ -13158,6 +13401,9 @@ impl<'repo> WsRules<'repo> {
         let Some(stack) = self.marker_stack.get_or_insert_with(|| Self::check_stack(repo)).as_mut() else {
             return default;
         };
+        crate::unpack_sparse::check_attrs(repo, crate::unpack_sparse::Check::MarkerSize, path);
+        let path = super::cat_file::attr_lookup_path(path);
+        let path = path.as_ref();
         let mode = Some(gix::index::entry::Mode::FILE);
         if stack.at_entry(path, mode).is_err() {
             return default;
@@ -13181,6 +13427,9 @@ impl<'repo> WsRules<'repo> {
         if path.is_empty() {
             return WsAttr::Unspecified;
         }
+        crate::unpack_sparse::check_attrs(self.repo, crate::unpack_sparse::Check::Whitespace, path);
+        let path = super::cat_file::attr_lookup_path(path);
+        let path = path.as_ref();
         let Some(stack) = self.stack.as_mut() else {
             return WsAttr::Unspecified;
         };
@@ -13357,6 +13606,7 @@ pub(crate) fn commit_check(
     // `builtin_checkdiff()` asks `whitespace_rule()` per pair (diff.c:4297), so the
     // `whitespace` gitattribute reaches a history verb's `--check` the same way it
     // reaches `git diff --check`.
+    let lookups = crate::unpack_sparse::HeldLookups::new(repo);
     let ws_rules = checks.ws_rules();
     let mut found = false;
     for queued in &deltas {
@@ -13389,6 +13639,7 @@ pub(crate) fn commit_check(
                     lines: opts.ignore_lines.clone(),
                     inter_hunk_ctx: opts.inter_hunk_ctx,
                     irreversible_delete: opts.irreversible_delete,
+                    loaded: true,
                 },
             )?;
             let rule = ws_rules.rule(delta.path.as_bstr()).map_err(|msg| died_in_flush(crate::fatal::die(msg), out.clone()))?;
@@ -13396,6 +13647,10 @@ pub(crate) fn commit_check(
             found |= report_whitespace_to(out, delta, &an, rule, marker_size, colors);
         }
     }
+    lookups.replace(|held| {
+        let pairs: Vec<_> = deltas.iter().filter_map(Delta::flush_pair).collect();
+        super::filespec::flush_lookups(repo, false, &pairs, &[super::filespec::Pass::Check], &held)
+    });
     Ok(found)
 }
 

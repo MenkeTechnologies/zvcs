@@ -12,7 +12,7 @@ use gix::objs::{Kind, TreeRefIter};
 use gix::prelude::ObjectIdExt;
 use gix::revision::plumbing::Spec as RevSpec;
 
-use super::filespec::{content_of, count_changed_lines_ws, fill_mmfile_again, filespec_is_binary, is_binary, populate};
+use super::filespec::{content_of, count_changed_lines_ws, fill_mmfile_again, is_binary, populate};
 use super::diff_color;
 use super::diffstat::{self, StatWidths};
 use super::line_log;
@@ -3636,7 +3636,7 @@ fn show_commit<'a>(
         };
         let mut warn = super::diffcore_rename::Warnings::default();
         let mut paths_against = |parent: Option<ObjectId>| -> Result<Vec<Vec<u8>>> {
-            let queue = collect_changes(repo, commit, parent, &disp.patch, &mut warn, specs.as_ref(), false, disp.attr_checks)?;
+            let queue = collect_changes(repo, commit, parent, &disp.patch, &mut warn, specs.as_ref(), false, false, disp.attr_checks)?;
             Ok(queue.into_iter().map(|f| f.path).collect())
         };
         use super::log::DiffMerges;
@@ -4165,6 +4165,9 @@ fn show_commit_record(
             disp.merges,
             super::log::DiffMerges::Combined | super::log::DiffMerges::DenseCombined
         );
+    if combined && !disp.patch.ignore_lines.is_empty() {
+        return Err(crate::fatal::die(super::diff::COMBINED_IGNORE_LINES));
+    }
     // The `} else return 0;` after it: a merge under neither `combine_merges` nor
     // `separate_merges` produces no diff at all, and `log_tree_commit()`'s
     // `always_show_header` then prints the header alone (log-tree.c:1151-1152,
@@ -4239,10 +4242,17 @@ fn show_commit_record(
                 selection,
                 Selection::Blocks { numstat, stat, shortstat, dirstat, .. } if numstat || stat || shortstat || dirstat
             );
-        let mut f = match collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), content, disp.attr_checks) {
+        let counts = matches!(
+            selection,
+            Selection::Blocks { numstat, stat, shortstat, dirstat, .. }
+                if numstat || stat || shortstat || dirstat && disp.dirstat.by_line
+        );
+        // `pickaxe_match()`'s guard for `-G` (diffcore-pickaxe.c:164-168).
+        let sizes = counts || pickaxe.g.is_some() && !disp.patch.text;
+        let mut f = match collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), content, sizes, disp.attr_checks) {
             Err(e) if !pickaxe_path && e.downcast_ref::<super::diff::DiedInFlush>().is_some() => {
                 flush_death = Some(e);
-                collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), false, disp.attr_checks)?
+                collect_changes(repo, commit, against, &disp.patch, &mut warn, specs.as_ref(), false, false, disp.attr_checks)?
             }
             res => res?,
         };
@@ -5047,6 +5057,7 @@ fn line_log_change(repo: &gix::Repository, pair: &line_log::Pair) -> FileChange 
         new_is_sub: matches!(pair.new, Some((_, EntryKind::Commit))),
         is_binary: false,
         mode_only: false,
+        judged: (false, false),
         added: 0,
         deleted: 0,
     }
@@ -5072,6 +5083,9 @@ struct FileChange {
     is_binary: bool,
     /// Set when only the mode changed, which suppresses the `index` line and hunks.
     mode_only: bool,
+    /// Whether `diffcore_rename()` settled each side's `is_binary` from its content, so that
+    /// `core.bigFileThreshold` is not asked about it ([`super::diffcore_rename::FileSpec::judged`]).
+    judged: (bool, bool),
     added: usize,
     deleted: usize,
 }
@@ -5095,6 +5109,9 @@ fn collect_changes(
     // Whether a format reads the blobs in `diff_flush()`: the count formats, the patch,
     // `--check`, or a whitespace rule the queue is re-tested under.
     content: bool,
+    // Whether `diff_filespec_is_binary()` meets a side before its data is read, which weighs its
+    // size against `core.bigFileThreshold`: the count formats and `-G`.
+    sizes: bool,
     // The `diff` check whose stack `diff_filespec_is_binary()` asks through.
     checks: &std::cell::RefCell<super::diff::AttrChecks<'_>>,
 ) -> Result<Vec<FileChange>> {
@@ -5158,7 +5175,12 @@ fn collect_changes(
         }
     }
     *warn = detect_renames(repo, &mut out, opts, old_tree.as_ref(), specs)?;
-    apply_diff_drivers(checks.borrow_mut().drivers()?.textconv(), &mut out, ws)?;
+    let mut judge = || apply_diff_drivers(checks.borrow_mut().drivers()?.textconv(), &mut out, ws, sizes);
+    match content {
+        true => judge()?,
+        // No diffstat reads the queue: the patch asks as it writes each pair.
+        false => crate::unpack_sparse::record_lookups(judge).0?,
+    }
     // `diffcore_order()` (diff.c:7519-7520); see [`super::diff_files::order_queue`].
     if let Some(order) = &opts.order {
         super::diff_files::order_queue(order, &mut out, |f| f.path.as_slice());
@@ -5170,23 +5192,32 @@ fn collect_changes(
 /// `diff_filespec_is_binary()` on each side, and that asks the side's diff
 /// driver before it sniffs the bytes (diff.c:3712-3734): `-diff` makes a path
 /// binary whatever it holds, and `diff` or a driver's `binary` setting can make
-/// it text. [`fill_counts`] only sniffs, so every path an attribute speaks for
-/// is recounted with the drivers' verdict. A rename asks the old side under its
-/// old name.
+/// it text; with `sizes`, so can a size over `core.bigFileThreshold`, whose refusal
+/// is a [`super::diff::DiedInFlush`]. [`fill_counts`] only sniffs, so every pair
+/// these answer differently is recounted. A rename asks the old side under its old
+/// name.
 fn apply_diff_drivers(
     drivers: &mut super::cat_file::Textconv<'_>,
     files: &mut [FileChange],
     ws: super::diff::Whitespace,
+    sizes: bool,
 ) -> Result<()> {
     for f in files {
         let old_path = f.source.as_deref().unwrap_or(&f.path);
-        let old_driver = drivers.binary_attr(old_path.as_bstr())?;
-        let new_driver = drivers.binary_attr(f.path.as_bstr())?;
-        if old_driver.is_none() && new_driver.is_none() {
+        let sniffed = f.is_binary;
+        // A side that is not there has nothing to measure (diff.c:3703).
+        let old_judged = !sizes || f.judged.0 || f.old_mode.is_none();
+        let new_judged = !sizes || f.judged.1 || f.new_mode.is_none();
+        let mut is_binary = |path: &[u8], content: &[u8], judged: bool| {
+            drivers
+                .filespec_is_binary(path.as_bstr(), content, judged)
+                .map_err(|e| super::diff::died_in_flush(e, Vec::new()))
+        };
+        f.is_binary = (!f.old_is_sub && is_binary(old_path, &f.old_content, old_judged)?)
+            || (!f.new_is_sub && is_binary(&f.path, &f.new_content, new_judged)?);
+        if f.is_binary == sniffed {
             continue;
         }
-        f.is_binary = (!f.old_is_sub && filespec_is_binary(old_driver, &f.old_content))
-            || (!f.new_is_sub && filespec_is_binary(new_driver, &f.new_content));
         (f.added, f.deleted) = if f.is_binary || f.mode_only {
             (0, 0)
         } else {
@@ -5334,6 +5365,7 @@ fn detect_renames(
             if let Some(at) = files.iter().position(|f| f.path == dest.path.as_slice()) {
                 let mut kept = files.swap_remove(at);
                 kept.score = super::diffcore_rename::similarity_index(pair.score);
+                kept.judged = (source.judged, dest.judged);
                 rebuilt.push(kept);
             }
             continue;
@@ -5357,6 +5389,7 @@ fn detect_renames(
             // A pure rename has nothing to show below the header, exactly as a
             // mode-only change has not.
             mode_only: source.oid == dest.oid,
+            judged: (source.judged, dest.judged),
             added: 0,
             deleted: 0,
         };
@@ -5416,6 +5449,7 @@ fn prepare_change(
                 new_is_sub: is_sub,
                 is_binary: false,
                 mode_only: false,
+                judged: (false, false),
                 added: 0,
                 deleted: 0,
             }
@@ -5445,6 +5479,7 @@ fn prepare_change(
                 new_is_sub: false,
                 is_binary: false,
                 mode_only: false,
+                judged: (false, false),
                 added: 0,
                 deleted: 0,
             }
@@ -5483,6 +5518,7 @@ fn prepare_change(
                 new_is_sub,
                 is_binary: false,
                 mode_only: previous_id == id,
+                judged: (false, false),
                 added: 0,
                 deleted: 0,
             }
@@ -5609,8 +5645,17 @@ fn stat_rows(files: &[FileChange], compact: bool, rel: &str) -> Vec<diffstat::St
         .filter(in_diffstat)
         .map(|f| diffstat::StatFile {
             print_name: stat_name(f, compact, rel),
-            added: if f.is_binary { f.new_content.len() as u64 } else { f.added as u64 },
-            deleted: if f.is_binary { f.old_content.len() as u64 } else { f.deleted as u64 },
+            added: match f.is_binary {
+                // A binary pair with equal ids counts nothing (diff.c:4195-4197).
+                true if f.old_id == f.new_id => 0,
+                true => f.new_content.len() as u64,
+                false => f.added as u64,
+            },
+            deleted: match f.is_binary {
+                true if f.old_id == f.new_id => 0,
+                true => f.old_content.len() as u64,
+                false => f.deleted as u64,
+            },
             binary: f.is_binary,
             // `show` renders committed pairs, so nothing here is ever unmerged.
             is_unmerged: false,
@@ -6062,7 +6107,7 @@ fn combined_pickaxe_survivors(
     let mut survivors: Option<Vec<Vec<u8>>> = None;
     for parent in parents {
         let mut warn = super::diffcore_rename::Warnings::default();
-        let mut f = collect_changes(repo, commit, Some(parent.detach()), &disp.patch, &mut warn, specs.as_ref(), true, disp.attr_checks)?;
+        let mut f = collect_changes(repo, commit, Some(parent.detach()), &disp.patch, &mut warn, specs.as_ref(), true, pickaxe.g.is_some() && !disp.patch.text, disp.attr_checks)?;
         if let Some(specs) = &specs {
             f.retain(|c| specs.matches(&c.path));
         }

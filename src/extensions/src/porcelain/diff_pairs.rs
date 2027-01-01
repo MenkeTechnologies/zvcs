@@ -215,6 +215,7 @@ use gix::prelude::ObjectIdExt;
 use super::{diff_color, Arg, LongOpt};
 use super::diff_files;
 use super::diffcore_rename;
+use super::filespec::Flush;
 use super::diff_pickaxe;
 use super::diffstat::{self, StatWidths};
 
@@ -798,6 +799,9 @@ struct Opts {
     /// `r->index` once the command has read it, which is what lets `reuse_worktree_file()` hand
     /// `diff_populate_filespec()` a checked-out file in place of its blob (diff.c:4505-4506).
     istate: Option<super::filespec::Istate>,
+    /// `core.bigFileThreshold` does not parse, which the first `diff_filespec_is_binary()` to ask
+    /// for it dies on ([`super::filespec::ThresholdRefusal`]).
+    bad_threshold: bool,
 }
 
 /// git's `enum diff_submodule_format`, restricted to the two this port renders.
@@ -845,6 +849,12 @@ struct Pair {
     /// the queue and before `strip_prefix()` shortens any path. `None` leaves
     /// `xecfg.find_func` NULL, which is xdiff's `def_ff` heuristic.
     ff: Option<std::sync::Arc<crate::userdiff::Driver>>,
+    /// Each side's own driver, which `init_diff_words_data()` asks for a word regex
+    /// (diff.c:2347-2348).
+    drivers: (Option<std::sync::Arc<crate::userdiff::Driver>>, Option<std::sync::Arc<crate::userdiff::Driver>>),
+    /// Whether `diffcore_rename()` settled each side's `is_binary` from its content, so that
+    /// `core.bigFileThreshold` is not asked about it ([`diffcore_rename::FileSpec::judged`]).
+    judged: (bool, bool),
 }
 
 impl Pair {
@@ -1050,6 +1060,7 @@ pub(crate) fn render_raw_stream(
         log_header: route.log_header.map(<[u8]>::to_vec),
         resolve_statuses: false,
         istate: None,
+        bad_threshold: false,
     };
     // Whether a `--ws-error-highlight` flag was seen, so the config default does not
     // overwrite it (git reads the config first and the command line last).
@@ -1869,6 +1880,7 @@ pub(crate) fn render_raw_stream(
         }
         _ => None,
     };
+    opts.bad_threshold = crate::config::big_file_threshold_refusal(&repo).is_some();
     if route.index_read {
         opts.istate = super::filespec::Istate::read(&repo);
     }
@@ -2365,6 +2377,8 @@ fn parse_header(header: &[u8], hexsz: usize, allow_trees: bool) -> Result<(u8, P
             new_path: BString::default(),
             unresolved: false,
             ff: None,
+            drivers: (None, None),
+            judged: (false, false),
         },
     ))
 }
@@ -2500,6 +2514,8 @@ fn run_rename_detection(
             new_path: two.path.clone(),
             unresolved,
             ff: None,
+            drivers: (None, None),
+            judged: (one.judged, two.judged),
         });
     }
     Ok(warnings)
@@ -2663,8 +2679,11 @@ fn flush<'r>(
     // `run_diff()` captures `attr_path` off `p->one->path` before `strip_prefix()`
     // shortens the printed name (diff.c:5036-5038), so the driver lookup runs on the
     // repository-relative paths — i.e. ahead of `--relative`.
+    let lookups = crate::unpack_sparse::HeldLookups::new(repo);
     resolve_funcnames(ffs, &mut pairs)?;
 
+    let full_names: Vec<(BString, BString)> =
+        pairs.iter().map(|p| (p.old_path.clone(), p.new_path.clone())).collect();
     apply_relative(repo, &mut pairs, &opts.relative)?;
 
     // `-R`: swap each pair's two sides for display (the prefixes were swapped globally),
@@ -2792,7 +2811,7 @@ fn flush<'r>(
     let files: Vec<StatFile> = if stats_wanted {
         let mut analyses = Vec::with_capacity(pairs.len());
         for p in &pairs {
-            match analyze(repo, cache, p, opts, tc) {
+            match analyze(repo, cache, p, opts, tc, Flush::Stat) {
                 Ok(a) => analyses.push(a),
                 Err(code) => {
                     out.write_all(&buf)?;
@@ -2916,6 +2935,7 @@ fn flush<'r>(
             colors,
             paint: paint_opts,
             extra,
+            word_res: Default::default(),
             ws_rule,
             lp,
         };
@@ -2975,6 +2995,36 @@ fn flush<'r>(
         }
     }
 
+    lookups.replace(|held| {
+        use super::filespec::{FlushPair, Pass, Side};
+        let dirstat = opts.formats.dirstat && !opts.dirstat.by_line && !opts.dirstat.by_file;
+        let passes: Vec<Pass> = [
+            (probed.is_some(), Pass::Patch),
+            (opts.formats.check, Pass::Check),
+            (stats_wanted, Pass::Stat),
+            (dirstat, Pass::Dirstat),
+            (opts.formats.patch, Pass::Patch),
+        ]
+        .into_iter()
+        .filter_map(|(runs, pass)| runs.then_some(pass))
+        .collect();
+        // `--relative` dropped the pairs outside the prefix and kept the order of the rest.
+        let mut full = full_names.iter();
+        let flushed: Vec<FlushPair> = pairs
+            .iter()
+            .filter_map(|p| {
+                let (old, new) = match opts.reverse && !opts.queue_time_reverse {
+                    true => (&p.new_path, &p.old_path),
+                    false => (&p.old_path, &p.new_path),
+                };
+                let (one, two) = full.find(|(one, two)| one.ends_with(old) && two.ends_with(new))?;
+                let one = Side { path: one.as_bstr(), mode: p.old_mode, worktree: false, textconv: false, judged: p.judged.0 };
+                let two = Side { path: two.as_bstr(), mode: p.new_mode, worktree: false, textconv: false, judged: p.judged.1 };
+                Some(FlushPair::new(&one, &two, p.new_path.as_bstr()))
+            })
+            .collect();
+        super::filespec::flush_lookups(repo, opts.istate.is_some(), &flushed, &passes, &held)
+    });
     out.write_all(&buf)?;
     Ok(Ok(()))
 }
@@ -3123,18 +3173,16 @@ fn apply_relative(
 /// fatal rather than at the first pair that would have used it.
 fn resolve_funcnames(ffs: &mut crate::userdiff::Lookup<'_>, pairs: &mut [Pair]) -> Result<()> {
     for p in pairs.iter_mut() {
-        let one = ffs
-            .for_path(p.old_path.as_ref())
-            .map_err(crate::fatal::die)?
-            .filter(|drv| drv.funcname.is_some());
-        p.ff = match one {
-            Some(drv) => Some(drv),
-            None if p.old_path == p.new_path => None,
-            None => ffs
-                .for_path(p.new_path.as_ref())
-                .map_err(crate::fatal::die)?
-                .filter(|drv| drv.funcname.is_some()),
+        let one = ffs.for_path(p.old_path.as_ref()).map_err(crate::fatal::die)?;
+        let two = match p.old_path == p.new_path {
+            true => one.clone(),
+            false => ffs.for_path(p.new_path.as_ref()).map_err(crate::fatal::die)?,
         };
+        let named = |drv: &Option<std::sync::Arc<crate::userdiff::Driver>>| {
+            drv.clone().filter(|drv| drv.funcname.is_some())
+        };
+        p.ff = named(&one).or_else(|| named(&two));
+        p.drivers = (one, two);
     }
     Ok(())
 }
@@ -3153,6 +3201,8 @@ fn as_deletion(p: &Pair) -> Pair {
         // Both halves name a path the parent pair already carried, so they inherit
         // the driver `userdiff_find_by_path()` gave it.
         ff: p.ff.clone(),
+        drivers: p.drivers.clone(),
+        judged: p.judged,
     }
 }
 
@@ -3170,6 +3220,8 @@ fn as_creation(p: &Pair) -> Pair {
         // Both halves name a path the parent pair already carried, so they inherit
         // the driver `userdiff_find_by_path()` gave it.
         ff: p.ff.clone(),
+        drivers: p.drivers.clone(),
+        judged: p.judged,
     }
 }
 
@@ -3376,6 +3428,8 @@ struct PatchSink<'a> {
     colors: &'a diff_color::DiffColors,
     paint: diff_color::PaintOptions,
     extra: &'a diff_color::ExtraPaint,
+    /// The driver word regexes compiled so far, by pattern.
+    word_res: std::collections::HashMap<String, std::sync::Arc<diff_color::WordRegex>>,
     ws_rule: u32,
     lp: &'a [u8],
 }
@@ -4228,7 +4282,8 @@ fn dirstat_damage(
             out.push((p.new_path.clone(), 1));
             continue;
         }
-        let an = analyze(repo, cache, p, opts, tc)?;
+        // `diff_populate_filespec()` loads both sides first (diff.c:3413-3415).
+        let an = analyze(repo, cache, p, opts, tc, Flush::External)?;
         let damage = if p.old_valid() && p.new_valid() {
             // `hash_chars()` asks `diff_filespec_is_binary()` about each side on its
             // own, so the two `is_text` flags are derived separately.
@@ -4303,7 +4358,7 @@ fn render_check<'r>(
             .map_err(|msg| fatal(&msg))?;
         let marker_size = rules.marker_size(name.as_bstr());
 
-        let an = analyze(repo, cache, p, opts, tc)?;
+        let an = analyze(repo, cache, p, opts, tc, Flush::Check)?;
         // Deliberately only the new side is tested for binaryness.
         if p.new_valid() && diffcore_rename::buffer_is_binary(&an.new_data) {
             continue;
@@ -4451,6 +4506,16 @@ fn check_readable(repo: &gix::Repository, p: &Pair) -> std::result::Result<(), S
     Ok(())
 }
 
+/// `run_diff()` of `p`, as [`Flush`] describes it.
+fn patch_flush(p: &Pair, opts: &Opts) -> Flush {
+    Flush::Patch {
+        rewrite: p.kind() == b'M' && p.score() != 0,
+        text: opts.text,
+        loads: opts.binary && p.old_id != p.new_id,
+        irreversible_delete: opts.irreversible_delete,
+    }
+}
+
 /// Diff the pair's two blobs through the gitoxide blob platform, honouring the active
 /// whitespace comparison rules and `-I` line filters.
 fn analyze(
@@ -4459,6 +4524,8 @@ fn analyze(
     p: &Pair,
     opts: &Opts,
     tc: TextconvRef<'_, '_>,
+    // The pass of `diff_flush()` that reads the pair.
+    flush: Flush,
 ) -> std::result::Result<Analysis, Status> {
     // `pe` (diff.c:3622-3624), resolved onto the pair by [`resolve_funcnames`] before
     // any format ran, and handed to `xdiff_set_find_func()` here.
@@ -4501,6 +4568,27 @@ fn analyze(
     };
     let old_reused = reused(p.old_id, p.old_valid(), &p.old_path);
     let new_reused = reused(p.new_id, p.new_valid(), &p.new_path);
+    if opts.bad_threshold {
+        // An empty checked-out file is `goto empty` ahead of the ask (diff.c:4519-4521).
+        let side = |path, mode, valid: bool, judged, id: ObjectId, reused: bool| super::filespec::Side {
+            path,
+            mode: if valid { mode } else { 0 },
+            worktree: false,
+            textconv: tc.is_some(),
+            judged: judged || reused && id == ObjectId::empty_blob(id.kind()),
+        };
+        let one = side(p.old_path.as_bstr(), p.old_mode, p.old_valid(), p.judged.0, p.old_id, old_reused);
+        let two = side(p.new_path.as_bstr(), p.new_mode, p.new_valid(), p.judged.1, p.new_id, new_reused);
+        match super::filespec::threshold_refusal_at(repo, &one, &two, flush) {
+            Ok(None) => {}
+            Ok(Some(message)) => return Err(fatal(&message)),
+            Err(e) => return Err(fatal(&e.to_string())),
+        }
+    }
+    // A side whose data is loaded, or whose `is_binary` is settled, is not weighed by its size
+    // (diff.c:3698-3706).
+    let loaded = matches!(flush, Flush::Check | Flush::External | Flush::Patch { loads: true, .. });
+    let limit = cache.filter.options.large_file_threshold_bytes;
     let set = |cache: &mut gix::diff::blob::Platform, id: ObjectId, mode, path: &BString, kind, reuse: bool| {
         use gix::diff::blob::{pipeline::convert_to_diffable, platform::set_resource};
         if let Some(istate) = opts.istate.as_ref().filter(|_| reuse) {
@@ -4536,8 +4624,12 @@ fn analyze(
         };
         res.map_err(|_| fatal("unable to diff blob pair"))
     };
-    let old_null = set(cache, p.old_id, old_kind, &p.old_path, ResourceKind::OldOrSource, old_reused)?;
-    let new_null = set(cache, p.new_id, new_kind, &p.new_path, ResourceKind::NewOrDestination, new_reused)?;
+    cache.filter.options.large_file_threshold_bytes = if loaded || p.judged.0 { 0 } else { limit };
+    let old_null = set(cache, p.old_id, old_kind, &p.old_path, ResourceKind::OldOrSource, old_reused);
+    cache.filter.options.large_file_threshold_bytes = if loaded || p.judged.1 { 0 } else { limit };
+    let new_null = old_null.is_ok().then(|| set(cache, p.new_id, new_kind, &p.new_path, ResourceKind::NewOrDestination, new_reused));
+    cache.filter.options.large_file_threshold_bytes = limit;
+    let (old_null, new_null) = (old_null?, new_null.transpose()?.unwrap_or(false));
     // `builtin_diffstat()`'s `fill_mmfile()` populates a `NULL` side once more when the ids may
     // differ (diff.c:4190-4235), which reads it again; `diff_filespec_is_binary()` leaves a `NULL`
     // side text (diff.c:3703-3709).
@@ -5436,7 +5528,12 @@ fn pickaxe_hit(
     if !p.old_valid() && !p.new_valid() {
         return Ok(false);
     }
-    let an = analyze(repo, cache, p, opts, tc)?;
+    // `pickaxe_match()` asks each unconverted side of a `-G` pair (diffcore-pickaxe.c:164-168).
+    let flush = match &px.kind {
+        PickaxeKind::Grep(_) => Flush::Patch { rewrite: false, text: opts.text, loads: false, irreversible_delete: false },
+        _ => Flush::External,
+    };
+    let an = analyze(repo, cache, p, opts, tc, flush)?;
     Ok(match &px.kind {
         PickaxeKind::Occurrences(needle) => {
             if let Needle::Literal(n) = needle {
@@ -5891,7 +5988,7 @@ fn render_patch<'r>(
             *found_changes = true;
             continue;
         }
-        let an = analyze(repo, cache, step, opts, tc)?;
+        let an = analyze(repo, cache, step, opts, tc, patch_flush(step, opts))?;
         let before = sink.plain.len();
         emit_patch(&mut sink.plain, repo, step, &an, opts, base_abbrev);
         // `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a pair it
@@ -5900,14 +5997,21 @@ fn render_patch<'r>(
         // never get there.
         let text_arm = !(opts.irreversible_delete && !step.new_valid())
             && !(an.binary && !opts.text && an.converted.is_none());
-        let file_ws_rule = match text_arm {
-            false => ws_rule,
+        let (file_ws_rule, word_regex) = match text_arm {
+            false => (ws_rule, None),
             true => match super::diff::pair_ws_rule(
                 ws_rules.get_or_insert_with(|| super::diff::WsRules::new(repo)),
                 step.new_path.as_bstr(),
                 step.new_valid() && step.new_mode & IFMT == 0o120000,
-            ) {
-                Ok(rule) => rule,
+            )
+            .and_then(|rule| {
+                // `init_diff_words_data()` follows it there (diff.c:4053-4054).
+                let (one, two) = &step.drivers;
+                let want = sink.extra.wants_driver_word_regex();
+                super::diff::driver_word_regex(&mut sink.word_res, one.as_deref(), two.as_deref(), want)
+                    .map(|re| (rule, re))
+            }) {
+                Ok(found) => found,
                 Err(msg) => {
                     // The `die()` leaves the pairs before this one out, and of this one
                     // only the header `must_show_header` emitted ahead of the lookup
@@ -5951,10 +6055,7 @@ fn render_patch<'r>(
             sink.files.push(diff_color::FilePaint {
                 ws_rule: file_ws_rule,
                 blank_at_eof: diff_color::check_blank_at_eof(bof_old, bof_new),
-                // This command does not resolve a path's userdiff driver, so no driver word
-                // regex is available; `diff.wordRegex` still reaches the emitter through
-                // [`diff_color::ExtraPaint`].
-                word_regex: None,
+                word_regex,
             });
         }
     }
@@ -6017,7 +6118,7 @@ fn pair_found_changes(
             found = true;
             continue;
         }
-        let an = analyze(repo, cache, step, opts, tc)?;
+        let an = analyze(repo, cache, step, opts, tc, patch_flush(step, opts))?;
         let mut scratch = Vec::new();
         emit_patch(&mut scratch, repo, step, &an, opts, base_abbrev);
         found |= !scratch.is_empty();

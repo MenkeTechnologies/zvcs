@@ -99,7 +99,7 @@
 //! `ws.c` whitespace-error markup.
 //!
 //! Options that only steer patch/stat *shaping* (`--anchored=`, `--color-moved[=]`,
-//! `--word-diff` bare, `-B`, `-l<n>`, `-a`/`--text`, `-W`,
+//! `--word-diff` bare, `-B`, `-l<n>`, `-a`/`--text`,
 //! …) are accepted and ignored for the raw, `--name-only` and `--name-status`
 //! listings — stock git's bytes there are identical with and without them. The full
 //! list is `render_only_option`. Because this module does not *port* those shapers, a
@@ -112,7 +112,7 @@
 //! `provable_noop_option` splits out the entries that set a flag to the value
 //! `cmd_diff_index()` already starts from — `--default-prefix`,
 //! `--ita-visible-in-index`, `--no-diff-merges`, `--no-ext-diff`,
-//! `--no-function-context`, `--no-notes`, `--rename-empty`. They cannot change any
+//! `--no-notes`, `--rename-empty`. They cannot change any
 //! format, so they are not recorded and a content format runs normally alongside
 //! them. Two of them are inert only because plumbing runs `git_diff_basic_config()`
 //! and never `git_diff_ui_config()`, which is what leaves `allow_external` and the
@@ -265,6 +265,7 @@ use gix::prelude::ObjectIdExt;
 
 use super::diff_color;
 use super::diff_pickaxe;
+use super::filespec::Flush;
 use super::diffcore_rename;
 use super::diffstat::{self, StatWidths};
 use super::diff_files::{
@@ -381,6 +382,8 @@ struct Opts {
     /// `--inter-hunk-context=<n>`: `xecfg.interhunkctxlen`, the extra gap two change
     /// groups may leave between them and still land in one hunk.
     inter_hunk_ctx: usize,
+    /// `-W`: a patch hunk grows to the whole enclosing function.
+    func_context: bool,
     /// `--check`: `DIFF_FORMAT_CHECKDIFF`, the whitespace-error and conflict-marker
     /// report. Like the name formats it clears every other output format, and a hit
     /// sets bit 1 of `diff_result_code()`.
@@ -423,6 +426,8 @@ struct Opts {
     dst_prefix: String,
     /// `-D`/`--irreversible-delete`: a deletion shows its header and nothing else.
     irreversible_delete: bool,
+    /// `-a`/`--text` (`o->flags.text`): `builtin_diff()` renders a binary pair as text.
+    text: bool,
     /// `--dirstat`/`-X`/`--dirstat-by-file`/`--cumulative`, once any of them is seen.
     dirstat: Option<DirStat>,
     /// Every parameter list those flags carried, in the order they were given.
@@ -480,6 +485,9 @@ struct Delta {
     /// so `--raw` prints that id while `diff_fill_oid_info()` still fills the side
     /// afresh — for a gitlink, with the commit its submodule has checked out.
     hashed: [bool; 2],
+    /// `[one, two]`: `diffcore_rename()` settled the side's `is_binary` from its content, so
+    /// `core.bigFileThreshold` is not asked about it ([`diffcore_rename::FileSpec::judged`]).
+    judged: [bool; 2],
 }
 
 /// The `p->one` side of a pair `diffcore_rename()` matched across paths.
@@ -551,6 +559,7 @@ impl Delta {
             score: self.score,
             dirty: [src && self.dirty[0], !src && self.dirty[1]],
             hashed: [src && self.hashed[0], !src && self.hashed[1]],
+            judged: self.judged,
         };
         [half(true), half(false)]
     }
@@ -671,7 +680,6 @@ fn provable_noop_option(a: &str) -> bool {
             | "--ita-visible-in-index"
             | "--no-diff-merges"
             | "--no-ext-diff"
-            | "--no-function-context"
             | "--no-notes"
             // `--expand-tabs[=<n>]`/`--no-expand-tabs` (revision.c:2575-2583) set only
             // `revs->expand_tabs_in_log`, which nothing but `pretty.c`'s commit-message
@@ -680,9 +688,7 @@ fn provable_noop_option(a: &str) -> bool {
             // `-p`, `--stat`, `--numstat`, `--summary` and `--raw`, cached and not.
             | "--expand-tabs"
             | "--no-expand-tabs"
-            // `--no-text` clears `o->flags.text`, which this command starts with
-            // clear; `--no-follow` likewise. Both are inert on their own.
-            | "--no-text"
+            // `--no-follow` clears a flag this command starts with clear.
             | "--no-follow"
     )
 }
@@ -692,23 +698,18 @@ fn render_only_option(a: &str) -> bool {
         return true;
     }
     const EXACT: &[&str] = &[
-        "-a",
         "-D",
-        "-W",
         "--default-prefix",
         "--ext-diff",
         "--full-index",
-        "--function-context",
         "--irreversible-delete",
         "--no-diff-merges",
         "--no-ext-diff",
-        "--no-function-context",
         // `revision.c`'s `--no-notes` turns off a display that is off by default
         // here, so it cannot change any output this command produces.
         "--no-notes",
         "--no-prefix",
         "--submodule",
-        "--text",
     ];
     // NB: the value-validated options `--color=`, `--word-diff=`, `--ignore-submodules=`,
     // `--submodule=`, `--diff-algorithm=`, `--diff-merges=`, `--skip-to=` and
@@ -1120,6 +1121,8 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             "-z" => opts.nul = true,
             "--abbrev" => opts.abbrev = Some(None),
             "--no-abbrev" => opts.abbrev = None,
+            "-a" | "--text" => opts.text = true,
+            "--no-text" => opts.text = false,
             "--check" => {
                 opts.check = true;
                 check_mask |= M_CHECK;
@@ -1374,6 +1377,9 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             "--minimal" => opts.algorithm = Some(Algorithm::MyersMinimal),
             "--histogram" => opts.algorithm = Some(Algorithm::Histogram),
             "--patience" => opts.algorithm = Some(Algorithm::Patience),
+            // `XDL_EMIT_FUNCCONTEXT` (diff.c:4039-4040).
+            "-W" | "--function-context" => opts.func_context = true,
+            "--no-function-context" => opts.func_context = false,
             s if s.starts_with("--diff-algorithm=") => {
                 // `diff_opt_diff_algorithm()`. All four names render for real here, through
                 // the same ported xdiff the other two diff verbs use; an unknown value is
@@ -2194,8 +2200,18 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
     // `compute_default_attr_source()`'s `die(_("bad --attr-source or GIT_ATTR_SOURCE"))`;
     // past it `index_fd()` asks for `core.bigFileThreshold` unless a required filter driver
     // streams the path (object-file.c:952-957).
-    if let Some(mut refusal) = (!racy_paths.is_empty()).then(|| super::read_tree::HashRefusal::new(&repo)).flatten() {
-        if let Some(message) = racy_paths.iter().find_map(|path| refusal.at(&repo, path.as_bstr())) {
+    let mut refusal = (!racy_paths.is_empty()).then(|| super::read_tree::HashRefusal::new(&repo)).flatten();
+    for path in &racy_paths {
+        let refused = refusal.as_ref().and_then(|r| r.attr_source()).map(str::to_owned).or_else(|| {
+            crate::unpack_sparse::convert_attrs(
+                &repo,
+                path.as_bstr(),
+                crate::unpack_sparse::Istate::Current,
+                crate::unpack_sparse::Direction::Checkin,
+            );
+            refusal.as_mut().and_then(|r| r.at(&repo, path.as_bstr()))
+        });
+        if let Some(message) = refused {
             eprintln!("fatal: {message}");
             return Ok(ExitCode::from(128));
         }
@@ -2340,6 +2356,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         // need the two sides' bytes and, for the patch, the rendered hunks; every other
         // format reads only the recorded modes and ids.
         let workdir = repo.workdir().map(Path::to_path_buf);
+        let lookups = crate::unpack_sparse::HeldLookups::new(&repo);
         // `--color[=<when>]` / `--no-color` and, with no switch given, the
         // terminal test alone: `git diff-index` loads `git_diff_basic_config`
         // (`builtin/diff-index.c:31`, `/* no "diff" UI options */`), so
@@ -2360,18 +2377,36 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
         // `--check` walks the same hunk stream the patch does, so it needs the analysis
         // (and with it the rendered hunks) exactly as `-p` does.
         let want_hunks = opts.patch || opts.format == Format::Check;
-        let need_analyses = want_hunks || opts.numstat || opts.diffstat || opts.shortstat;
+        let counts = opts.numstat || opts.diffstat || opts.shortstat;
+        let by_line = opts.dirstat.as_ref().is_some_and(|ds| ds.by_line);
+        let need_analyses = want_hunks || counts;
         // `run_diff()`, `run_diffstat()` and `run_checkdiff()` start every pair with
         // `diff_fill_oid_info()` (diff.c:5028-5029, :5084-5085, :5109-5110), so the first
         // pair whose worktree file cannot be hashed ends the command there: `--check`
         // and the patch keep what they printed for the pairs ahead of it, the stat
         // family dies before it prints a count.
-        let unhashable = match (need_analyses, workdir.as_deref()) {
-            (true, Some(root)) => deltas.iter().enumerate().find_map(|(i, d)| unhashable_side(root, i, d)),
-            _ => None,
+        let unhashable = match need_analyses || by_line {
+            true => {
+                let open = workdir
+                    .as_deref()
+                    .and_then(|root| deltas.iter().enumerate().find_map(|(i, d)| unhashable_side(root, i, d)));
+                let flush = match () {
+                    () if opts.format == Format::Check => Flush::Check,
+                    () if counts || by_line => Flush::Stat,
+                    () => Flush::Patch { rewrite: false, text: opts.text, loads: opts.binary, irreversible_delete: opts.irreversible_delete },
+                };
+                super::diff::Unhashable::or_threshold(open, &repo, deltas.iter().map(|d| threshold_pair(d, &opts, flush)))?
+            }
+            false => None,
+        };
+        // `core.bigFileThreshold`, unless the flush loads both sides before
+        // `diff_filespec_is_binary()` and so judges the content (diff.c:4283-4293, :4892-4906).
+        let limit = match opts.format == Format::Check || opts.binary && !(counts || by_line) {
+            true => u64::MAX,
+            false => super::cat_file::Textconv::new(&repo)?.big_file_threshold().unwrap_or(u64::MAX),
         };
         let analyzed = unhashable.as_ref().map_or(deltas.len(), |u| u.index);
-        let mut halted = unhashable.is_some() && (opts.numstat || opts.diffstat || opts.shortstat);
+        let mut halted = unhashable.is_some() && (counts || by_line);
         // `run_diff()`'s split of a type change (diff.c:5031-5049): the patch shows
         // the pair as a deletion of `one` followed by a creation of `two`, each
         // analysed on its own, while every other format keeps the whole pair.
@@ -2382,9 +2417,13 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             // `diff.<name>.binary` decides — resolved once for the whole batch because
             // the attribute stack is what makes the lookup expensive.
             let mut tc = super::cat_file::Textconv::new(&repo).ok();
-            let driver_binary: Vec<Option<bool>> = deltas
+            let mut attr_binary = |path: &BString| tc.as_mut()?.binary_attr(path.as_ref()).ok().flatten();
+            let driver_binary: Vec<[Option<bool>; 2]> = deltas
                 .iter()
-                .map(|d| tc.as_mut()?.binary_attr(d.path.as_ref()).ok().flatten())
+                .map(|d| {
+                    let one = attr_binary(d.src_path());
+                    [one, if d.rename.is_some() { attr_binary(&d.path) } else { one }]
+                })
                 .collect();
             // `userdiff_find_by_path()` for both filespecs of every pair: the funcname
             // pattern `xdiff_set_find_func()` installs, and — under `--textconv` — the
@@ -2399,6 +2438,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                     d,
                     &opts,
                     *db,
+                    limit,
                     drv.funcname(),
                     opts.allow_textconv.then(|| drv.textconv()).unwrap_or((None, None)),
                     &mut lookup,
@@ -2412,6 +2452,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                             &h,
                             &opts,
                             *db,
+                            limit,
                             drv.funcname(),
                             opts.allow_textconv.then(|| drv.textconv()).unwrap_or((None, None)),
                             &mut lookup,
@@ -2580,6 +2621,8 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                 (false, Some(Some(n))) => n.clamp(crate::abbrev::MINIMUM_ABBREV, hexsz),
                 (false, _) => crate::abbrev::configured_abbrev(&repo, hexsz),
             };
+            let mut words = crate::userdiff::Lookup::new(&repo)?;
+            let mut word_res = std::collections::HashMap::new();
             for (i, (d, an)) in deltas.iter().zip(&analyses).enumerate() {
                 let whole = [(d, an)];
                 let split: Vec<(&Delta, &IdxAnalysis)> = match halves.get(i) {
@@ -2594,7 +2637,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                     // path, a deletion under `-D` and a binary pair never get there.
                     let text_arm = !d.unmerged
                         && !(opts.irreversible_delete && !d.new_valid())
-                        && !an.binary;
+                        && (!an.binary || opts.text);
                     let rule = match text_arm {
                         true => super::diff::pair_ws_rule(
                             ws_rules.get_or_insert_with(|| super::diff::WsRules::new(&repo)),
@@ -2603,8 +2646,16 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                         ),
                         false => Ok(ws_rule),
                     };
-                    let file_ws_rule = match rule {
-                        Ok(rule) => rule,
+                    // `init_diff_words_data()` follows it there (diff.c:4053-4054).
+                    let want_words = text_arm && extra.wants_driver_word_regex();
+                    let found = rule.and_then(|rule| {
+                        let one = words.for_path(d.src_path().as_bstr())?;
+                        let two = words.for_path(d.path.as_bstr())?;
+                        super::diff::driver_word_regex(&mut word_res, one.as_deref(), two.as_deref(), want_words)
+                            .map(|re| (rule, re))
+                    });
+                    let (file_ws_rule, word_regex) = match found {
+                        Ok(found) => found,
                         Err(msg) => {
                             // The `die()` leaves the pairs before this one out, and of this
                             // one only the header `must_show_header` emitted ahead of the
@@ -2627,10 +2678,7 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
                         files.push(diff_color::FilePaint {
                             ws_rule: file_ws_rule,
                             blank_at_eof: diff_color::check_blank_at_eof(&an.old_data, &an.new_data),
-                        // This command does not resolve a path's userdiff driver, so no driver word
-                        // regex is available; `diff.wordRegex` still reaches the emitter through
-                        // [`diff_color::ExtraPaint`].
-                        word_regex: None,
+                            word_regex,
                         });
                     }
                 }
@@ -2670,6 +2718,27 @@ pub fn diff_index(args: &[String]) -> Result<ExitCode> {
             );
         }
         out.extend_from_slice(&rest);
+        lookups.replace(|held| {
+            use super::filespec::{FlushPair, Pass};
+            let dirstat = opts.dirstat.as_ref().is_some_and(|ds| !ds.by_line && !ds.by_file);
+            let passes: Vec<Pass> = [
+                (opts.format == Format::Check, Pass::Check),
+                (counts || by_line, Pass::Stat),
+                (dirstat, Pass::Dirstat),
+                (opts.patch, Pass::Patch),
+            ]
+            .into_iter()
+            .filter_map(|(runs, pass)| runs.then_some(pass))
+            .collect();
+            let pairs: Vec<FlushPair> = deltas
+                .iter()
+                .filter_map(|d| {
+                    let (one, two, _) = threshold_pair(d, &opts, Flush::Stat)?;
+                    Some(FlushPair::new(&one, &two, d.path.as_bstr()))
+                })
+                .collect();
+            super::filespec::flush_lookups(&repo, true, &pairs, &passes, &held)
+        });
         // Through git's stdout buffer, not straight at fd 1: `show_local_changes()`
         // reaches this from inside `checkout`/`switch`, where stock's block sits in
         // the stdio buffer while `Switched to branch …` goes out on stderr. Run as
@@ -2718,6 +2787,7 @@ fn dirstat_damage(
 ) -> Result<Vec<(BString, u64)>> {
     let workdir = repo.workdir().map(Path::to_path_buf);
     let mut out = Vec::with_capacity(deltas.len());
+    let mut conv = super::cat_file::Textconv::new(repo)?;
     for d in deltas {
         if ds.by_line {
             // The by-line variant charges the diffstat's added plus deleted lines, and
@@ -2727,7 +2797,10 @@ fn dirstat_damage(
             } else {
                 let one = side_content(repo, workdir.as_deref(), d, true)?.unwrap_or_default();
                 let two = side_content(repo, workdir.as_deref(), d, false)?.unwrap_or_default();
-                if buffer_is_binary(&one) || buffer_is_binary(&two) {
+                let settled = |mode: u32, i: usize| mode == 0 || mode & S_IFMT == 0o160000 || d.judged[i];
+                if conv.filespec_is_binary(d.src_path().as_bstr(), &one, settled(d.src_mode, 0))?
+                    || conv.filespec_is_binary(d.path.as_bstr(), &two, settled(d.dst_mode, 1))?
+                {
                     // Binary files count bytes, which git normalises at 64 per "line".
                     ((one.len() + two.len()) as u64).div_ceil(64)
                 } else {
@@ -2828,6 +2901,7 @@ fn plumbing_opts() -> Opts {
         ignore_submodules: None,
         ctx: 3,
         inter_hunk_ctx: 0,
+        func_context: false,
         check: false,
         binary: false,
         indent_heuristic: true,
@@ -2842,6 +2916,7 @@ fn plumbing_opts() -> Opts {
         src_prefix: "a/".to_owned(),
         dst_prefix: "b/".to_owned(),
         irreversible_delete: false,
+        text: false,
         dirstat: None,
         dirstat_params: Vec::new(),
         emit_pairs: true,
@@ -2963,6 +3038,7 @@ fn collect(
                 score: 0,
                 dirty: [false, false],
                 hashed: [false, false],
+                judged: [false, false],
             });
             continue;
         };
@@ -2986,6 +3062,7 @@ fn collect(
                     score: 0,
                     dirty: [false, false],
                     hashed: [false, false],
+                    judged: [false, false],
                 });
             }
             continue;
@@ -3006,6 +3083,7 @@ fn collect(
                 score: 0,
                 dirty: [false, false],
                 hashed: [false, false],
+                judged: [false, false],
             });
             continue;
         }
@@ -3117,6 +3195,7 @@ fn collect(
             score: 0,
             dirty: [false, dirty_submodule],
             hashed: [false, false],
+            judged: [false, false],
         });
     }
 
@@ -3226,6 +3305,35 @@ fn unhashable_side(workdir: &Path, i: usize, d: &Delta) -> Option<super::diff::U
             .then(|| super::diff::unhashable_worktree_file(workdir, i, &d.path))
             .flatten()
     })
+}
+
+/// The pair as [`super::filespec::ThresholdRefusal`] weighs it in `flush`, or `None` for an
+/// unmerged one, which `run_diff()` returns for before it fills anything (diff.c:5022-5026).
+fn threshold_pair<'a>(
+    d: &'a Delta,
+    opts: &Opts,
+    flush: Flush,
+) -> Option<(super::filespec::Side<'a>, super::filespec::Side<'a>, Flush)> {
+    if d.unmerged {
+        return None;
+    }
+    let side = |path: &'a BString, mode: u32, id: &ObjectId, i: usize| super::filespec::Side {
+        path: path.as_bstr(),
+        mode,
+        worktree: id.is_null() || d.hashed[i],
+        textconv: opts.allow_textconv,
+        judged: d.judged[i],
+    };
+    let flush = match flush {
+        Flush::Patch { text, loads, irreversible_delete, .. } => Flush::Patch {
+            rewrite: d.score != 0 && d.src_path() == &d.path,
+            text,
+            loads: loads && d.src_id != d.dst_id,
+            irreversible_delete,
+        },
+        other => other,
+    };
+    Some((side(d.src_path(), d.src_mode, &d.src_id, 0), side(&d.path, d.dst_mode, &d.dst_id, 1), flush))
 }
 
 /// Flatten `tree_id` into `out`, keyed by repository-root relative path.
@@ -3507,6 +3615,7 @@ fn apply_rename_detection(
             score: p.score,
             dirty: [one.dirty_submodule != 0, two.dirty_submodule != 0],
             hashed: [hashed(p.one), hashed(p.two)],
+            judged: [one.judged, two.judged],
         });
     }
     // `diff_unmerge()`'s pairs kept their queue slots throughout, so splice them back
@@ -4000,9 +4109,13 @@ fn analyze_index_delta(
     workdir: Option<&Path>,
     d: &Delta,
     opts: &Opts,
-    // `one->driver->binary`: [`super::cat_file::diff_attr_binary`]'s answer — `Some`
-    // for `-diff`, `diff`, or a named driver that configures `diff.<name>.binary`.
-    driver_binary: Option<bool>,
+    // `one->driver->binary` and `two->driver->binary`: [`super::cat_file::diff_attr_binary`]'s
+    // answer — `Some` for `-diff`, `diff`, or a named driver that configures
+    // `diff.<name>.binary`.
+    driver_binary: [Option<bool>; 2],
+    // `core.bigFileThreshold`: the size over which an unjudged side is binary (diff.c:4551-4556,
+    // :4605-4609).
+    limit: u64,
     // `xecfg.find_func`: the compiled `funcname`/`xfuncname` pattern of the driver
     // [`resolve_drivers`] picked for this pair, or `None` for xdiff's `def_ff`.
     funcname: Option<&crate::userdiff::FuncName>,
@@ -4048,11 +4161,12 @@ fn analyze_index_delta(
     // unset (`-1`) driver setting falls through to the NUL sniff. A side that does not
     // exist is never binary, which is why `builtin_diff()` can render an addition of a
     // text file next to a deleted binary one.
-    let side_binary = |mode: u32, data: &[u8]| {
-        mode != 0 && driver_binary.unwrap_or_else(|| buffer_is_binary(data))
+    let side_binary = |mode: u32, data: &[u8], i: usize| {
+        let large = || !d.judged[i] && mode & S_IFMT != 0o160000 && data.len() as u64 > limit;
+        mode != 0 && driver_binary[i].unwrap_or_else(|| large() || buffer_is_binary(data))
     };
-    let one_binary = side_binary(d.src_mode, &old_data);
-    let two_binary = side_binary(d.dst_mode, &new_data);
+    let one_binary = side_binary(d.src_mode, &old_data, 0);
+    let two_binary = side_binary(d.dst_mode, &new_data, 1);
     let binary = one_binary || two_binary;
 
     // `fill_textconv()` for each side (diff.c:3619-3620), and `builtin_diff()`'s binary
@@ -4104,6 +4218,10 @@ fn analyze_index_delta(
         let hunks = match (&converted, opts.patch || opts.format == Format::Check) {
             (Some((o, n)), true) => {
                 let (add, del, buf) = index_hunks(o, n, opts, funcname);
+                (add != 0 || del != 0).then_some(buf)
+            }
+            (None, true) if opts.text => {
+                let (add, del, buf) = index_hunks(&old_data, &new_data, opts, funcname);
                 (add != 0 || del != 0).then_some(buf)
             }
             _ => None,
@@ -4236,7 +4354,7 @@ fn index_hunks(
         &super::diff_pairs::EmitGeometry {
             ctx: opts.ctx as usize,
             inter_hunk_ctx: opts.inter_hunk_ctx,
-            func_context: false,
+            func_context: opts.func_context,
             // `xdiff_set_find_func(&xecfg, pe->pattern, pe->cflags)` (diff.c:3629-3630):
             // the pair's driver pattern when it has one, and xdiff's `def_ff` when it
             // does not.

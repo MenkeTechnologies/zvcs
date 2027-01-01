@@ -39,8 +39,6 @@
 //!     same set of paths.
 //!   * git holds `index.lock` across `update`/`revert`/`add untracked`; the
 //!     staging children take (and release) that lock one command at a time.
-//!   * `repo_refresh_and_write_index` after `revert` is not reproduced: it only
-//!     rewrites the stat cache, which is invisible to the logical index state.
 //! ```
 
 use anyhow::Result;
@@ -666,8 +664,15 @@ impl State<'_> {
             println!();
             return 0;
         }
-        let res = match self.revert_paths(&self.chosen()) {
-            Ok(()) => 0,
+        // `repo_refresh_and_write_index()` after the write (add-interactive.c:773-778); an unmerged
+        // entry makes it return 1, and then nothing is reported as reverted.
+        let reverted = self.revert_paths(&self.chosen()).and_then(|()| {
+            let unmerged = super::add_patch::print_refresh_unmerged(self.repo);
+            super::add_patch::refresh_and_write_gently(self.repo, None)?;
+            Ok(unmerged)
+        });
+        let res = match reverted {
+            Ok(unmerged) => i32::from(unmerged),
             Err(e) => {
                 self.err(&e.to_string());
                 -1
@@ -979,7 +984,9 @@ pub(crate) fn run_status(
         only_names: false,
     };
 
+    // add-interactive.c:1126-1130.
     super::add_patch::print_refresh_unmerged(repo);
+    super::add_patch::refresh_and_write_gently(repo, None)?;
 
     let mut res = state.cmd_status(&header);
 

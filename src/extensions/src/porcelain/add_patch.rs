@@ -47,10 +47,6 @@
 //!     the terminfo escape-sequence table for multi-byte keys: an ESC-prefixed
 //!     sequence is drained non-blockingly instead of waiting 500ms per byte.
 //!     Both end up as an unknown command in this prompt loop.
-//!   * git refreshes and rewrites the index again after applying a selection to
-//!     the repository's own index (`repo_refresh_and_write_index`, add-patch.c:1576-1580).
-//!     That is not reproduced: it only rewrites the stat cache. The refresh and
-//!     write before a non-`index_only` mode runs is.
 //! ```
 
 use anyhow::Result;
@@ -747,11 +743,11 @@ pub(super) fn run_git_in_index(
     Ok((status.success(), out))
 }
 
-/// The write half of `run_add_p()`'s `repo_refresh_and_write_index(r, REFRESH_QUIET, 0, 1, …)`
-/// (add-patch.c:2083-2089) over the index the selector works on, `index_file` or the
+/// The write half of `run_add_p()`'s and `apply_patch()`'s
+/// `repo_refresh_and_write_index(r, REFRESH_QUIET, 0, 1, …)` (add-patch.c:2083-2089, :1577-1581) over the index the selector works on, `index_file` or the
 /// repository's: taken gently, so an index another process holds is left alone, refreshed,
 /// and written back whatever the refresh found (read-cache.c:1484-1492).
-fn refresh_and_write_gently(repo: &gix::Repository, index_file: Option<&std::path::Path>) -> Result<()> {
+pub(super) fn refresh_and_write_gently(repo: &gix::Repository, index_file: Option<&std::path::Path>) -> Result<()> {
     let path = index_file.map_or_else(|| repo.index_path(), std::path::Path::to_path_buf);
     let Ok(lock) =
         gix::lock::File::acquire_to_update_resource(&path, gix::lock::acquire::Fail::Immediately, None)
@@ -795,11 +791,12 @@ fn refresh_and_write_gently(repo: &gix::Repository, index_file: Option<&std::pat
 /// `index_only`, and `run_add_i()` before its first menu; `patch_update_file()` refreshes again
 /// after it applies a selection. A selector working in a scratch index (`stash -p`, `commit -p`,
 /// `history split`) has no conflict stages to name.
-pub(super) fn print_refresh_unmerged(repo: &gix::Repository) {
+/// Returns whether there was one, which `refresh_index()` counts as an error.
+pub(super) fn print_refresh_unmerged(repo: &gix::Repository) -> bool {
     if !repo.index_path().exists() {
-        return;
+        return false;
     }
-    let Ok(index) = repo.open_index() else { return };
+    let Ok(index) = repo.open_index() else { return false };
     let backing = index.path_backing();
     let mut last: Option<&gix::bstr::BStr> = None;
     for entry in index.entries() {
@@ -812,6 +809,7 @@ pub(super) fn print_refresh_unmerged(repo: &gix::Repository) {
         }
         last = Some(path);
     }
+    last.is_some()
 }
 
 /// Run `command`, feeding it `input` and capturing its stdout — git's
@@ -1817,11 +1815,11 @@ impl State<'_> {
     }
 
     /// git's `apply_patch`: feed the reassembled selection to `git apply`.
-    fn apply_patch(&mut self, file_idx: usize) {
+    fn apply_patch(&mut self, file_idx: usize) -> Result<()> {
         let f = &self.files[file_idx];
         let any = f.hunk.iter().any(|h| h.use_ == Use::Use);
         if !(any || (f.hunk.is_empty() && f.head.use_ == Use::Use)) {
-            return;
+            return Ok(());
         }
         let patch = self.reassemble_patch(file_idx, false);
         if self.mode.apply_for_checkout {
@@ -1841,7 +1839,9 @@ impl State<'_> {
         }
         if self.index_file.is_none() {
             print_refresh_unmerged(self.repo);
+            refresh_and_write_gently(self.repo, None)?;
         }
+        Ok(())
     }
 }
 
@@ -2094,7 +2094,7 @@ fn inc_mod(a: usize, m: usize) -> usize {
 impl State<'_> {
     /// git's `patch_update_file`: the whole per-file prompt loop. Returns the
     /// index of the next file to visit; `files.len()` means "quit".
-    fn patch_update_file(&mut self, idx: usize, disallow_edit: bool) -> usize {
+    fn patch_update_file(&mut self, idx: usize, disallow_edit: bool) -> Result<usize> {
         let mut hunk_index = 0usize;
         let mut rendered_hunk_index: i64 = -1;
         let colored = !self.colored.is_empty();
@@ -2104,7 +2104,7 @@ impl State<'_> {
 
         // Empty added files have no hunks.
         if self.files[idx].hunk.is_empty() && !self.files[idx].added {
-            return patch_update_resp + 1;
+            return Ok(patch_update_resp + 1);
         }
 
         let mut header = Vec::new();
@@ -2482,10 +2482,10 @@ impl State<'_> {
         }
 
         if self.cfg.auto_advance {
-            self.apply_patch(idx);
+            self.apply_patch(idx)?;
         }
         println!();
-        patch_update_resp
+        Ok(patch_update_resp)
     }
 }
 
@@ -2701,7 +2701,7 @@ fn run_common(mut state: State<'_>, opts: Options, pathspecs: &[String]) -> Resu
             i += 1;
             continue;
         }
-        i = state.patch_update_file(i, opts.disallow_edit);
+        i = state.patch_update_file(i, opts.disallow_edit)?;
         if i == state.files.len() {
             break;
         }
@@ -2709,7 +2709,7 @@ fn run_common(mut state: State<'_>, opts: Options, pathspecs: &[String]) -> Resu
 
     if !state.cfg.auto_advance {
         for i in 0..state.files.len() {
-            state.apply_patch(i);
+            state.apply_patch(i)?;
         }
     }
 

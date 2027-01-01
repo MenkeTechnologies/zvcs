@@ -6576,6 +6576,7 @@ fn log_flavored_records(args: &[String], flavor: Flavor, shown: &mut Option<Vec<
                                 score: 0,
                                 old_side: pair.old.map(|(id, kind)| (line_log::kind_mode(kind), id)),
                                 new_side: pair.new.map(|(id, kind)| (line_log::kind_mode(kind), id)),
+                                judged: (false, false),
                             }
                         })
                         .collect();
@@ -8707,6 +8708,7 @@ impl PatchWindow {
         // here, with every earlier record written (log-tree.c:1176-1222).
         let slot = &mut self.slots[i - self.start];
         record_rename_warnings(rename_warn, slot.rename_warn);
+        crate::unpack_sparse::replay_lookups(repo, slot.lookups.drain(..));
         for line in slot.errors.drain(..) {
             eprintln!("{line}");
         }
@@ -13634,9 +13636,8 @@ fn grep_filter_files(
         // (diff.c:3712-3734) calls binary, the path's diff driver first.
         if let Some(drivers) = drivers.as_mut() {
             let old_path = f.source.as_deref().unwrap_or(&f.path);
-            let binary = super::filespec::filespec_is_binary;
-            if binary(drivers.binary_attr(old_path.as_bstr())?, &old)
-                || binary(drivers.binary_attr(f.path.as_bstr())?, &new)
+            if drivers.filespec_is_binary(old_path.as_bstr(), &old, f.judged.0 || f.old_side.is_none())?
+                || drivers.filespec_is_binary(f.path.as_bstr(), &new, f.judged.1 || f.new_side.is_none())?
             {
                 hit.push(false);
                 continue;
@@ -14903,6 +14904,9 @@ struct FileChange {
     /// is cached the renames are already resolved.
     old_side: Option<(u32, ObjectId)>,
     new_side: Option<(u32, ObjectId)>,
+    /// Whether `diffcore_rename()` settled each side's `is_binary` from its content, so that
+    /// `core.bigFileThreshold` is not asked about it ([`super::diffcore_rename::FileSpec::judged`]).
+    judged: (bool, bool),
 }
 
 /// Diff `commit`'s tree against `parent`'s (or the empty tree for a root commit),
@@ -15257,8 +15261,9 @@ fn order_changes(opts: Option<&super::diff::PatchOpts>, files: &mut [FileChange]
 /// driver first (diff.c:3712-3734): `-diff` makes a path binary whatever its
 /// bytes, and `diff` or a driver's `binary` setting can make it text. The change
 /// list — cached, as a pure function of two trees — only sniffed the bytes, so
-/// every path an attribute speaks for is recounted here with the drivers'
-/// verdict. A rename asks the old side under its old name.
+/// every path an attribute speaks for, or whose size `core.bigFileThreshold` calls
+/// binary, is recounted here. A threshold that does not parse is a
+/// [`super::diff::DiedInFlush`]. A rename asks the old side under its old name.
 fn apply_diff_drivers(
     repo: &gix::Repository,
     drivers: &mut super::cat_file::Textconv<'_>,
@@ -15275,6 +15280,19 @@ fn apply_diff_drivers(
         let old_path = f.source.as_deref().unwrap_or(&f.path);
         let old_driver = drivers.binary_attr(old_path.as_bstr())?;
         let new_driver = drivers.binary_attr(f.path.as_bstr())?;
+        let sized = |side: Option<(u32, ObjectId)>, size: usize, judged: bool| -> Result<bool> {
+            // A side that is not there, and a gitlink, have nothing to measure (diff.c:3703, :4502).
+            Ok(match side.filter(|(mode, _)| !judged && mode & 0o170000 != 0o160000) {
+                Some(_) => size as u64 > drivers.big_file_threshold().map_err(|e| super::diff::died_in_flush(e, Vec::new()))?,
+                None => false,
+            })
+        };
+        let large = old_driver.is_none() && sized(f.old_side, f.old_size, f.judged.0)?
+            || old_driver != Some(true) && new_driver.is_none() && sized(f.new_side, f.new_size, f.judged.1)?;
+        if large {
+            (f.is_binary, f.added, f.deleted) = (true, 0, 0);
+            continue;
+        }
         if old_driver.is_none() && new_driver.is_none() {
             continue;
         }
@@ -15438,6 +15456,7 @@ fn detect_renames(
             if let Some(at) = files.iter().position(|f| f.path == dest.path.as_slice()) {
                 let mut kept = files.swap_remove(at);
                 kept.score = super::diffcore_rename::similarity_index(pair.score);
+                kept.judged = (source.judged, dest.judged);
                 rebuilt.push(kept);
             }
             continue;
@@ -15453,6 +15472,7 @@ fn detect_renames(
             source: Some(source.path.to_vec()),
             score: super::diffcore_rename::similarity_index(pair.score),
             old_side: Some((source.mode, source.oid)),
+            judged: (source.judged, dest.judged),
             new_side: Some((dest.mode, dest.oid)),
         };
         if with_counts {
@@ -15542,6 +15562,7 @@ fn decode_changes(text: &str) -> Option<Vec<FileChange>> {
             source: None,
             score: 0,
             old_side,
+            judged: (false, false),
             new_side,
         });
     }
@@ -16225,6 +16246,7 @@ fn prepare_change(
         source: None,
         score: 0,
         old_side: old.map(|(id, mode)| (mode, id)),
+        judged: (false, false),
         new_side: new.map(|(id, mode)| (mode, id)),
     };
 
@@ -16317,8 +16339,17 @@ fn stat_rows(files: &[FileChange], compact: bool, rel: &str) -> Vec<diffstat::St
         .filter(in_diffstat)
         .map(|f| diffstat::StatFile {
             print_name: stat_name(f, compact, rel),
-            added: if f.is_binary { f.new_size as u64 } else { f.added as u64 },
-            deleted: if f.is_binary { f.old_size as u64 } else { f.deleted as u64 },
+            added: match f.is_binary {
+                // A binary pair with equal ids counts nothing (diff.c:4195-4197).
+                true if f.old_side.map(|s| s.1) == f.new_side.map(|s| s.1) => 0,
+                true => f.new_size as u64,
+                false => f.added as u64,
+            },
+            deleted: match f.is_binary {
+                true if f.old_side.map(|s| s.1) == f.new_side.map(|s| s.1) => 0,
+                true => f.old_size as u64,
+                false => f.deleted as u64,
+            },
             binary: f.is_binary,
             // `log` walks committed trees, so no pair is ever unmerged.
             is_unmerged: false,

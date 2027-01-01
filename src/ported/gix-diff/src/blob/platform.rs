@@ -15,6 +15,9 @@ pub(crate) struct CacheKey {
     /// Only relevant when `id` is not null, to further differentiate content and allow us to
     /// keep track of both links and blobs with the same content (rare, but possible).
     is_link: bool,
+    /// The size over which content was taken for binary, as the same resource may be weighed again
+    /// with another one.
+    large_file_threshold_bytes: u64,
 }
 
 /// A stored value representing a diffable resource.
@@ -33,17 +36,21 @@ impl std::hash::Hash for CacheKey {
         if self.use_id {
             self.id.hash(state);
             self.is_link.hash(state);
-        } else {
-            self.location.hash(state);
         }
+        self.large_file_threshold_bytes.hash(state);
+        self.location.hash(state);
     }
 }
 
 impl PartialEq for CacheKey {
     fn eq(&self, other: &Self) -> bool {
+        if self.large_file_threshold_bytes != other.large_file_threshold_bytes {
+            return false;
+        }
         match (self.use_id, other.use_id) {
             (false, false) => self.location.eq(&other.location),
-            (true, true) => self.id.eq(&other.id) && self.is_link.eq(&other.is_link),
+            // The attributes of the location decide the driver and whether the content is binary.
+            (true, true) => self.id.eq(&other.id) && self.is_link.eq(&other.is_link) && self.location.eq(&other.location),
             _ => false,
         }
     }
@@ -57,6 +64,7 @@ impl Default for CacheKey {
             id: gix_hash::Kind::shortest().null(),
             use_id: false,
             is_link: false,
+            large_file_threshold_bytes: 0,
             location: BString::default(),
         }
     }
@@ -712,6 +720,7 @@ impl Platform {
         storage.set_location(rela_path);
         storage.is_link = matches!(mode, gix_object::tree::EntryKind::Link);
         storage.use_id = self.filter.roots.by_kind(kind).is_none();
+        storage.large_file_threshold_bytes = self.filter.options.large_file_threshold_bytes;
 
         if self.diff_cache.contains_key(storage) {
             return Ok(());

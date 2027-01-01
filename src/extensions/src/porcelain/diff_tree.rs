@@ -175,7 +175,6 @@ use gix::diff::blob::{sources, Algorithm, Diff, InternedInput};
 use gix::hash::ObjectId;
 use gix::objs::tree::EntryMode;
 
-use super::filespec::filespec_is_binary;
 
 /// Stock git's `diff-tree` usage block, byte-for-byte (1755 bytes), including the
 /// trailing blank line. Printed on `-h` (stdout) and when no `<tree-ish>` is given
@@ -2588,6 +2587,10 @@ fn combined_commit(
     // Deliberately untouched — see the `differed` note below the path-set check.
     _differed: &mut bool,
 ) -> Result<u8> {
+    // combine-diff.c:1495-1497.
+    if opts.diff_args.iter().any(|a| a.starts_with("-I") || a.starts_with("--ignore-matching-lines")) {
+        return Err(crate::fatal::die(super::diff::COMBINED_IGNORE_LINES));
+    }
     let mut walk_opts = opts.clone();
     // `diff_tree_combined` forces `diffopts.flags.recursive` but leaves
     // `tree_in_recursive` — `-t` — as the command line set it, so `diff-tree -c -t`
@@ -2808,6 +2811,8 @@ fn combined_header_opts(diff_args: &[String], all_paths: bool) -> super::diff::C
     let mut hdr = super::diff::CombinedHeaderOpts { all_paths, ..Default::default() };
     for a in diff_args {
         match a.as_str() {
+            "--textconv" => hdr.textconv = true,
+            "--no-textconv" => hdr.textconv = false,
             "--full-index" => hdr.full_index = true,
             "--no-full-index" => hdr.full_index = false,
             "--no-prefix" => {
@@ -3439,8 +3444,11 @@ fn numstat_counts(
     let new_data = side_bytes(repo, istate, &c.path, c.new)?;
     let (old_null, new_null) = (old_data.is_none(), new_data.is_none());
     let (old, new) = (old_data.unwrap_or_default(), new_data.unwrap_or_default());
-    let driver = drivers.binary_attr(c.path.as_bstr())?;
-    if filespec_is_binary(driver, &old) || filespec_is_binary(driver, &new) {
+    let gitlink = |s: Side| s.mode.is_commit();
+    let (old_judged, new_judged) = (c.old.is_none_or(gitlink), c.new.is_none_or(gitlink));
+    if drivers.filespec_is_binary(c.path.as_bstr(), &old, old_judged)?
+        || drivers.filespec_is_binary(c.path.as_bstr(), &new, new_judged)?
+    {
         return Ok(None);
     }
     // `fill_mmfile()` populates a `NULL` side once more when the ids may differ (diff.c:4190-4235).

@@ -5810,7 +5810,18 @@ fn emit_commit_diff(
 
     if !changes.is_empty() {
         let mut patch: Vec<u8> = Vec::new();
-        let r = render_changes(repo, &mut patch, &changes, abbrev, opts, &dissimilarity, true)?;
+        let r = match render_changes(repo, &mut patch, &changes, abbrev, opts, &dissimilarity, true) {
+            Ok(r) => r,
+            Err(e) => match e.downcast_ref::<super::diff::DiedInFlush>() {
+                // `compute_diffstat()` died: `log_tree_diff_flush()` has written the separator
+                // (log-tree.c:948-967) and no count is out.
+                Some(died) => {
+                    out.extend_from_slice(if shown_dashes { b"\n" } else { b"---\n" });
+                    return Err(anyhow::Error::new(PatchDie(died.to_string())));
+                }
+                None => return Err(e),
+            },
+        };
 
         let stat_sep = mime_stat_sep(commit, nr, opts)?;
         emit_stat_blocks(
@@ -5879,8 +5890,7 @@ fn emit_combined_diff(
             full_index: opts.full_index,
             a_prefix: opts.src_prefix.clone().into_bytes(),
             b_prefix: opts.dst_prefix.clone().into_bytes(),
-            all_paths: false,
-            scan: None,
+            ..Default::default()
         },
     )?;
     if patch.is_empty() {
@@ -6939,8 +6949,9 @@ fn commit_patch_id(
         // `diff_filespec_is_binary()` on each side, each through its own path's
         // diff driver first (`-diff` is binary whatever the bytes), the NUL sniff
         // only without one.
-        let one_binary = attrs.binary_attr(one_path.as_bstr())?.unwrap_or_else(|| is_binary(&old_content));
-        let two_binary = attrs.binary_attr(two_path.as_bstr())?.unwrap_or_else(|| is_binary(&new_content));
+        let settled = |side: Option<(ObjectId, bool)>| side.is_none_or(|(_, is_sub)| is_sub);
+        let one_binary = attrs.filespec_is_binary(one_path.as_bstr(), &old_content, settled(old_id))?;
+        let two_binary = attrs.filespec_is_binary(two_path.as_bstr(), &new_content, settled(new_id))?;
         if one_binary || two_binary {
             // A binary pair contributes its two object names instead of a diff.
             let hex = |o: Option<(ObjectId, bool)>| {
@@ -7383,6 +7394,7 @@ fn render_changes(
     // One gitattributes stack for the whole run, shared by the binary test, the
     // driver lookup and `prepare_temp_file()`'s worktree-form materialisation, as
     // git's single `userdiff_find_by_path()` static is.
+    let lookups = crate::unpack_sparse::HeldLookups::new(opts.ws_repo);
     if opts.drivers.get().is_none() {
         let _ = opts.drivers.set(std::cell::RefCell::new(super::cat_file::Textconv::new(opts.ws_repo)?));
     }
@@ -7523,6 +7535,29 @@ fn render_changes(
     if let Some(ctx) = &ext {
         opts.ext_path_counter.set(ctx.counter.get());
     }
+    lookups.replace(|held| {
+        use super::filespec::{FlushPair, Pass, Side};
+        let counts = opts.output_format & (FMT_DIFFSTAT | FMT_NUMSTAT | FMT_SHORTSTAT) != 0;
+        let passes: Vec<Pass> = [(counts || !is_patch, Pass::Stat), (is_patch, Pass::Patch)]
+            .into_iter()
+            .filter_map(|(runs, pass)| runs.then_some(pass))
+            .collect();
+        let pairs: Vec<FlushPair> = changes
+            .iter()
+            .map(|change| {
+                let p = ext_pair(change, dissimilarity);
+                let judged = matches!(change, ChangeDetached::Rewrite { .. });
+                let side = |path, mode| Side { path, mode, worktree: false, textconv: false, judged };
+                FlushPair::new(
+                    &side(p.old_path.as_bstr(), p.old_mode),
+                    &side(p.new_path.as_bstr(), p.new_mode),
+                    strip_relative(change_dest_path(change), opts).as_bstr(),
+                )
+            })
+            .collect();
+        // `cmd_format_patch()` reads no index.
+        super::filespec::flush_lookups(opts.ws_repo, false, &pairs, &passes, &held)
+    });
     Ok(Rendered { kept, stats, died })
 }
 
@@ -8775,7 +8810,7 @@ fn emit_change(
             writeln!(out, "new file mode {:o}", entry_mode.value())?;
             let is_sub = entry_mode.is_commit();
             let content = content_of(repo, *id, is_sub)?;
-            binary = pair_is_binary(attrs, path, is_sub, &content)?.then(|| (0, content.len() as u64));
+            binary = pair_is_binary(attrs, path, is_sub, &content, false)?.then(|| (0, content.len() as u64));
             let short = short_oid(repo, *id, index_abbrev(body_binary(binary)), is_sub)?;
             writeln!(out, "index {}..{}", "0".repeat(short.len()), short)?;
             counts = emit_body(
@@ -8793,7 +8828,7 @@ fn emit_change(
             writeln!(out, "deleted file mode {:o}", entry_mode.value())?;
             let is_sub = entry_mode.is_commit();
             let content = content_of(repo, *id, is_sub)?;
-            binary = pair_is_binary(attrs, path, is_sub, &content)?.then(|| (content.len() as u64, 0));
+            binary = pair_is_binary(attrs, path, is_sub, &content, false)?.then(|| (content.len() as u64, 0));
             let short = short_oid(repo, *id, index_abbrev(body_binary(binary)), is_sub)?;
             writeln!(out, "index {}..{}", short, "0".repeat(short.len()))?;
             // `-D`/`--irreversible-delete`: `builtin_diff()` stops as soon as it
@@ -8834,8 +8869,8 @@ fn emit_change(
                 let new_is_sub = entry_mode.is_commit();
                 let old_content = content_of(repo, *previous_id, old_is_sub)?;
                 let new_content = content_of(repo, *id, new_is_sub)?;
-                binary = (pair_is_binary(attrs, path, old_is_sub, &old_content)?
-                    || pair_is_binary(attrs, path, new_is_sub, &new_content)?)
+                binary = (pair_is_binary(attrs, path, old_is_sub, &old_content, false)?
+                    || pair_is_binary(attrs, path, new_is_sub, &new_content, false)?)
                 .then(|| (old_content.len() as u64, new_content.len() as u64));
                 let old_short =
                     short_oid(repo, *previous_id, index_abbrev(body_binary(binary)), old_is_sub)?;
@@ -8886,14 +8921,22 @@ fn emit_change(
                 writeln!(out, "old mode {old_mode}")?;
                 writeln!(out, "new mode {new_mode}")?;
             }
-            // A rename that moved the content unchanged has nothing below the header.
-            if source_id != id {
+            // A rename that moved the content unchanged has nothing below the header, and a binary
+            // one counts nothing (diff.c:4195-4197).
+            if source_id == id {
+                let is_sub = entry_mode.is_commit();
+                let content = content_of(repo, *id, is_sub)?;
+                binary = (pair_is_binary(attrs, from, is_sub, &content, false)?
+                    || pair_is_binary(attrs, to, is_sub, &content, false)?)
+                .then_some((0, 0));
+            } else {
                 let old_is_sub = source_entry_mode.is_commit();
                 let new_is_sub = entry_mode.is_commit();
                 let old_content = content_of(repo, *source_id, old_is_sub)?;
                 let new_content = content_of(repo, *id, new_is_sub)?;
-                binary = (pair_is_binary(attrs, from, old_is_sub, &old_content)?
-                    || pair_is_binary(attrs, to, new_is_sub, &new_content)?)
+                // `diffcore_rename()` judged both sides by their content when it scored them.
+                binary = (pair_is_binary(attrs, from, old_is_sub, &old_content, true)?
+                    || pair_is_binary(attrs, to, new_is_sub, &new_content, true)?)
                 .then(|| (old_content.len() as u64, new_content.len() as u64));
                 let old_short =
                     short_oid(repo, *source_id, index_abbrev(body_binary(binary)), old_is_sub)?;
@@ -9006,21 +9049,23 @@ fn emit_rename_header(out: &mut Vec<u8>, from: &[u8], to: &[u8], opts: &Opts) {
 
 /// `diff_filespec_is_binary()` (diff.c:3712-3733): the path's diff driver decides first —
 /// `-diff` is binary whatever the bytes — and only a driver with no opinion falls back to
-/// a NUL in the first 8000 bytes. A gitlink is never binary — its "content" is the
-/// synthesized `Subproject commit …` line.
+/// `core.bigFileThreshold`, for a side not yet `judged`, and a NUL in the first 8000 bytes. A
+/// gitlink is never binary — its "content" is the synthesized `Subproject commit …` line.
+/// A threshold that does not parse is a [`super::diff::DiedInFlush`].
 fn pair_is_binary(
     attrs: &std::cell::RefCell<super::cat_file::Textconv<'_>>,
     path: &[u8],
     is_submodule: bool,
     content: &[u8],
+    judged: bool,
 ) -> Result<bool> {
     if is_submodule {
         return Ok(false);
     }
-    Ok(match attrs.borrow_mut().binary_attr(path.as_bstr())? {
-        Some(decided) => decided,
-        None => is_binary(content),
-    })
+    attrs
+        .borrow_mut()
+        .filespec_is_binary(path.as_bstr(), content, judged)
+        .map_err(|e| super::diff::died_in_flush(e, Vec::new()))
 }
 
 /// `diff --git a/<path> b/<path>` line, with git's `quote_two()` C-quoting.

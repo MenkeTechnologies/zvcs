@@ -23,9 +23,9 @@ impl Repository {
         worktree_roots: gix_diff::blob::pipeline::WorktreeRoots,
     ) -> Result<gix_diff::blob::Platform, diff_resource_cache::Error> {
         let index = self.index_or_load_from_head_or_empty()?;
-        Ok(crate::diff::resource_cache(
-            self,
-            mode,
+        // Quiet: the cache answers for attribute checks that git keeps elsewhere, whose own stacks
+        // report what an attribute file holds.
+        let attributes = gix_attributes::search::without_parse_reports(|| {
             self.attributes_only(
                 &index,
                 if worktree_roots.is_unset() {
@@ -33,8 +33,12 @@ impl Repository {
                 } else {
                     gix_worktree::stack::state::attributes::Source::WorktreeThenIdMapping
                 },
-            )?
-            .inner,
+            )
+        })?;
+        Ok(crate::diff::resource_cache(
+            self,
+            mode,
+            attributes.inner,
             worktree_roots,
         )?)
     }

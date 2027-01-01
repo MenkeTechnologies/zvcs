@@ -3393,9 +3393,11 @@ fn read_patches(
     let mut index = 0usize;
     // The `git log` child's own `whitespace` check (ws.c:84-90): one per range, since
     // each range is read by a process of its own, built by its first lookup.
-    let mut ws_rules: Option<super::diff::WsRules<'_>> = None;
+    // And its `diff` check (userdiff.c:538-547), likewise.
+    let _child = crate::unpack_sparse::ChildProcess::new();
+    let mut checks = PatchChecks { ws: None, diff: super::cat_file::Textconv::new(repo)? };
     for id in ids {
-        match build_patch(repo, id, index, mailmap, matcher, abbrev, notes, &mut order, &mut ws_rules) {
+        match build_patch(repo, id, index, mailmap, matcher, abbrev, notes, &mut order, &mut checks) {
             Ok(Some(patch)) => {
                 out.push(patch);
                 index += 1;
@@ -4163,7 +4165,7 @@ fn build_patch<'r>(
     abbrev: &Abbrev,
     notes: &[super::notes::Tree],
     order: &mut OrderFile<'_>,
-    ws_rules: &mut Option<super::diff::WsRules<'r>>,
+    checks: &mut PatchChecks<'r>,
 ) -> Result<Option<Patch>> {
     let commit = repo.find_object(id)?.try_into_commit()?;
     // The patches are `git log --pretty=medium` output (range-diff.c:54-70), and
@@ -4278,7 +4280,7 @@ fn build_patch<'r>(
         if diff_offset == 0 {
             diff_offset = text.len();
         }
-        emit_section(repo, &mut text, section, &mut diffsize, ws_rules)?;
+        emit_section(repo, &mut text, section, &mut diffsize, checks)?;
     }
 
     Ok(Some(Patch {
@@ -4458,6 +4460,14 @@ fn new_side(change: &ChangeDetached) -> Option<(u32, ObjectId)> {
     }
 }
 
+/// The two attribute checks one `git log` child of `read_patches()` asks per pair.
+struct PatchChecks<'r> {
+    /// `whitespace_rule()`'s.
+    ws: Option<super::diff::WsRules<'r>>,
+    /// `userdiff_find_by_path()`'s.
+    diff: super::cat_file::Textconv<'r>,
+}
+
 /// Emit one ` ## <path> ##` section plus its rewritten hunks, tallying the
 /// `diffsize` upstream accumulates one line at a time.
 fn emit_section<'r>(
@@ -4465,20 +4475,30 @@ fn emit_section<'r>(
     out: &mut Vec<u8>,
     section: &Section<'_>,
     diffsize: &mut i64,
-    ws_rules: &mut Option<super::diff::WsRules<'r>>,
+    checks: &mut PatchChecks<'r>,
 ) -> Result<()> {
     // The child's `builtin_diff()` asks `whitespace_rule(o->repo->index, name_b)` for a
     // pair it takes into its text arm (diff.c:4009-4013) — every pair but a binary one,
     // since the child runs with neither `-D` nor an external program. Its rule never
     // reaches the `--no-color` text, but its `tabwidth` warning and its `die()`
     // (ws.c:107-109) do, the latter as the child's failure.
+    let binary;
     {
         let (name_b, new_mode, old, new) = section_sides(section);
         let side = |side: Option<(ObjectId, u32)>| -> Result<Vec<u8>> {
             side.map_or(Ok(Vec::new()), |(id, mode)| content_of(repo, id, is_gitlink(mode)))
         };
-        if !is_binary(&side(old)?) && !is_binary(&side(new)?) {
-            let rules = ws_rules.get_or_insert_with(|| super::diff::WsRules::new(repo));
+        // `builtin_diff()`'s `diff_filespec_is_binary()` on each side under its own name, which
+        // a rename's `hash_chars()` has already answered from the content.
+        let (name_a, judged) = match section {
+            Section::Paired { old_path, is_rename, .. } => (&old_path[..], *is_rename),
+            Section::Plain(_) => (name_b, false),
+        };
+        let settled = |side: Option<(ObjectId, u32)>| judged || side.is_none_or(|(_, mode)| is_gitlink(mode));
+        binary = checks.diff.filespec_is_binary(BStr::new(name_a), &side(old)?, settled(old))?
+            || checks.diff.filespec_is_binary(BStr::new(name_b), &side(new)?, settled(new))?;
+        if !binary {
+            let rules = checks.ws.get_or_insert_with(|| super::diff::WsRules::new(repo));
             super::diff::pair_ws_rule(rules, BStr::new(name_b), new_mode & 0o170000 == 0o120000)
                 .map_err(crate::fatal::die)?;
         }
@@ -4497,7 +4517,7 @@ fn emit_section<'r>(
             out.extend_from_slice(path);
             out.extend_from_slice(b" (new)");
             let content = content_of(repo, *id, entry_mode.is_commit())?;
-            emit_hunks(&mut body, path, None, Some(path), &[], &content)?;
+            emit_hunks(&mut body, path, None, Some(path), &[], &content, binary)?;
         }
         Section::Plain(ChangeDetached::Deletion {
             location,
@@ -4509,7 +4529,7 @@ fn emit_section<'r>(
             out.extend_from_slice(path);
             out.extend_from_slice(b" (deleted)");
             let content = content_of(repo, *id, entry_mode.is_commit())?;
-            emit_hunks(&mut body, path, Some(path), None, &content, &[])?;
+            emit_hunks(&mut body, path, Some(path), None, &content, &[], binary)?;
         }
         Section::Plain(ChangeDetached::Modification {
             location,
@@ -4529,7 +4549,7 @@ fn emit_section<'r>(
             if previous_id != id {
                 let old = content_of(repo, *previous_id, previous_entry_mode.is_commit())?;
                 let new = content_of(repo, *id, entry_mode.is_commit())?;
-                emit_hunks(&mut body, path, Some(path), Some(path), &old, &new)?;
+                emit_hunks(&mut body, path, Some(path), Some(path), &old, &new, binary)?;
             }
         }
         // Never produced: the tree diff runs with gitoxide's rewrite tracking
@@ -4567,6 +4587,7 @@ fn emit_section<'r>(
                     Some(new_path),
                     &old,
                     &new,
+                    binary,
                 )?;
             }
         }
@@ -4594,8 +4615,10 @@ fn emit_hunks(
     new_name: Option<&[u8]>,
     old: &[u8],
     new: &[u8],
+    // `builtin_diff()` takes the pair into its binary arm.
+    binary: bool,
 ) -> Result<()> {
-    if is_binary(old) || is_binary(new) {
+    if binary {
         let label = |name: Option<&[u8]>| match name {
             None => "/dev/null".to_string(),
             Some(n) => quote_c_style(n),
@@ -5619,9 +5642,14 @@ fn flush_pair(
             if let Some(msg) = run.died {
                 return Err(crate::fatal::die(msg));
             }
-        } else if !unmodified {
+        } else {
+            // `run_diff_cmd()` asks the `diff` check about `attr_path` and `builtin_diff()` the
+            // `whitespace` one about `name_b`, for an `=` pair too (diff.c:4951, :4009).
+            crate::unpack_sparse::check_attrs(ws.repo, crate::unpack_sparse::Check::Diff, "a".into());
             let rule = super::diff::pair_ws_rule(ws.rules(), BStr::new("b"), false).map_err(crate::fatal::die)?;
-            patch_diff(out, a, b, opts, rule)?;
+            if !unmodified {
+                patch_diff(out, a, b, opts, rule)?;
+            }
         }
     }
     Ok(())

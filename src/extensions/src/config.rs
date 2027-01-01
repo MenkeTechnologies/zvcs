@@ -1421,13 +1421,18 @@ pub fn config_get_pathname(
 /// value from a file names it: `… for 'core.bigfilethreshold' in file .git/config:
 /// invalid unit`. The last value wins, as for every single-valued key.
 pub fn big_file_threshold_refusal(repo: &gix::Repository) -> Option<String> {
-    let value = walk_config(repo)
-        .into_iter()
-        .filter(|v| v.key == "core.bigfilethreshold")
-        .last()?;
+    big_file_threshold(Some(repo)).err()
+}
+
+/// `repo_settings_get_big_file_threshold()` (repo-settings.c:167-173) for a command that may run
+/// outside a repository: the size, or the message after `fatal: `.
+pub fn big_file_threshold(repo: Option<&gix::Repository>) -> Result<u64, String> {
+    let values = walk_config_gently(repo);
+    let Some(value) = values.iter().rev().find(|v| v.key == "core.bigfilethreshold") else {
+        return Ok(512 * 1024 * 1024);
+    };
     let raw = value.value.clone().unwrap_or_default();
-    let reason = parse_config_ulong(&raw).err()?;
-    Some(bad_number(&raw, &value.key, &value.origin.bad_number_clause(), reason))
+    parse_config_ulong(&raw).map_err(|reason| bad_number(&raw, &value.key, &value.origin.bad_number_clause(), reason))
 }
 
 pub fn walk_config(repo: &gix::Repository) -> Vec<ConfigValue> {

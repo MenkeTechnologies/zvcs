@@ -953,6 +953,9 @@ pub(crate) struct Textconv<'repo> {
     /// sees what a checkout would have produced.
     pipeline: gix::filter::Pipeline<'repo>,
     _index: gix::worktree::IndexPersistedOrInMemory,
+    /// `settings.big_file_threshold` (repo-settings.c:167-173), read by the first
+    /// `diff_filespec_is_binary()` that asks it; see [`super::filespec`].
+    pub(super) big_file_threshold: std::cell::OnceCell<Result<u64, String>>,
 }
 
 /// Whether the blob was converted, and how it failed if it was not.
@@ -969,6 +972,12 @@ pub(crate) enum Converted {
 
 impl<'repo> Textconv<'repo> {
     pub(crate) fn new(repo: &'repo gix::Repository) -> Result<Self> {
+        // Quiet: both checks report through the stacks the process shares
+        // ([`crate::unpack_sparse::check_attrs`]).
+        gix::attrs::search::without_parse_reports(|| Self::new_quiet(repo))
+    }
+
+    fn new_quiet(repo: &'repo gix::Repository) -> Result<Self> {
         let (pipeline, index) = repo.filter_pipeline(None)?;
         // The stack copies out the id-mappings it needs, so the index it was
         // built from does not have to outlive it.
@@ -983,6 +992,7 @@ impl<'repo> Textconv<'repo> {
             outcome: gix::attrs::search::Outcome::default(),
             pipeline,
             _index: index,
+            big_file_threshold: std::cell::OnceCell::new(),
         })
     }
 
@@ -998,6 +1008,9 @@ impl<'repo> Textconv<'repo> {
         }
         // The stack only knows an attribute's name once a file declaring it has
         // been parsed, so descend first, then size the outcome, then match.
+        crate::unpack_sparse::check_attrs(self.repo, crate::unpack_sparse::Check::Diff, path);
+        let path = attr_lookup_path(path);
+        let path = path.as_ref();
         let mode = Some(gix::index::entry::Mode::FILE);
         let _ = self.stack.at_entry(path, mode)?;
         self.outcome
@@ -1022,6 +1035,12 @@ impl<'repo> Textconv<'repo> {
             return Ok(None);
         };
         Ok(diff_driver_config(self.repo, &name, "textconv"))
+    }
+
+    /// `get_textconv()` (diff.c:7745) for a valid filespec at `path`: whether its driver names a
+    /// converter.
+    pub(crate) fn has_textconv(&mut self, path: &BStr) -> Result<bool> {
+        Ok(self.program(path)?.is_some())
     }
 
     /// `textconv_object()`: run the path's textconv program over `blob`, or report
@@ -1083,9 +1102,16 @@ impl<'repo> Textconv<'repo> {
         let file = dir.join(std::ffi::OsString::from(
             String::from_utf8_lossy(base).into_owned(),
         ));
+        // `convert_to_working_tree()`'s `convert_attrs()` (convert.c:1467-1479).
+        crate::unpack_sparse::convert_attrs(
+            self.repo,
+            path,
+            crate::unpack_sparse::Istate::Current,
+            crate::unpack_sparse::Direction::Checkin,
+        );
         let mut converted = self.pipeline.convert_to_worktree(
             blob,
-            path,
+            attr_lookup_path(path).as_ref(),
             gix::filter::plumbing::driver::apply::Delay::Forbid,
         )
         // `convert_to_working_tree()` dies on a required filter that fails
@@ -1099,11 +1125,30 @@ impl<'repo> Textconv<'repo> {
     }
 }
 
-impl Textconv<'_> {
+impl<'repo> Textconv<'repo> {
+    /// The repository the lookup was built for.
+    pub(super) fn repo(&self) -> &'repo gix::Repository {
+        self.repo
+    }
+
     /// [`diff_attr_binary`] over this lookup's attribute stack.
     pub(crate) fn binary_attr(&mut self, path: &BStr) -> Result<Option<bool>> {
+        crate::unpack_sparse::check_attrs(self.repo, crate::unpack_sparse::Check::Diff, path);
         diff_attr_binary(self.repo, &mut self.stack, &mut self.outcome, path)
     }
+}
+
+/// The name to ask an attribute stack for `path`, which for an operand of `diff --no-index` may be
+/// absolute or climb out of the work tree. attr.c matches such a name as text, by its basename and
+/// by each pattern's whole path, where gix refuses it: a component gix does not take is replaced
+/// by one that no pattern names.
+pub(crate) fn attr_lookup_path(path: &BStr) -> std::borrow::Cow<'_, BStr> {
+    let odd = |c: &[u8]| matches!(c, b"" | b"." | b"..");
+    if path.is_empty() || !path.split_str("/").any(odd) {
+        return path.into();
+    }
+    let parts: Vec<&[u8]> = path.split_str("/").map(|c| if odd(c) { b"\x01" } else { c }).collect();
+    gix::bstr::BString::from(parts.join(&b'/')).into()
 }
 
 /// Whether the path's diff driver settles the binary question, following
@@ -1119,6 +1164,8 @@ pub(crate) fn diff_attr_binary(
     outcome: &mut gix::attrs::search::Outcome,
     path: &BStr,
 ) -> Result<Option<bool>> {
+    let path = attr_lookup_path(path);
+    let path = path.as_ref();
     let mode = Some(gix::index::entry::Mode::FILE);
     let _ = stack.at_entry(path, mode)?;
     outcome.initialize_with_selection(stack.attributes_collection(), ["diff"]);

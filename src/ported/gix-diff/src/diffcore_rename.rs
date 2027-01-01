@@ -167,6 +167,10 @@ pub struct FileSpec {
     size: Option<u64>,
     /// Cached spanhash table (git's `cnt_data`).
     cnt_data: Option<SpanHash>,
+    /// Whether `hash_chars()` ran over this side, which asked `diff_filespec_is_binary()` with the
+    /// data in hand (diffcore-delta.c:131): git keeps that `is_binary` answer after it frees the
+    /// data, so no later ask weighs the side's size against `core.bigFileThreshold`.
+    pub judged: bool,
     /// Whether the caller could not produce the content at all — git's
     /// `diff_populate_filespec()` returning non-zero.
     unreadable: bool,
@@ -185,6 +189,7 @@ impl FileSpec {
             data: None,
             size: None,
             cnt_data: None,
+            judged: false,
             unreadable: false,
         }
     }
@@ -201,6 +206,7 @@ impl FileSpec {
             data: None,
             size: None,
             cnt_data: None,
+            judged: false,
             unreadable: false,
         }
     }
@@ -679,10 +685,12 @@ fn counted_changes(specs: &mut [FileSpec], src: usize, dst: usize) -> (u64, u64)
     if specs[src].cnt_data.is_none() {
         let h = hash_chars(specs[src].data.as_deref().unwrap_or_default());
         specs[src].cnt_data = Some(h);
+        specs[src].judged = true;
     }
     if specs[dst].cnt_data.is_none() {
         let h = hash_chars(specs[dst].data.as_deref().unwrap_or_default());
         specs[dst].cnt_data = Some(h);
+        specs[dst].judged = true;
     }
     let (a, b) = if src < dst {
         let (lo, hi) = specs.split_at(dst);

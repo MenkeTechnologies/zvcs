@@ -171,6 +171,136 @@ struct AttrPatterns {
     /// The directory frames above the root one, outermost first; `None` before
     /// `bootstrap_attr_stack()` has run.
     stack: Option<Vec<BString>>,
+    /// The same of every other check, indexed by [`Check`].
+    others: [Option<Vec<BString>>; 3],
+}
+
+/// The `static struct attr_check`s of the diff machinery, each with a stack of its own.
+#[derive(Clone, Copy)]
+pub(crate) enum Check {
+    /// `userdiff_find_by_path()`'s `diff` (userdiff.c:538-547).
+    Diff,
+    /// `whitespace_rule()`'s `whitespace` (ws.c:84-90).
+    Whitespace,
+    /// `ll_merge_marker_size()`'s `conflict-marker-size` (merge-ll.c:455-459).
+    MarkerSize,
+}
+
+/// One `git_check_attr()` made ahead of its turn: see [`record_lookups`].
+pub(crate) enum Lookup {
+    Convert(BString, Istate, Direction),
+    Check(BString, Check),
+}
+
+std::thread_local! {
+    /// Where the lookups of this thread go while [`record_lookups`] runs on it.
+    static RECORDED: std::cell::RefCell<Option<Vec<Lookup>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, work done ahead of git's order or beside other work, without touching the stacks the
+/// process shares: its lookups are handed back for [`replay_lookups`] to make once their turn comes,
+/// so the frames read, and the reports of what they refuse, are those of git's one thread.
+pub(crate) fn record_lookups<T>(f: impl FnOnce() -> T) -> (T, Vec<Lookup>) {
+    let outer = RECORDED.with(|r| r.replace(Some(Vec::new())));
+    let out = f();
+    let lookups = RECORDED.with(|r| r.replace(outer)).unwrap_or_default();
+    (out, lookups)
+}
+
+/// Make the lookups [`record_lookups`] held back.
+pub(crate) fn replay_lookups(repo: &gix::Repository, lookups: impl IntoIterator<Item = Lookup>) {
+    for lookup in lookups {
+        match lookup {
+            Lookup::Convert(path, istate, direction) => convert_attrs(repo, path.as_bstr(), istate, direction),
+            Lookup::Check(path, check) => check_attrs(repo, check, path.as_bstr()),
+        }
+    }
+}
+
+/// The lookups a renderer makes from here on, held back until it knows what it flushed: git asks the
+/// checks pair by pair within each pass of `diff_flush()`, a renderer once per pair or in batches,
+/// and with several directories the order decides which frames are read again. Dropped without
+/// [`HeldLookups::replace`], as a renderer that fails drops it, the lookups are made as they came.
+pub(crate) struct HeldLookups<'r> {
+    repo: &'r gix::Repository,
+    outer: Option<Vec<Lookup>>,
+    held: bool,
+}
+
+impl<'r> HeldLookups<'r> {
+    pub(crate) fn new(repo: &'r gix::Repository) -> Self {
+        HeldLookups { repo, outer: RECORDED.with(|r| r.replace(Some(Vec::new()))), held: true }
+    }
+
+    /// Make the lookups `with` answers for those held back.
+    pub(crate) fn replace(mut self, with: impl FnOnce(Vec<Lookup>) -> Vec<Lookup>) {
+        let lookups = self.release();
+        replay_lookups(self.repo, with(lookups));
+    }
+
+    fn release(&mut self) -> Vec<Lookup> {
+        self.held = false;
+        RECORDED.with(|r| r.replace(self.outer.take())).unwrap_or_default()
+    }
+}
+
+impl Drop for HeldLookups<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            let lookups = self.release();
+            replay_lookups(self.repo, lookups);
+        }
+    }
+}
+
+/// Whether `lookup` was held back by a [`record_lookups`] on this thread.
+fn recorded(lookup: impl FnOnce() -> Lookup) -> bool {
+    RECORDED.with(|r| r.borrow_mut().as_mut().map(|held| held.push(lookup())).is_some())
+}
+
+/// `git_check_attr()` of `path` on `check`: the `.gitattributes` reads `prepare_attr_stack()` makes
+/// for it on that check's stack (attr.c:950-1043, :1186), with the lines `parse_attr_line()`
+/// refuses in each. The stacks the answers come from parse quietly, however many there are.
+pub(crate) fn check_attrs(repo: &gix::Repository, check: Check, path: &BStr) {
+    if recorded(|| Lookup::Check(path.to_owned(), check)) {
+        return;
+    }
+    let mut s = attr_patterns();
+    if std::mem::take(&mut s.flipped) {
+        drop_attr_stacks(&mut s);
+    }
+    let bootstrap = s.others[check as usize].is_none();
+    let reads = frames_to_read(&mut s.others[check as usize], path);
+    let direction = s.direction;
+    read_frames(&mut s, repo, &reads, bootstrap, Istate::Current, direction);
+}
+
+/// What another process would do: while it lives, every check starts with no stack, as in a `git log`
+/// child, and the command's own stacks come back when it is dropped.
+pub(crate) struct ChildProcess {
+    stack: Option<Vec<BString>>,
+    others: [Option<Vec<BString>>; 3],
+}
+
+impl ChildProcess {
+    pub(crate) fn new() -> Self {
+        let mut s = attr_patterns();
+        ChildProcess { stack: s.stack.take(), others: std::mem::take(&mut s.others) }
+    }
+}
+
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        let mut s = attr_patterns();
+        s.stack = self.stack.take();
+        s.others = std::mem::take(&mut self.others);
+    }
+}
+
+/// `drop_all_attr_stacks()` (attr.c:671-680).
+fn drop_attr_stacks(s: &mut AttrPatterns) {
+    s.stack = None;
+    s.others = Default::default();
 }
 
 static ATTR_PATTERNS: std::sync::Mutex<AttrPatterns> = std::sync::Mutex::new(AttrPatterns {
@@ -179,6 +309,7 @@ static ATTR_PATTERNS: std::sync::Mutex<AttrPatterns> = std::sync::Mutex::new(Att
     flipped: false,
     direction: Direction::Checkin,
     stack: None,
+    others: [const { None }; 3],
 });
 
 fn attr_patterns() -> std::sync::MutexGuard<'static, AttrPatterns> {
@@ -232,14 +363,17 @@ impl Drop for GivenIndexPatterns {
 /// that one stack, here, and the pipelines that convert for those callers parse quietly (see
 /// [`crate::porcelain::convert_to_git::WorktreeFilter`]).
 pub(crate) fn convert_attrs(repo: &gix::Repository, path: &BStr, istate: Istate, direction: Direction) {
+    if recorded(|| Lookup::Convert(path.to_owned(), istate, direction)) {
+        return;
+    }
     let mut s = attr_patterns();
     if istate == Istate::Current && std::mem::take(&mut s.flipped) {
-        s.stack = None;
+        drop_attr_stacks(&mut s);
     }
     // `git_attr_set_direction()`: `if (new_direction != direction) drop_all_attr_stacks();`
     if direction != s.direction {
         s.direction = direction;
-        s.stack = None;
+        drop_attr_stacks(&mut s);
     }
     let bootstrap = s.stack.is_none();
     let reads = frames_to_read(&mut s.stack, path);
@@ -267,6 +401,9 @@ fn read_frames(
     istate: Istate,
     direction: Direction,
 ) {
+    if reads.is_empty() {
+        return;
+    }
     let mut loaded = false;
     let mut report = FrameReport::new(repo);
     for (n, file) in reads.iter().enumerate() {
@@ -453,7 +590,8 @@ fn frames_to_read(stack: &mut Option<Vec<BString>>, path: &BStr) -> Vec<BString>
     // "Build up to the directory 'path' is in", one frame per component.
     let mut len = stack.last().map_or(0, |top| top.len());
     while len < dirlen {
-        let start = if len == 0 { 0 } else { len + 1 };
+        // A leading separator, as an absolute operand of `diff --no-index` has, is skipped too.
+        let start = len + usize::from(path[len] == b'/');
         let end = path[start..dirlen].find_byte(b'/').map_or(dirlen, |i| start + i);
         let dir: BString = path[..end].into();
         let mut file = dir.clone();
@@ -473,7 +611,7 @@ pub(crate) fn check_updates() {
     let mut s = attr_patterns();
     s.flipped = false;
     s.direction = Direction::Checkin;
-    s.stack = None;
+    drop_attr_stacks(&mut s);
 }
 
 /// `checkout_entry_ca()`'s `convert_attrs()` of the first regular file `check_updates()`
@@ -491,7 +629,7 @@ pub(crate) fn check_updates_writes() {
     // `GIT_ATTR_CHECKIN` back (unpack-trees.c:509).
     s.flipped = false;
     s.direction = Direction::Checkout;
-    s.stack = None;
+    drop_attr_stacks(&mut s);
 }
 
 /// `unpack_trees()` with `o->skip_sparse_checkout` clear: the pattern list it read and the

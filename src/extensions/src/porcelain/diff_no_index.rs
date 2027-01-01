@@ -159,12 +159,15 @@ fn blob_id(data: &[u8]) -> gix::ObjectId {
 /// was found at, so that name is the key. Reads are cached because rename
 /// detection asks for the same blob many times and the emitters ask again after.
 #[derive(Default)]
-struct DiskContent {
+struct DiskContent<'r> {
+    /// `convert_to_git()`'s pipeline over the operand names, as for a tracked path (diff.c:4567);
+    /// `None` outside a repository.
+    convert: Option<(&'r gix::Repository, super::convert_to_git::WorktreeFilter)>,
     on_disk: std::collections::HashMap<BString, (PathBuf, u32)>,
     cache: std::collections::HashMap<BString, Option<Vec<u8>>>,
 }
 
-impl DiskContent {
+impl DiskContent<'_> {
     /// Remember where a side's blob lives. A side that is not there has nothing
     /// to read and is never asked for.
     fn register(&mut self, side: &Side) {
@@ -181,14 +184,32 @@ impl DiskContent {
             return hit.clone();
         }
         let read = self.on_disk.get(name).and_then(|(path, mode)| {
-            read_side(&Side { name: name.clone(), file: Some(path.clone()), mode: *mode }).ok()
+            let data = read_side(&Side { name: name.clone(), file: Some(path.clone()), mode: *mode }).ok()?;
+            let Some((repo, filter)) = self.convert.as_mut().filter(|_| *mode != 0o120000 && !data.is_empty()) else {
+                return Some(data);
+            };
+            crate::unpack_sparse::convert_attrs(
+                repo,
+                name.as_bstr(),
+                crate::unpack_sparse::Istate::Current,
+                crate::unpack_sparse::Direction::Checkin,
+            );
+            let path = super::cat_file::attr_lookup_path(name.as_bstr());
+            match filter.convert(repo, &gix::path::from_bstr(path), &data) {
+                Ok(data) => Some(data),
+                // A required filter that fails is `die()` (convert.c:1430-1431).
+                Err(e) => {
+                    eprintln!("fatal: {e}");
+                    std::process::exit(crate::fatal::EXIT_FATAL as i32);
+                }
+            }
         });
         self.cache.insert(name.clone(), read.clone());
         read
     }
 }
 
-impl super::diffcore_rename::Content for DiskContent {
+impl super::diffcore_rename::Content for DiskContent<'_> {
     fn size(&mut self, spec: &super::diffcore_rename::FileSpec) -> Option<u64> {
         self.bytes(&spec.path).map(|data| data.len() as u64)
     }
@@ -215,7 +236,7 @@ fn spec_of(side: &Side) -> super::diffcore_rename::FileSpec {
 
 /// The inverse, for reading a pair back out of the queue after rename detection
 /// has re-paired the specs across the pairs they arrived in.
-fn side_of(spec: &super::diffcore_rename::FileSpec, content: &DiskContent) -> Side {
+fn side_of(spec: &super::diffcore_rename::FileSpec, content: &DiskContent<'_>) -> Side {
     match content.on_disk.get(&spec.path) {
         Some((path, _)) if spec.valid() => {
             Side { name: spec.path.clone(), file: Some(path.clone()), mode: spec.mode }
@@ -739,6 +760,8 @@ impl Format {
 /// Everything one `--no-index` invocation was told to do.
 struct Opts {
     fmt: Format,
+    /// `repo_settings_get_big_file_threshold()`: the size, or what its `die()` says.
+    threshold: std::result::Result<u64, String>,
     ctx: u32,
     ws: super::diff::Whitespace,
     func_context: bool,
@@ -1824,6 +1847,7 @@ fn run_with(args: &[String], implicit: bool) -> Result<ExitCode> {
     };
     let mut opts = Opts {
         fmt: fmt.resolved(),
+        threshold: crate::config::big_file_threshold(repo.as_ref()),
         ctx,
         ws,
         func_context,
@@ -2080,6 +2104,35 @@ fn textconv_side(
     }
 }
 
+/// Whether `diffcore_skip_stat_unmatch()` left both sides' data on the filespecs: it loads them
+/// once the modes and the sizes agree (diff.c:7360-7371).
+fn pair_held(a: &Side, b: &Side, content: &mut DiskContent<'_>) -> bool {
+    let mut size = |side: &Side| side.file.as_ref().and_then(|_| content.bytes(&side.name)).map(|data| data.len());
+    a.mode == b.mode && size(a).is_some() && size(a) == size(b)
+}
+
+/// `diff_filespec_is_binary()` (diff.c:3691-3713) for one side holding `data`; `held` is a side
+/// whose content is already loaded or judged.
+fn side_binary(
+    drivers: Option<&mut crate::userdiff::Lookup<'_>>,
+    side: &Side,
+    data: &[u8],
+    held: bool,
+    threshold: &std::result::Result<u64, String>,
+) -> std::result::Result<bool, String> {
+    if side.file.is_none() {
+        return Ok(false);
+    }
+    let regular = side.mode & 0o170000 == 0o100000;
+    if let (true, Some(lookup)) = (regular, drivers) {
+        if let Some(binary) = lookup.textconv().binary_attr(side.name.as_bstr()).map_err(|e| e.to_string())? {
+            return Ok(binary);
+        }
+    }
+    let sized = regular && !held && !data.is_empty() && side.name != STDIN_NAME;
+    Ok(sized && data.len() as u64 > threshold.clone()? || super::diff::looks_binary(data))
+}
+
 /// `init_diff_words_data()` (diff.c:2346-2359): the pair's word regex is the old
 /// side's driver pattern, else the new side's, compiled with
 /// `REG_EXTENDED | REG_NEWLINE`. Memoised per pattern because one run over a
@@ -2142,6 +2195,11 @@ fn compare_with_drivers(
     // Every blob the rest of this function reads, from one cache: `diffcore_rename`
     // asks for the same file repeatedly and the emitters ask again afterwards.
     let mut content = DiskContent::default();
+    let repo = checks.as_deref().map(super::diff::AttrChecks::repo);
+    if let Some(repo) = repo {
+        content.convert =
+            Some((repo, super::convert_to_git::WorktreeFilter::for_diff(repo).map_err(|e| e.to_string())?));
+    }
     // The stream stands in for the file the `-` side would have been read from.
     if let Some(data) = stdin_data {
         content.cache.insert(BString::from(STDIN_NAME), Some(data));
@@ -2209,15 +2267,18 @@ fn compare_with_drivers(
             };
             let one = side_text(&a);
             let two = side_text(&b);
-            let binary = |s: &Option<(Vec<u8>, bool)>| {
-                s.as_ref().is_some_and(|(data, conv)| !conv && super::diff::looks_binary(data))
-            };
-            if matches!(kind, super::diff_pickaxe::Kind::Grep(_))
-                && !opts.text
-                && (binary(&one) || binary(&two))
-            {
-                hits.push(false);
-                continue;
+            if matches!(kind, super::diff_pickaxe::Kind::Grep(_)) && !opts.text {
+                let pair_held = pair_held(&a, &b, &mut content);
+                let held = |spec: usize| pair_held || q.specs[spec].judged;
+                let mut binary = false;
+                for (side, text, spec) in [(&a, &one, p.one), (&b, &two, p.two)] {
+                    let Some((data, false)) = text else { continue };
+                    binary = binary || side_binary(drivers.as_deref_mut(), side, data, held(spec), &opts.threshold)?;
+                }
+                if binary {
+                    hits.push(false);
+                    continue;
+                }
             }
             hits.push(kind.content_hit(
                 one.as_ref().map(|(d, _)| d.as_slice()),
@@ -2288,6 +2349,11 @@ fn compare_with_drivers(
     let mut raw: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
     let mut counter = 0u32;
     let mut died: Option<String> = None;
+    // The `die()` of a pair `core.bigFileThreshold` refused before anything was counted: the raw
+    // and name formats list the whole queue, and nothing follows them.
+    let mut uncounted = false;
+    let mut converts: Option<super::convert_to_git::WorktreeFilter> = None;
+    let lookups = repo.map(crate::unpack_sparse::HeldLookups::new);
     let total = q.pairs.len();
     // `diff_setup_done()` (diff.c:4899): the whitespace family makes "is there a
     // change?" a question only the rendered content can answer, so it raises
@@ -2355,8 +2421,47 @@ fn compare_with_drivers(
         // `builtin_diffstat()` asks `diff_filespec_is_binary()` directly, which never
         // sees `DIFF_OPT_TEXT` — so `--text` renders a patch for a pair the stat
         // formats still report as `Bin <old> -> <new> bytes`.
-        let stat_binary =
-            super::diff::looks_binary(&old_data) || super::diff::looks_binary(&new_data);
+        //
+        // Each side's `is_binary` is settled by its content when `diffcore_rename()` judged it or
+        // `diffcore_skip_stat_unmatch()` still holds its data, and for `--check`, which loads both
+        // sides first (diff.c:4283-4293); otherwise by its size too (diff.c:4551-4556).
+        let counts = opts.fmt.stat || opts.fmt.numstat || opts.fmt.shortstat || opts.fmt.dirstat && opts.dirstat.by_line;
+        if let (Err(message), true) = (&opts.threshold, counts || opts.fmt.patch || opts.fmt.check || from_contents) {
+            // `diff_fill_oid_info()` hashes each regular file through `index_fd()`
+            // (diff.c:4969-4986), which asks unless a required filter driver streams the path.
+            let mut hashes = |side: &Side| {
+                if side.file.is_none() || side.mode & 0o170000 != 0o100000 || side.name == STDIN_NAME {
+                    return false;
+                }
+                let Some(repo) = checks.as_deref().map(super::diff::AttrChecks::repo) else { return true };
+                if converts.is_none() {
+                    converts = super::convert_to_git::WorktreeFilter::new(repo, false, false).ok();
+                }
+                let path = super::cat_file::attr_lookup_path(side.name.as_bstr());
+                !converts.as_mut().is_some_and(|f| f.would_convert_to_git_filter_fd(repo, &gix::path::from_bstr(path)))
+            };
+            if died.is_none() && (hashes(a) || hashes(b)) {
+                died = Some(message.clone());
+                uncounted = counts;
+                if from_contents {
+                    break;
+                }
+            }
+        }
+        let held = pair_held(a, b, &mut content);
+        let (one_held, two_held) = (held || q.specs[pair.one].judged, held || q.specs[pair.two].judged);
+        let mut judge = |loaded: bool| -> std::result::Result<[bool; 2], String> {
+            let limit = opts.threshold.clone().or(Ok::<u64, String>(u64::MAX));
+            Ok([
+                side_binary(drivers.as_deref_mut(), a, &old_data, loaded || one_held, &limit)?,
+                side_binary(drivers.as_deref_mut(), b, &new_data, loaded || two_held, &limit)?,
+            ])
+        };
+        let stat_sides = judge(opts.fmt.check)?;
+        let stat_binary = stat_sides[0] || stat_sides[1];
+        // A `--binary` patch loads both sides for its `index` line (diff.c:4892-4906), unless the
+        // stat formats have settled them.
+        let patch_sides = judge(opts.binary && !counts && old_data != new_data)?;
         // `builtin_diff()` (diff.c:3890-3893, 3964-3966): the patch is taken
         // between the sides' textconv output, and a side that has one is never
         // binary there. The header's `index` line and the stat formats keep the
@@ -2369,8 +2474,7 @@ fn compare_with_drivers(
             false => (None, None),
         };
         let binary = !opts.text
-            && ((conv_one.is_none() && super::diff::looks_binary(&old_data))
-                || (conv_two.is_none() && super::diff::looks_binary(&new_data)));
+            && (conv_one.is_none() && patch_sides[0] || conv_two.is_none() && patch_sides[1]);
         let (added, deleted, body) =
         super::diff::no_index_body(
             conv_one.as_deref().unwrap_or(&old_data),
@@ -2491,6 +2595,9 @@ fn compare_with_drivers(
             _ => must_show,
         };
         stats.last_mut().expect("just pushed").shown = must_show;
+        if died.is_some() {
+            continue;
+        }
         // `diff_flush_checkdiff()` (diff.c): an unmodified pair is skipped, and only
         // the *new* side is examined — `--check` reports what the change introduces.
         if opts.fmt.check && !same_content {
@@ -2625,12 +2732,17 @@ fn compare_with_drivers(
         out.extend_from_slice(&check_out);
     }
     if !stats.is_empty() && non_patch_format(opts) {
-        render_non_patch(&mut out, &stats, opts, from_contents);
+        if uncounted {
+            // `compute_diffstat()` died, ahead of every count and of the summary.
+            render_listing(&mut out, &stats, opts, from_contents);
+        } else {
+            render_non_patch(&mut out, &stats, opts, from_contents);
+        }
     }
     // `diff_flush()`: dirstat sits between the stat formats and the summary. The
     // names it buckets by are the *post-image* ones, so a deletion is charged to
     // `/dev/` exactly as stock 2.55.0 reports it.
-    if opts.fmt.dirstat && !stats.is_empty() {
+    if opts.fmt.dirstat && !stats.is_empty() && !uncounted {
         let files: Vec<(BString, u64)> = stats
             .iter()
             .map(|r| {
@@ -2650,7 +2762,7 @@ fn compare_with_drivers(
             .collect();
         super::diff_files::render_dirstat(&mut out, files, &opts.dirstat);
     }
-    if !patch.is_empty() {
+    if !patch.is_empty() || died.is_some() && opts.fmt.patch && !uncounted && !from_contents && !out.is_empty() {
         // `DIFF_SYMBOL_SEPARATOR`: one empty line — a NUL under `-z` — and only
         // when a format already wrote something.
         if !out.is_empty() {
@@ -2661,6 +2773,56 @@ fn compare_with_drivers(
             *span = span.start + base..span.end + base;
         }
         out.extend_from_slice(&patch);
+    }
+    if let (Some(lookups), Some(repo)) = (lookups, repo) {
+        lookups.replace(|held| {
+            use super::filespec::{FlushPair, Pass};
+            let counts = opts.fmt.stat || opts.fmt.numstat || opts.fmt.shortstat || opts.fmt.dirstat && opts.dirstat.by_line;
+            let passes: Vec<Pass> = [
+                (from_contents, Pass::Patch),
+                (opts.fmt.check, Pass::Check),
+                (counts, Pass::Stat),
+                (opts.fmt.dirstat && !opts.dirstat.by_line && !opts.dirstat.by_file, Pass::Dirstat),
+                (opts.fmt.patch, Pass::Patch),
+            ]
+            .into_iter()
+            .filter_map(|(runs, pass)| runs.then_some(pass))
+            .collect();
+            let empty = gix::index::File::from_state(gix::index::State::new(repo.object_hash()), repo.index_path());
+            let mut convert = crate::untracked_cache::Convert::new(repo, &empty).ok();
+            let pairs: Vec<FlushPair> = q
+                .pairs
+                .iter()
+                .map(|p| {
+                    // `diffcore_skip_stat_unmatch()` asked both sides for their sizes, which reads a
+                    // path that would be converted (diff.c:4539-4567), and compared the bytes of
+                    // equal sizes.
+                    let specs = [p.one, p.two].map(|spec| &q.specs[spec]);
+                    let sized = specs[0].valid() && specs[1].valid() && specs[0].mode == specs[1].mode;
+                    let [one, two] = specs.map(|s| content.bytes(&s.path).map(|data| data.len()));
+                    let mut loaded = |spec: usize| {
+                        q.specs[spec].judged
+                            || sized
+                                && (one == two
+                                    || convert.as_mut().is_some_and(|c| {
+                                        let path = q.specs[spec].path.as_bstr();
+                                        // Already among the walk's own lookups.
+                                        crate::unpack_sparse::record_lookups(|| c.would_convert_to_git(path)).0
+                                    }))
+                    };
+                    let loaded = [loaded(p.one), loaded(p.two)];
+                    let side = |spec: usize| super::filespec::Side {
+                        path: q.specs[spec].path.as_bstr(),
+                        mode: if q.specs[spec].valid() { q.specs[spec].mode } else { 0 },
+                        worktree: true,
+                        textconv: opts.textconv,
+                        judged: loaded[usize::from(spec == p.two)],
+                    };
+                    FlushPair::new(&side(p.one), &side(p.two), q.specs[p.two].path.as_bstr())
+                })
+                .collect();
+            super::filespec::flush_lookups(repo, false, &pairs, &passes, &held)
+        });
     }
     Ok(Compared { out, changed, paints, check_failed, raw, died })
 }
@@ -3068,6 +3230,14 @@ fn run_external(
 /// `--stat` / `--numstat` / `--shortstat` / `--name-only` / `--name-status` /
 /// `--raw` / `--summary`, in `diff_flush()`'s order.
 fn render_non_patch(out: &mut Vec<u8>, rows: &[Row], opts: &Opts, from_contents: bool) {
+    render_listing(out, rows, opts, from_contents);
+    if !opts.fmt.name_only {
+        render_counts(out, rows, opts);
+    }
+}
+
+/// The raw and name formats, which `diff_flush()` writes before `compute_diffstat()` runs.
+fn render_listing(out: &mut Vec<u8>, rows: &[Row], opts: &Opts, from_contents: bool) {
     // `diff_flush()` (diff.c:7210): under `diff_from_contents` the raw and name
     // formats skip a pair whose rendered content turned out to be empty.
     let listed: Vec<&Row> = rows.iter().filter(|r| !from_contents || r.shown).collect();
@@ -3134,6 +3304,10 @@ fn render_non_patch(out: &mut Vec<u8>, rows: &[Row], opts: &Opts, from_contents:
             out.push(term);
         }
     }
+}
+
+/// The stat family and `--summary`.
+fn render_counts(out: &mut Vec<u8>, rows: &[Row], opts: &Opts) {
     // `builtin_diffstat()` (diff.c:4255-4273): "Omit diffstats of modified files
     // where nothing changed" — a text pair whose comparison counted no line either
     // way, both sides present with one mode, never enters the diffstat at all. That
@@ -3328,6 +3502,7 @@ mod tests {
     fn opts(fmt: Format, raw_abbrev: usize) -> Opts {
         Opts {
             fmt,
+            threshold: Ok(u64::MAX),
             ctx: 3,
             ws: super::super::diff::Whitespace::Keep,
             func_context: false,

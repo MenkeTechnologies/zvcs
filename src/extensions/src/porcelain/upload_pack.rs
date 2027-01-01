@@ -268,8 +268,9 @@ pub fn upload_pack(args: &[String]) -> Result<ExitCode> {
                 // git splits this one across the streams: the diagnostic on
                 // stderr, the usage block on stdout.
                 Err(LongError::Ambiguous(first, second)) => {
-                    eprintln!(
-                        "error: ambiguous option: {name} (could be --{first} or --{second})"
+                    crate::fatal::write_report(
+                        "error: ",
+                        &format!("ambiguous option: {name} (could be --{first} or --{second})"),
                     );
                     return Ok(super::help_error(USAGE_SHORT));
                 }
@@ -278,7 +279,7 @@ pub fn upload_pack(args: &[String]) -> Result<ExitCode> {
             // Only `--timeout` takes a value, and its negated form does not.
             if opt.index != OPT_TIMEOUT || opt.negated {
                 if inline.is_some() {
-                    eprintln!("error: option `{}' takes no value", opt.name());
+                    crate::fatal::write_report("error: ", &format!("option `{}' takes no value", opt.name()));
                     return Ok(ExitCode::from(129));
                 }
                 if opt.index == OPT_STRICT {
@@ -296,7 +297,7 @@ pub fn upload_pack(args: &[String]) -> Result<ExitCode> {
                         v.as_str()
                     }
                     None => {
-                        eprintln!("error: option `{}' requires a value", opt.name());
+                        crate::fatal::write_report("error: ", &format!("option `{}' requires a value", opt.name()));
                         return Ok(ExitCode::from(129));
                     }
                 },
@@ -372,7 +373,7 @@ pub fn upload_pack(args: &[String]) -> Result<ExitCode> {
         .find_map(|c| gix::open_opts(c, options.clone()).ok());
 
     let Some(mut repo) = repo else {
-        eprintln!("fatal: '{directory}' does not appear to be a git repository");
+        crate::fatal::write_report("fatal: ", &format!("'{directory}' does not appear to be a git repository"));
         return Ok(ExitCode::from(128));
     };
 
@@ -482,7 +483,7 @@ fn serve(repo: &gix::Repository, advertise_only: bool, stateless_rpc: bool) -> R
             if crate::sigpipe::is_broken_pipe(err.as_ref()) {
                 crate::sigpipe::exit_broken_pipe();
             }
-            eprintln!("fatal: {err}");
+            crate::fatal::write_report("fatal: ", &err.to_string());
             Ok(ExitCode::from(128))
         }
     }
@@ -588,7 +589,7 @@ fn serve_inner(repo: &gix::Repository, advertise_only: bool, stateless_rpc: bool
         // carries git's `fatal: ` prefix.
         write_pkt(&mut out, format!("ERR upload-pack: not our ref {refused}").as_bytes())?;
         out.flush()?;
-        eprintln!("fatal: git upload-pack: not our ref {refused}");
+        crate::fatal::write_report("fatal: ", &format!("git upload-pack: not our ref {refused}"));
         return Ok(ExitCode::from(128));
     }
 
@@ -1725,7 +1726,7 @@ impl V2Config {
 fn die_on_rejection(rejection: crate::default_config::Rejection) -> ExitCode {
     let fatal = rejection.into_fatal();
     if !fatal.is_empty() {
-        eprintln!("fatal: {fatal}");
+        crate::fatal::write_report("fatal: ", &fatal);
     }
     ExitCode::from(128)
 }
@@ -1812,7 +1813,7 @@ fn serve_v2(repo: &gix::Repository, stateless_rpc: bool) -> Result<ExitCode> {
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(Die(msg)) => {
-            eprintln!("fatal: {msg}");
+            crate::fatal::write_report("fatal: ", &msg);
             Ok(ExitCode::from(128))
         }
     }
@@ -1983,7 +1984,7 @@ fn ls_refs_command(
     ) {
         Ok(hidden) => hidden,
         Err(entry) => {
-            eprintln!("error: missing value for '{}'", entry.key);
+            crate::fatal::write_report("error: ", &format!("missing value for '{}'", entry.key));
             return Err(Die(entry.origin.die_linenr(&entry.key)));
         }
     };
@@ -2418,7 +2419,7 @@ impl PackPlan<'_> {
             Ok(pack) => Some(pack),
             Err(message) => {
                 crate::progress::write_stderr(format!("fatal: {message}\n").as_bytes());
-                eprintln!("error: git upload-pack: git-pack-objects died with error.");
+                crate::fatal::write_report("error: ", "git upload-pack: git-pack-objects died with error.");
                 None
             }
         }
@@ -2641,7 +2642,7 @@ fn bundle_uri_command(
             let key = format!("{prefix}{}", name.to_ascii_lowercase());
             match value {
                 Some(value) if !value.is_empty() => writer.write(&format!("{key}={value}"))?,
-                _ => eprintln!("warning: config '{key}' has no value"),
+                _ => crate::fatal::write_report("warning: ", &format!("config '{key}' has no value")),
             }
         }
     }

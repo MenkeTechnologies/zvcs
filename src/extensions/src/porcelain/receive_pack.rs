@@ -336,7 +336,7 @@ pub fn receive_pack(args: &[String]) -> Result<ExitCode> {
     if let Err(rejection) = crate::cmd_config::validate_receive_pack(&repo) {
         let fatal = rejection.into_fatal();
         if !fatal.is_empty() {
-            eprintln!("fatal: {fatal}");
+            crate::fatal::write_report("fatal: ", &fatal);
         }
         return Ok(ExitCode::from(128));
     }
@@ -345,7 +345,7 @@ pub fn receive_pack(args: &[String]) -> Result<ExitCode> {
         // `is_valid_msg_type()` reaches `parse_msg_type()`'s `die()`
         // (`fsck.c:127`), which prefixes `fatal: ` like every other one.
         Err(fatal) => {
-            eprintln!("fatal: {fatal}");
+            crate::fatal::write_report("fatal: ", &fatal);
             return Ok(ExitCode::from(128));
         }
     };
@@ -438,7 +438,7 @@ fn parse(args: &[String]) -> Result<Parsed> {
                     | "skip-connectivity-check"
             );
             if known && value.is_some() {
-                eprintln!("error: option `{name}' takes no value");
+                crate::fatal::write_report("error: ", &format!("option `{name}' takes no value"));
                 return Ok(Parsed::Exit(ExitCode::from(129)));
             }
             match name {
@@ -1010,7 +1010,7 @@ impl Config {
         // (receive-pack.c:1544-1551.) `error()`, not `rp_error()`: the line goes
         // to receive-pack's own stderr, never down the side band.
         if !deleting && !repo.has_object(cmd.new) {
-            eprintln!("error: unpack should have generated {}, but I can't find it!", cmd.new);
+            crate::fatal::write_report("error: ", &format!("unpack should have generated {}, but I can't find it!", cmd.new));
             return Some("bad pack".into());
         }
 
@@ -1047,7 +1047,7 @@ impl Config {
                     .is_ok_and(|h| h.kind() == gix::object::Kind::Commit)
             };
             if !is_commit(cmd.old) || !is_commit(cmd.new) {
-                eprintln!("error: bad sha1 objects for {name}");
+                crate::fatal::write_report("error: ", &format!("bad sha1 objects for {name}"));
                 return Some("bad ref".into());
             }
         }
@@ -1215,7 +1215,7 @@ fn receive(repo: &mut gix::Repository, config: &Config, opts: &Opts) -> Result<E
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(e) => {
-                eprintln!("fatal: {e}");
+                crate::fatal::write_report("fatal: ", &e.to_string());
                 return Ok(ExitCode::from(128));
             }
         };
@@ -1232,7 +1232,7 @@ fn receive(repo: &mut gix::Repository, config: &Config, opts: &Opts) -> Result<E
             match rest.get(..hexsz).map(|hex| gix::ObjectId::from_hex(hex.as_bytes())) {
                 Some(Ok(id)) => shallow.push(id),
                 _ => {
-                    eprintln!("fatal: protocol error: expected shallow sha, got '{rest}'");
+                    crate::fatal::write_report("fatal: ", &format!("protocol error: expected shallow sha, got '{rest}'"));
                     return Ok(ExitCode::from(128));
                 }
             }
@@ -1258,7 +1258,7 @@ fn receive(repo: &mut gix::Repository, config: &Config, opts: &Opts) -> Result<E
                 Ok(true) => break,
                 Ok(false) => continue,
                 Err(e) => {
-                    eprintln!("fatal: {e}");
+                    crate::fatal::write_report("fatal: ", &e.to_string());
                     return Ok(ExitCode::from(128));
                 }
             }
@@ -1271,13 +1271,13 @@ fn receive(repo: &mut gix::Repository, config: &Config, opts: &Opts) -> Result<E
     // the signed payload, and mixing the two forms is a protocol error.
     if !cert.is_empty() {
         if !cmds.is_empty() {
-            eprintln!("fatal: protocol error: got both push certificate and unsigned commands");
+            crate::fatal::write_report("fatal: ", "protocol error: got both push certificate and unsigned commands");
             return Ok(ExitCode::from(128));
         }
         match commands_from_cert(&cert) {
             Ok(parsed) => cmds = parsed,
             Err(e) => {
-                eprintln!("fatal: {e}");
+                crate::fatal::write_report("fatal: ", &e.to_string());
                 return Ok(ExitCode::from(128));
             }
         }
@@ -2049,7 +2049,7 @@ fn check_connected(
     let mut cmd = match crate::hosted::git_exe() {
         Ok(exe) => std::process::Command::new(exe),
         Err(_) => {
-            eprintln!("error: Could not run 'git rev-list'");
+            crate::fatal::write_report("error: ", "Could not run 'git rev-list'");
             return true;
         }
     };
@@ -2084,7 +2084,7 @@ fn check_connected(
             std::process::Stdio::inherit()
         });
     let Ok(mut child) = cmd.spawn() else {
-        eprintln!("error: Could not run 'git rev-list'");
+        crate::fatal::write_report("error: ", "Could not run 'git rev-list'");
         return true;
     };
 
@@ -2096,7 +2096,7 @@ fn check_connected(
         let text: String = tips.iter().map(|id| format!("{id}\n")).collect();
         if let Err(e) = sink.write_all(text.as_bytes()).and_then(|()| sink.flush()) {
             if !matches!(e.raw_os_error(), Some(libc::EPIPE) | Some(libc::EINVAL)) {
-                eprintln!("error: failed write to rev-list: {}", crate::external::strerror(&e));
+                crate::fatal::write_report("error: ", &format!("failed write to rev-list: {}", crate::external::strerror(&e)));
             }
             failed = true;
         }
@@ -2279,7 +2279,7 @@ impl ShallowInfo {
 
     /// `die()` with the tempfile cleanup git's exit handlers do.
     fn die(&mut self, msg: &str) -> ! {
-        eprintln!("fatal: {msg}");
+        crate::fatal::write_report("fatal: ", &msg);
         if let Some(path) = self.alt_shallow_file.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -2968,7 +2968,7 @@ impl Transaction {
                 pack_lockfiles: Vec::new(),
             }),
             Err(_) => {
-                eprintln!("error: unable to create temporary object directory");
+                crate::fatal::write_report("error: ", "unable to create temporary object directory");
                 None
             }
         }
@@ -2996,7 +2996,7 @@ impl Transaction {
             shared == 0 || super::init::adjust_shared_perm_recursive(path, shared).is_ok()
         };
         if !quarantine.migrate(&adjust) {
-            eprintln!("error: unable to migrate temporary objects");
+            crate::fatal::write_report("error: ", "unable to migrate temporary objects");
             return false;
         }
         true

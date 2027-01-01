@@ -604,8 +604,10 @@ pub(super) fn write_ondisk_index(
     // A scratch index at `path` rather than `.git/index`, but git writes those
     // through the same `write_locked_index()` -> `do_write_index()` pair, which
     // reads `skip_hash` off the repository regardless of where the file lands
-    // (read-cache.c:2830-2831). The index is an `unpack_trees()` result, so it is
-    // `updated_workdir` (unpack-trees.c:2096) for the `post-index-change` hook.
+    // (read-cache.c:2830-2831). The index is an `unpack_trees()` result, so it carries a
+    // cache-tree (unpack-trees.c:2088-2092) and is `updated_workdir` (:2096) for the
+    // `post-index-change` hook.
+    super::write_tree::rebuild_cache_tree(repo, &mut index);
     crate::index_racy::mark_updated_workdir();
     crate::index_racy::write(repo, &mut index)?;
     Ok(())

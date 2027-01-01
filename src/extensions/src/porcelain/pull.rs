@@ -1138,30 +1138,19 @@ pub fn pull(args: &[String]) -> Result<ExitCode> {
     // The child is a new process with its own `remote_state`, so it reads the remote
     // configuration again, diagnostics and all.
     crate::cmd_config::forget_remote_config_read();
-    let fetch_result = crate::cmd_config::validate_fetch(&repo)
-        .map_err(|rejection| rejection.into_error())
-        .and_then(|()| super::fetch(&fetch_args));
+    let fetch_result = crate::hooks::as_exiting_child(|| {
+        crate::cmd_config::validate_fetch(&repo).map_err(|rejection| rejection.into_error())?;
+        super::fetch(&fetch_args)
+    });
     let fetch_code = match fetch_result {
         Ok(code) => code,
         // git spawns the fetch as a child, so a `die()` inside it prints there and
         // `run_fetch()` sees nothing but a non-zero status — which `cmd_pull`
         // flattens to 1 like every other fetch failure. This port calls the fetch
-        // in-process, so its `fatal:` has to be rendered here; letting the error
-        // travel on would end the *pull* at 128, which is the status git reserves
-        // for a `die()` of its own.
+        // in-process, so [`crate::hooks::as_exiting_child`] renders its `fatal:`; letting
+        // the error travel on would end the *pull* at 128, which is the status git
+        // reserves for a `die()` of its own.
         Err(e) => {
-            if let Some(fatal) = e.downcast_ref::<crate::fatal::Fatal>() {
-                eprintln!("fatal: {fatal}");
-                return Ok(ExitCode::FAILURE);
-            }
-            if e.downcast_ref::<crate::fatal::Silent>().is_some() {
-                return Ok(ExitCode::FAILURE);
-            }
-            // A lock the child could not take is its `die()` as well.
-            if let Some(msg) = crate::fatal::lock_held_fatal(&e) {
-                eprintln!("fatal: {msg}");
-                return Ok(ExitCode::FAILURE);
-            }
             // A closed pipe that kills the child (`check_pipe()`, run-command.c:1150-1161) is one
             // more non-zero status for `run_fetch()`.
             if crate::sigpipe::is_broken_pipe(e.as_ref()) {

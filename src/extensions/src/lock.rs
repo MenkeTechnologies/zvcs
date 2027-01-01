@@ -641,6 +641,80 @@ pub fn wait_for_foreign_index_lock(git_dir: &Path) -> bool {
     !lock.exists()
 }
 
+thread_local! {
+    /// Set by [`mark_state_changed`].
+    static STATE_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that the running command has changed the repository in a way that makes running
+/// it again a different operation: a rebase that wrote its state directory or moved
+/// `HEAD`, an `am` with a session, a pick that already landed. From here on a lock it
+/// cannot take is reported where git reports it instead of queueing the command for a
+/// second run.
+pub fn mark_state_changed() {
+    STATE_CHANGED.with(|s| s.set(true));
+}
+
+/// Forget [`mark_state_changed`] as the next command starts.
+pub fn reset_state_changed() {
+    STATE_CHANGED.with(|s| s.set(false));
+}
+
+/// Whether [`mark_state_changed`] was called by the running command.
+pub fn state_changed() -> bool {
+    STATE_CHANGED.with(std::cell::Cell::get)
+}
+
+/// `repo_hold_locked_index(r, &lock, LOCK_REPORT_ON_ERROR)` for a caller whose index writer
+/// takes the lock only once the worktree is already updated: wait for a foreign holder as
+/// every writer does, then report one that is still there. `true` when the lock is held.
+pub fn report_held_index_lock(repo: &gix::Repository) -> bool {
+    if wait_for_foreign_index_lock(repo.git_dir()) {
+        return false;
+    }
+    eprintln!(
+        "error: {}",
+        gix::lock::pid::unable_to_lock_message(
+            &repo.index_path(),
+            &std::io::Error::from_raw_os_error(libc::EEXIST)
+        )
+    );
+    true
+}
+
+/// [`report_held_index_lock`] for a pick, asked before it touches the worktree. A command
+/// that has changed nothing yet fails with the contention itself, which the dispatcher
+/// queues as it does for every other writer.
+pub fn index_lock_refuses_pick(repo: &gix::Repository) -> anyhow::Result<bool> {
+    if state_changed() {
+        return Ok(report_held_index_lock(repo));
+    }
+    ensure_index_unlocked(repo).map(|()| false)
+}
+
+/// Fail with the contention a writer of the index would meet, before anything is changed: wait
+/// for a foreign holder as every writer does, and give the holder that stays as the error.
+pub fn ensure_index_unlocked(repo: &gix::Repository) -> anyhow::Result<()> {
+    if wait_for_foreign_index_lock(repo.git_dir()) {
+        return Ok(());
+    }
+    let resource_path = repo.index_path();
+    Err(gix::lock::acquire::Error::PermanentlyLocked {
+        holder: gix::lock::pid::holder_clause(&resource_path),
+        resource_path,
+        mode: gix::lock::acquire::Fail::Immediately,
+        attempts: 1,
+    }
+    .into())
+}
+
+/// Whether somebody holds the index lock right now.
+pub fn index_lock_exists(repo: &gix::Repository) -> bool {
+    let mut lock = repo.index_path().into_os_string();
+    lock.push(".lock");
+    std::path::Path::new(&lock).exists()
+}
+
 /// Whether `err`'s chain contains a gitoxide lockfile-acquisition failure — the
 /// `.git/index.lock` (or ref/config lock) a foreign writer is holding.
 ///

@@ -1046,7 +1046,8 @@ pub(super) fn read_and_refresh_cache(
     // data it renewed. A racily clean entry it verified is marked `CE_UPTODATE` in core only
     // (read-cache.c:1406-1420), and unlike `update-index` (builtin/update-index.c:740-750) the
     // sequencer does not rewrite an index over a racy timestamp.
-    let changed = index.entries().len() != before.len()
+    let changed = crate::index_racy::split_index_tweaked(repo, index)
+        || index.entries().len() != before.len()
         || index.entries().iter().zip(&before).any(|(e, stat)| e.stat != *stat);
     if changed || cache_changed {
         crate::index_racy::write(repo, index)?;
@@ -1355,6 +1356,13 @@ fn pick_one(
         None => ObjectId::empty_tree(hash),
     };
 
+    // `do_recursive_merge()` and `checkout_fast_forward()` take the index lock before they
+    // touch anything (sequencer.c:760, merge.c:65), and their -1 is
+    // `PICK_RESULT_ERROR`.
+    if crate::lock::index_lock_refuses_pick(repo)? {
+        return Ok(PickOutcome::Stopped(sequencer_failed_tail()));
+    }
+
     // `--ff`: HEAD is exactly the picked commit's parent, so replaying the
     // change is a fast-forward. git prints nothing in this case.
     // `(parent && oideq(&parent->object.oid, &head)) || (!parent && unborn)`
@@ -1557,13 +1565,6 @@ fn pick_one(
                 return Ok(PickOutcome::Stopped(sequencer_failed_tail()));
             }
 
-            // `merge_switch_to_result()` (merge-ort.c) records the merged tree
-            // as `AUTO_MERGE` for every result it checks out. Only this
-            // in-process arm goes through merge-ort: a `merge-<strategy>` child
-            // never writes the file, which is what makes `--strategy=resolve`
-            // leave none.
-            crate::merge_apply::write_auto_merge(repo, tree_id)?;
-
             for conflict in &merge.conflicts {
                 if conflict.is_unresolved(unresolved) {
                     conflicted.push(crate::merge_msg::conflict_location(conflict));
@@ -1618,6 +1619,11 @@ fn pick_one(
                 }
                 super::write_tree::prepare_offset_table(repo, &mut new_index);
             }
+            // `merge_switch_to_result()` records the merged tree as `AUTO_MERGE` for every
+            // result, after the checkout and before the messages (merge-ort.c:4934-4974). Only
+            // this in-process arm goes through merge-ort: a `merge-<strategy>` child never
+            // writes the file, which is what makes `--strategy=resolve` leave none.
+            crate::merge_apply::write_auto_merge(repo, tree_id)?;
 
             // git's merge-ort emits messages grouped per path: an
             // `Auto-merging` line for every attempted blob merge, then a
@@ -1752,28 +1758,6 @@ fn pick_one(
         let git_dir = repo.git_dir();
         // `AUTO_MERGE` — the merge result with its conflict markers — was
         // already recorded by `merge_switch_to_result()` above.
-        //
-        // `CHERRY_PICK_HEAD` is not written under `--no-commit`
-        // (`sequencer.c:2474-2479`):
-        //
-        // ```c
-        // if ((command == TODO_PICK || command == TODO_REWORD ||
-        //      command == TODO_EDIT) && !opts->no_commit &&
-        //     (res == 0 || res == 1) &&
-        //     refs_update_ref(…, "CHERRY_PICK_HEAD", &commit->object.oid, …))
-        //         res = -1;
-        // ```
-        //
-        // The comment above it says why: the ref exists "for the subsequent
-        // invocation of commit to use", and `--no-commit` is the spelling that
-        // says no commit follows. The strategy arm above already gates on it;
-        // this one did not, which left a `git cherry-pick -n` that conflicted
-        // claiming a pick was in progress — `git status` reports it, and
-        // `git cherry-pick --abort` then has state stock never wrote.
-        if !opts.no_commit {
-            crate::sequencer::write_state_oid(repo, "CHERRY_PICK_HEAD", pick_id, "")?;
-        }
-
         // git's `append_conflicts_hint()` (sequencer.c:721-744): a blank line,
         // then one commented line per path the **index** still holds at a
         // non-zero stage — not per printed conflict. The two lists differ
@@ -1799,6 +1783,28 @@ fn pick_one(
             cleanup.map_or_else(|| crate::merge_apply::config_cleanup_is_scissors(&repo), |c| c == Cleanup::Scissors),
         );
         std::fs::write(git_dir.join("MERGE_MSG"), &merge_msg[..])?;
+        // After `MERGE_MSG` (sequencer.c:2450-2451, :2487-2492).
+        //
+        // `CHERRY_PICK_HEAD` is not written under `--no-commit`
+        // (`sequencer.c:2474-2479`):
+        //
+        // ```c
+        // if ((command == TODO_PICK || command == TODO_REWORD ||
+        //      command == TODO_EDIT) && !opts->no_commit &&
+        //     (res == 0 || res == 1) &&
+        //     refs_update_ref(…, "CHERRY_PICK_HEAD", &commit->object.oid, …))
+        //         res = -1;
+        // ```
+        //
+        // The comment above it says why: the ref exists "for the subsequent
+        // invocation of commit to use", and `--no-commit` is the spelling that
+        // says no commit follows. The strategy arm above already gates on it;
+        // this one did not, which left a `git cherry-pick -n` that conflicted
+        // claiming a pick was in progress — `git status` reports it, and
+        // `git cherry-pick --abort` then has state stock never wrote.
+        if !opts.no_commit {
+            crate::sequencer::write_state_oid(repo, "CHERRY_PICK_HEAD", pick_id, "")?;
+        }
 
         eprintln!("error: could not apply {pick_short}... {pick_subject}");
         // `print_advice(r, res == 1, opts)`: the in-tree merge reporting
@@ -2042,8 +2048,8 @@ fn pick_one(
     // rather than to one pick.
     {
         let git_dir = repo.git_dir();
-        let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
         let _ = crate::refstore::state_ref_delete(&repo, "CHERRY_PICK_HEAD", "");
+        let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
     }
 
     // --- summary, matching git's `print_commit_summary` ----------------
@@ -2199,7 +2205,7 @@ fn reset_merge(to: Option<ObjectId>) -> Result<ExitCode> {
     if let Some(oid) = to {
         args.push(oid.to_string());
     }
-    super::reset(&args)
+    crate::hooks::as_exiting_child(|| super::reset(&args))
 }
 
 /// `sequencer_continue()`: finish the pick that stopped, then replay whatever
@@ -2368,7 +2374,10 @@ fn sequencer_rollback(repo: &gix::Repository) -> Result<ExitCode> {
     };
 
     if crate::sequencer::rollback_is_safe(repo)? {
-        reset_merge(Some(oid))?;
+        // `if (reset_merge(&oid)) goto fail;` (sequencer.c:3618): the sequence stays.
+        if reset_merge(Some(oid))? != ExitCode::SUCCESS {
+            return Ok(sequencer_failed_tail());
+        }
     } else {
         // `warning()`, not an error: git declines the rewind and still succeeds.
         eprintln!("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!");
@@ -2442,6 +2451,29 @@ fn tree_from_index(repo: &gix::Repository, index: &gix::index::File) -> Result<O
         editor.upsert(path.split(|&b| b == b'/').map(|c| c.as_bstr()), mode.kind(), entry.id)?;
     }
     Ok(editor.write(|tree| repo.write_object(tree).map(|id| id.detach()))?)
+}
+
+/// What the `git commit -F MERGE_MSG` child of a pick or revert that came out empty does ahead of
+/// its identity lookups. `git_commit_config()` refuses a value none of the parent's own callbacks
+/// reads, `diff.relative` or `status.short` (builtin/commit.c:1808). `get_cleanup_mode()` refuses a `commit.cleanup` it does not know, which is
+/// read only when `run_git_commit()` passed no `--cleanup=verbatim` (`clean`; sequencer.c:1171-1174,
+/// :685-701). `prepare_index()` then brings a stale cache tree up to date and writes
+/// the index (builtin/commit.c:482-491): a `merge-<strategy>` child leaves none. `Some` is the
+/// death's exit status.
+pub(super) fn empty_commit_child_start(repo: &gix::Repository, clean: bool) -> Result<Option<ExitCode>> {
+    if let Some(code) = super::replay_commit::commit_child_config(repo) {
+        return Ok(Some(code));
+    }
+    if let Some(mode) = repo.config_snapshot().string("commit.cleanup").filter(|_| clean) {
+        if !matches!(&mode[..], b"default" | b"verbatim" | b"whitespace" | b"strip" | b"scissors") {
+            return Ok(Some(fatal(&format!("Invalid cleanup mode {mode}"))));
+        }
+    }
+    let mut index = crate::index_open::or_empty(repo)?;
+    if super::write_tree::write_cache_tree_only(repo, &mut index) {
+        crate::index_racy::write(repo, &mut index)?;
+    }
+    Ok(None)
 }
 
 /// The identity lookups of a `git commit` child that concludes a pick from
@@ -2530,18 +2562,7 @@ pub(super) fn continue_single_pick(
     super::replay_commit::enter_toplevel(repo);
     // A child that cannot lock `HEAD` dies with `die("%s", err.buf)`
     // (builtin/commit.c:1945-1948), and `run_command()` hands back its 128.
-    // The child's own hook advice and hook config cache ([`crate::hooks::as_child_process`]).
-    let code = match crate::hooks::as_child_process(|| super::commit::commit(&args)) {
-        Err(e) => match crate::fatal::lock_held_fatal(&e) {
-            Some(message) => {
-                eprintln!("fatal: {message}");
-                ExitCode::from(crate::fatal::EXIT_FATAL)
-            }
-            // Any other `die()` in the child is its own `fatal:` and 128.
-            None => return Err(e),
-        },
-        Ok(code) => code,
-    };
+    let code = super::replay_commit::commit_child(&args)?;
     Ok(if code == ExitCode::SUCCESS { Ok(()) } else { Err(code) })
 }
 
@@ -2564,6 +2585,9 @@ fn stop_empty(
 ) -> Result<ExitCode> {
     let git_dir = repo.git_dir();
     std::fs::write(git_dir.join("MERGE_MSG"), &message[..])?;
+    if empty_commit_child_start(repo, clean)?.is_some() {
+        return Ok(ExitCode::from(1));
+    }
     // The refusal below is the `git commit` child's, which looks the identity up
     // first. Its death is a 128 that `do_pick_commit()` folds to `res = !!res`
     // (sequencer.c:2566-2571), so the command exits 1.

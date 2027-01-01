@@ -2131,6 +2131,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<ExitCode> {
     });
     let is_lock_verb = LOCK_VERBS.contains(&sub) && !is_help && !is_interactive_patch;
     let queued_rerun = std::env::var_os("ZVCS_QUEUED").is_some();
+    crate::lock::reset_state_changed();
     let _queue_guard = if is_lock_verb && !queued_rerun {
         match crate::setup::discover() {
             Ok(repo) => match crate::lock::RepoLock::try_acquire(repo.git_dir()) {
@@ -2535,8 +2536,16 @@ pub fn run(sub: &str, args: &[String]) -> Result<ExitCode> {
     // `ZVCS_QUEUED` marks a job's own re-run: it must NOT re-queue itself, or a
     // permanently stuck lock would spawn jobs forever. There the error stands and
     // the ledger records the failure.
+    //
+    // Nor does a command that already changed the repository: its re-run would start
+    // from the half-finished state (`crate::lock::mark_state_changed`).
+    let may_queue = is_lock_verb && !queued_rerun && !crate::lock::state_changed();
     match result {
-        Err(err) if is_lock_verb && !queued_rerun && crate::lock::is_lock_contention(&err) => {
+        // A child another git process is waiting on never becomes a job: the parent would
+        // read the job's 0 as the child's answer. It fails as git's child does.
+        Err(err)
+            if may_queue && crate::lock::is_lock_contention(&err) && !queueing_would_swallow_work() =>
+        {
             eprintln!("zvcs: {sub}: index is locked by another writer — queueing");
             superset::queue::queue_verb(sub, args)
         }
@@ -2544,7 +2553,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<ExitCode> {
         // one lost the compare-and-swap on the ref's expected value. Re-running
         // after the winner lands is what fixes it, so it queues like a lock
         // conflict rather than dropping the command.
-        Err(err) if is_lock_verb && !queued_rerun && crate::lock::is_ref_race(&err) => {
+        Err(err) if may_queue && crate::lock::is_ref_race(&err) && !queueing_would_swallow_work() => {
             eprintln!("zvcs: {sub}: ref moved under another writer — queueing");
             superset::queue::queue_verb(sub, args)
         }

@@ -545,12 +545,20 @@ fn with_transaction_hook(
     if !run_transaction_hook(store, "preparing", lines) {
         transaction_hook_refused(store, "preparing", &[lines]);
     }
+    // The lazy configuration reads of `files_transaction_prepare()` and
+    // `files_transaction_finish()`, each of which dies on a value it cannot parse: the
+    // loose ref lock's `core.filesRefLockTimeout` (refs/files-backend.c:731), the
+    // `packed-refs` lock's `core.packedRefsTimeout` a deletion takes (:3085,
+    // refs/packed-backend.c:1242-1247), and the write options (:3327).
+    crate::setup::files_ref_lock_first_use();
     if let Some(packed) = packed {
+        crate::setup::packed_refs_lock_first_use();
         run_transaction_hook(store, "aborted", packed);
     }
     if !run_transaction_hook(store, "prepared", lines) {
         transaction_hook_refused(store, "prepared", &[lines]);
     }
+    crate::setup::ref_store_write_options();
     write()?;
     run_transaction_hook(store, "committed", lines);
     Ok(())

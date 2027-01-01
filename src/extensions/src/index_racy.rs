@@ -755,6 +755,13 @@ fn shared_index_expire_date(repo: &gix::Repository, bad_expiry: &mut Option<Opti
     Ok(crate::date::approxidate(&expire))
 }
 
+/// Whether `tweak_split_index()` left `cache_changed` set on reading `index`
+/// (read-cache.c:1946-1960): `core.splitIndex` asks for a split the file does not have, or
+/// forbids the one it has. A `SKIP_IF_UNCHANGED` write then writes.
+pub fn split_index_tweaked(repo: &gix::Repository, index: &gix::index::File) -> bool {
+    index.split_index_ordered() || (index.had_link() && crate::config::split_index(repo) == Some(false))
+}
+
 /// The `core.splitIndex=false` half of `tweak_split_index()` (read-cache.c:1946-1960), which git
 /// runs on every index it reads: `remove_split_index()` drops the shared half and sets
 /// `SOMETHING_CHANGED`, so the write is a whole index. The `true` half is the read's

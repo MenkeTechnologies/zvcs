@@ -385,7 +385,7 @@ fn object_store_first_use() {
     if let Some(Some(message)) = REPO_SETTINGS_REFUSAL.get() {
         crate::trace2::error(message);
         eprintln!("fatal: {message}");
-        std::process::exit(i32::from(crate::fatal::EXIT_FATAL));
+        crate::hosted::exit(i32::from(crate::fatal::EXIT_FATAL));
     }
 }
 
@@ -395,21 +395,23 @@ static FILES_REF_LOCK_TIMEOUT_REFUSAL: std::sync::OnceLock<Option<String>> = std
 
 /// The ref store's loose-ref lock hook: `die()` with the recorded refusal. Locks already taken
 /// by the transaction are released first, as `die()`'s tempfile `atexit` handler does.
-fn files_ref_lock_first_use() {
+pub(crate) fn files_ref_lock_first_use() {
     if let Some(Some(message)) = FILES_REF_LOCK_TIMEOUT_REFUSAL.get() {
         gix::tempfile::registry::cleanup_tempfiles();
         crate::trace2::error(message);
         eprintln!("fatal: {message}");
-        std::process::exit(i32::from(crate::fatal::EXIT_FATAL));
+        crate::hosted::exit(i32::from(crate::fatal::EXIT_FATAL));
     }
 }
 
-/// The ref store's packed-refs lock hook: `die()` with the recorded refusal.
-fn packed_refs_lock_first_use() {
+/// The ref store's packed-refs lock hook: `die()` with the recorded refusal, the loose ref
+/// locks the transaction already holds released first.
+pub(crate) fn packed_refs_lock_first_use() {
     if let Some(Some(message)) = PACKED_REFS_TIMEOUT_REFUSAL.get() {
+        gix::tempfile::registry::cleanup_tempfiles();
         crate::trace2::error(message);
         eprintln!("fatal: {message}");
-        std::process::exit(i32::from(crate::fatal::EXIT_FATAL));
+        crate::hosted::exit(i32::from(crate::fatal::EXIT_FATAL));
     }
 }
 
@@ -417,20 +419,14 @@ fn packed_refs_lock_first_use() {
 ///
 /// The hook runs inside the transaction with every ref lock held, as
 /// `files_transaction_finish()` does. git's `die()` releases them through the
-/// tempfile `atexit` handler; `std::process::exit` runs no destructors, so the
+/// tempfile `atexit` handler; exiting the process runs no destructors, so the
 /// registered lock files are removed here before it.
-/// [`ref_store_write_options`] for a caller that finishes a ref deletion without a gix
-/// transaction to run the hook.
-pub fn ref_store_write_options_gate() {
-    ref_store_write_options();
-}
-
-fn ref_store_write_options() {
+pub(crate) fn ref_store_write_options() {
     if let Some(Some(message)) = WRITE_OPTIONS_REFUSAL.get() {
         gix::tempfile::registry::cleanup_tempfiles();
         crate::trace2::error(message);
         eprintln!("fatal: {message}");
-        std::process::exit(i32::from(crate::fatal::EXIT_FATAL));
+        crate::hosted::exit(i32::from(crate::fatal::EXIT_FATAL));
     }
 }
 
@@ -444,7 +440,7 @@ fn reftable_write_options_die(message: &str) -> ! {
     gix::tempfile::registry::cleanup_tempfiles();
     crate::trace2::error(message);
     eprintln!("fatal: {message}");
-    std::process::exit(i32::from(crate::fatal::EXIT_FATAL))
+    crate::hosted::exit(i32::from(crate::fatal::EXIT_FATAL))
 }
 
 /// `gix::discover(".")` unless the repository was refused. Its upward search reads a

@@ -670,6 +670,13 @@ fn is_ancestor(repo: &gix::Repository, ancestor: ObjectId, tip: ObjectId) -> Res
 /// both refused while an operation is in progress, and unmerged index entries
 /// refuse the commit with git's `U<TAB><path>` report and exit 128.
 pub fn commit(args: &[String]) -> Result<ExitCode> {
+    // A `die()` inside the ref store exits with the index already staged for `-a` and `-i`;
+    // unwinding to here first lets the guards put it back, as `rollback_index_files()` does
+    // from git's `atexit` handler.
+    crate::hosted::catch_exit(|| commit_guarded(args)).unwrap_or_else(|code| crate::hosted::exit(code))
+}
+
+fn commit_guarded(args: &[String]) -> Result<ExitCode> {
     // --- argument parsing ------------------------------------------------
     let mut messages: Vec<String> = Vec::new();
     let mut allow_empty = false;
@@ -1504,6 +1511,11 @@ pub fn commit(args: &[String]) -> Result<ExitCode> {
         // `read_index_from(get_lock_file_path(&index_lock))`: the selection becomes
         // the index the tree is built from below.
         guard.adopt()?;
+        // `cache_tree_update(…, WRITE_TREE_SILENT)`, then the prepared index is written once
+        // more (builtin/commit.c:423-431).
+        let mut selected = crate::index_open::or_empty(&repo)?;
+        super::write_tree::write_cache_tree_only(&repo, &mut selected);
+        crate::index_racy::write(&repo, &mut selected)?;
         interactive_stage = Some(guard);
         // The selector is done and its `apply` children have exited, so the lane
         // is safe to hold again for the tree build, the commit and the ref update.
@@ -3697,12 +3709,16 @@ impl InteractiveStage {
             if exists {
                 std::fs::copy(&guard.index, &scratch)?;
             }
+            // `refresh_cache_or_die(refresh_flags); write_locked_index(…, &index_lock, 0)`
+            // (builtin/commit.c:400-403).
+            super::add_patch::refresh_and_write_gently(repo, Some(&scratch))?;
             guard.scratch = Some(scratch);
         } else if exists {
             let original = guard.index.with_file_name(ORIGINAL_INDEX);
             let _ = std::fs::remove_file(&original);
             std::fs::copy(&guard.index, &original)?;
             guard.original = Some(original);
+            super::add_patch::refresh_and_write_gently(repo, None)?;
         }
         Ok(guard)
     }
@@ -3727,9 +3743,6 @@ impl InteractiveStage {
             std::fs::rename(&self.index, &original)?;
             self.original = Some(original);
         }
-        // The selector only writes the scratch index when something was staged,
-        // so a run that selected nothing in a repository that had no index leaves
-        // none behind — which is what git's empty prepared index amounts to.
         if scratch.exists() {
             std::fs::rename(&scratch, &self.index)?;
         }

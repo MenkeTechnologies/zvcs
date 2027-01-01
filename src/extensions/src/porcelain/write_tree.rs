@@ -508,10 +508,12 @@ fn cache_tree_find<'a>(index: &'a gix::index::File, mut path: &[u8]) -> Option<&
 /// This is `prepare_index()`'s ending for the branches whose prepared index lives in a lock
 /// file git never commits — `commit --dry-run -a`, `-i`, or with a pathspec. The trees are
 /// real (a later `commit` finds them already present); the staging is not.
-pub(super) fn write_cache_tree_only(repo: &gix::Repository, index: &mut gix::index::File) {
+///
+/// Answers whether there was anything to bring up to date.
+pub(super) fn write_cache_tree_only(repo: &gix::Repository, index: &mut gix::index::File) -> bool {
     let odb = RepoOdb { repo };
     if index.cache_tree_fully_valid(&odb) {
-        return;
+        return false;
     }
     let _ = index.cache_tree_update(
         &odb,
@@ -520,6 +522,7 @@ pub(super) fn write_cache_tree_only(repo: &gix::Repository, index: &mut gix::ind
             repair: false,
         },
     );
+    true
 }
 
 pub(super) fn update_cache_tree_if_stale(repo: &gix::Repository, index: &mut gix::index::File) -> Result<()> {

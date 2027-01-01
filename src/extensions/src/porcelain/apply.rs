@@ -640,6 +640,18 @@ fn linked_index_file() -> Option<std::path::PathBuf> {
 /// did not apply (builtin/am.c:1909), so the child has to say which one happened.
 pub(crate) const LINKED_DIE_STATUS: u8 = 3;
 
+/// The exit status a failed `init_apply_state()` reports under [`LINKED_ENV`].
+pub(crate) const LINKED_INIT_STATUS: u8 = 4;
+
+/// `init_apply_state()` returned -1 (apply.c:139-144): `cmd_apply()` exits 128
+/// (builtin/apply.c:36-37), `git am`'s `run_apply()` treats it as a bug in the caller.
+fn init_failed() -> ExitCode {
+    match std::env::var_os(LINKED_ENV) {
+        Some(_) => ExitCode::from(LINKED_INIT_STATUS),
+        None => ExitCode::from(128),
+    }
+}
+
 /// git's `die()`: `fatal: <msg>` and exit 128, or [`LINKED_DIE_STATUS`] when the
 /// caller is `git am`, which then dies itself.
 fn die(msg: &str) -> ExitCode {
@@ -1003,7 +1015,7 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
                 }
                 WsAction::Invalid => {
                     eprintln!("error: unrecognized whitespace option '{v}'");
-                    return Ok(ExitCode::from(128));
+                    return Ok(init_failed());
                 }
             }
         }
@@ -1015,7 +1027,7 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
                 "change" => o.ignore_ws = true,
                 _ => {
                     eprintln!("error: unrecognized whitespace ignore option '{v}'");
-                    return Ok(ExitCode::from(128));
+                    return Ok(init_failed());
                 }
             }
         }
@@ -1252,6 +1264,16 @@ pub fn apply(args: &[String]) -> Result<ExitCode> {
         if (check_index || update_index) && idx_repo.is_none() {
             let repo = crate::setup::discover()?;
             _idx_lock = Some(crate::lock::RepoLock::acquire(repo.git_dir()));
+            // `repo_hold_locked_index(…, LOCK_DIE_ON_ERROR)` (apply.c:4958-4968) comes before the
+            // index is read and the worktree written.
+            if update_index && linked_index_file().is_none() {
+                if let Err(e) = crate::lock::ensure_index_unlocked(&repo) {
+                    return match crate::fatal::lock_held_fatal(&e) {
+                        Some(message) if std::env::var_os(LINKED_ENV).is_some() => Ok(die(&message)),
+                        _ => Err(e),
+                    };
+                }
+            }
             idx_index = Some(match linked_index_file() {
                 // `git am`'s scratch index (`state->index_file`), which may not exist yet.
                 Some(path) if path.exists() => gix::index::File::at_with_git_dir(

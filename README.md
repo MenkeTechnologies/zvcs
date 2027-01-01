@@ -636,7 +636,10 @@ writers each committed cleanly and the loser's compare-and-swap on
 routed to the queue too (`ref moved under another writer — queueing`), since a
 re-run once the winner has landed is exactly what resolves it. A job's own re-run
 never re-queues itself, so a conflict that keeps losing reports the failure
-instead of spawning jobs forever.
+instead of spawning jobs forever. Nor is a command queued once it has changed the
+repository, or when another git process runs it as a child: a second run would start
+from the half-finished state, and a parent would take the job's 0 for the child's
+answer. Such a command reports the lock the way git does.
 
 Wire protocol — line-based over the unix socket:
 

@@ -1938,6 +1938,12 @@ fn stash_patch(repo: &gix::Repository, opts: &PushOpts) -> Result<(ObjectId, Vec
             None => std::env::remove_var("GIT_INDEX_FILE"),
         }
         let _ = selected?;
+        // `write_index_as_tree()` (cache-tree.c) writes the index back when the selection left its
+        // cache-tree stale; only the `post-index-change` hook can tell.
+        let mut index = gix::index::File::at(&index_file, repo.object_hash(), false, Default::default())?;
+        if super::write_tree::write_cache_tree_only(repo, &mut index) {
+            crate::index_racy::write(repo, &mut index)?;
+        }
         let w_tree = super::history::tree_of_index_file(repo, &index_file)
             .ok_or_else(|| anyhow!("Cannot save the current worktree state"))?;
         let args: Vec<String> = ["diff-tree", "-p", "-U1", "HEAD", "--no-color"]

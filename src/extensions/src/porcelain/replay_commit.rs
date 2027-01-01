@@ -123,35 +123,29 @@ pub(crate) fn run_git_commit(
         enter_toplevel(&repo);
     }
     std::env::set_var("GIT_REFLOG_ACTION", reflog_action(action));
-    // A real child that cannot lock `HEAD` dies with `die("%s", err.buf)`
-    // (builtin/commit.c:1945-1948) and exits 128, which `run_command()` hands the
-    // sequencer as a status. In process the same failure is an error the
-    // dispatcher would read as lock contention and re-run the whole pick for, so
-    // it is ended here the way the child would end it.
-    // The child's own hook advice and hook config cache ([`crate::hooks::as_child_process`]).
-    match crate::hooks::as_child_process(|| super::commit::commit(&args)) {
-        Err(e) => match crate::fatal::lock_held_fatal(&e) {
-            Some(message) => {
-                eprintln!("fatal: {message}");
-                Ok(ExitCode::from(crate::fatal::EXIT_FATAL))
-            }
-            // Any other `die()` in the child (`commit_tree_extended()`'s `failed to
-            // write commit object` on a signature gpg refused, builtin/commit.c:1942)
-            // is likewise its own `fatal:` and 128 for `run_command()` to return, which
-            // `do_pick_commit()` folds to 1 (sequencer.c:2570) rather than dying.
-            None => match e.downcast_ref::<crate::fatal::Fatal>() {
-                Some(f) => {
-                    crate::fatal::write_report("fatal: ", &f.0);
-                    Ok(ExitCode::from(crate::fatal::EXIT_FATAL))
-                }
-                None => match e.downcast_ref::<crate::fatal::Silent>() {
-                    Some(s) => Ok(ExitCode::from(s.0)),
-                    None => Err(e),
-                },
-            },
-        },
-        done => done,
+    // A `die()` in the child, such as the lock on `HEAD` it cannot take (builtin/commit.c:1945-1948)
+    // or a signature gpg refused (:1942), is a 128 for `run_command()` to return, which
+    // `do_pick_commit()` folds to 1 (sequencer.c:2570) rather than dying.
+    commit_child(&args)
+}
+
+/// Run `git commit <args>` as the child process the sequencer makes of it: the configuration is
+/// read again, by `git_commit_config()` (builtin/commit.c:1808), and a `die()` ends the child only.
+pub(crate) fn commit_child(args: &[String]) -> Result<ExitCode> {
+    crate::hooks::as_exiting_child(|| match commit_child_config(&crate::setup::discover()?) {
+        Some(code) => Ok(code),
+        None => super::commit::commit(args),
+    })
+}
+
+/// The configuration read of a `git commit` child, which the dispatcher makes only for a
+/// `git commit` of its own. `Some` is the exit status of a refusal, already reported.
+pub(crate) fn commit_child_config(repo: &gix::Repository) -> Option<ExitCode> {
+    let message = crate::status_config::validate_commit(repo).err()?.into_fatal();
+    if !message.is_empty() {
+        eprintln!("fatal: {message}");
     }
+    Some(ExitCode::from(crate::fatal::EXIT_FATAL))
 }
 
 /// The directory a `git commit` child of a sequencer verb starts in.

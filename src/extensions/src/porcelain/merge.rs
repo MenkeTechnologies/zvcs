@@ -1661,17 +1661,7 @@ fn quit() -> Result<ExitCode> {
     let repo = crate::setup::discover()?;
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
     // `remove_merge_branch_state()` unlinks the state files and then `refs_delete_ref()`s
-    // `AUTO_MERGE`, whether or not it exists: a files-backend transaction takes the
-    // `packed-refs` lock in prepare (`core.packedRefsTimeout`) and reads its write options in
-    // finish (`core.logAllRefUpdates`), and a value either refuses is the `fatal:` — after the
-    // unlinks, which stay done.
-    if !crate::refstore::is_reftable(&repo) {
-        for name in MERGE_STATE_FILES {
-            let _ = std::fs::remove_file(repo.git_dir().join(name));
-        }
-        crate::sequencer::packed_refs_lock_timeout(&repo)?;
-        crate::setup::ref_store_write_options_gate();
-    }
+    // `AUTO_MERGE`, whether or not it exists.
     remove_merge_state(&repo);
     // `remove_merge_branch_state()` (builtin/merge.c:1452) ends in
     // `save_autostash_ref(r, "MERGE_AUTOSTASH")` (branch.c:837).
@@ -1718,6 +1708,9 @@ fn abort() -> Result<ExitCode> {
     crate::cmd_config::validate_reset(&repo).map_err(|r| r.into_error())?;
 
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
+    // `cmd_reset()` takes the index lock before anything else (builtin/reset.c:491-492). Here
+    // that is also before `MERGE_AUTOSTASH` goes, which a queued second run still needs.
+    crate::lock::ensure_index_unlocked(&repo)?;
 
     // ```c
     // if (!refs_read_ref(get_main_ref_store(the_repository), "MERGE_AUTOSTASH", &stash_oid))
@@ -2640,8 +2633,10 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
         }
         run_post_merge(&repo, true)?;
         // `finish()` with a `new_head` applies the stash even under `--squash`
-        // (builtin/merge.c:539-541).
+        // (builtin/merge.c:539-541), and `remove_merge_branch_state()` follows (:1688).
         end_autostash(&repo, stash, true)?;
+        remove_merge_state(&repo);
+        super::reset::save_autostash_ref(&repo, MERGE_AUTOSTASH)?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -2685,9 +2680,8 @@ fn do_merge(refs: &[String], opts: &Opts) -> Result<ExitCode> {
         return Ok(code);
     }
     update_worktree(&repo, &old_index, Some(head_tree), target_tree, &should_interrupt)?;
-    advance(&repo, local_id, target_id, format!("{}: Fast-forward", reflog_action(&reflog_spec)), opts.quiet)?;
+    advance(&repo, local_id, target_id, &reflog_action(&reflog_spec), "Fast-forward", opts.quiet)?;
     if !opts.quiet {
-        println!("Fast-forward");
         print!("{}", diffstat(&repo, head_tree, target_tree, opts.stat)?);
     }
     run_post_merge(&repo, false)?;
@@ -2819,10 +2813,7 @@ fn refresh_and_write_index(repo: &gix::Repository, changed: bool) -> Result<Opti
     // `write_locked_index(SKIP_IF_UNCHANGED)` asks `cache_changed` alone (read-cache.c:3332-3336),
     // not `has_racy_timestamp()`: entries the refresh replaced, what the caller's in-core index
     // already carried, and `tweak_split_index()`'s contribution on the read.
-    let cache_changed = changed
-        || outcome.entries_changed
-        || index.split_index_ordered()
-        || (index.had_link() && crate::config::split_index(repo) == Some(false));
+    let cache_changed = changed || outcome.entries_changed || crate::index_racy::split_index_tweaked(repo, &index);
     if cache_changed {
         crate::index_racy::write(repo, &mut index)?;
     }
@@ -2983,11 +2974,13 @@ fn ort_attempt(
             clobber.report("merge");
             return Ok(Attempt::Refused);
         }
-        update_worktree(repo, &old_index, Some(ctx.head_tree), target_tree, &should_interrupt)?;
         // `merge_switch_to_result()` again: the shortcut skips the tree merge
         // because its answer is known, but git still ran merge-ort and recorded
-        // that tree. `--no-commit` stops before the commit that would remove it.
-        crate::merge_apply::write_auto_merge(repo, target_tree)?;
+        // that tree, between the checkout and the index write. `--no-commit` stops before
+        // the commit that would remove it.
+        update_worktree_then(repo, &old_index, Some(ctx.head_tree), target_tree, &should_interrupt, || {
+            crate::merge_apply::write_auto_merge(repo, target_tree)
+        })?;
         return Ok(Attempt::Clean {
             tree: target_tree,
             heads: ctx.targets.to_vec(),
@@ -3071,13 +3064,13 @@ fn ort_attempt(
             return Ok(Attempt::Refused);
         }
     };
-    let mut index = applied.index;
-    crate::index_racy::write(repo, &mut index)?;
     // `merge_switch_to_result()`'s `write_auto_merge` region: the strategy ran
     // and its result is on disk, so the merged tree is recorded. A commit
     // removes it again; `--no-commit`, `--squash` and a conflict all stop first
-    // and leave it for `git diff AUTO_MERGE`.
+    // and leave it for `git diff AUTO_MERGE`. The index follows it (builtin/merge.c:796-798).
     crate::merge_apply::write_auto_merge(repo, applied.tree_id)?;
+    let mut index = applied.index;
+    crate::index_racy::write(repo, &mut index)?;
 
     if applied.conflicts.is_empty() {
         return Ok(Attempt::Clean {
@@ -3698,11 +3691,11 @@ fn finalize_clean(
         repo,
         local_id,
         new_id,
-        format!("{}: {finish_msg}", reflog_action(&spec_label)),
+        &reflog_action(&spec_label),
+        &finish_msg,
         opts.quiet,
     )?;
     if !opts.quiet {
-        println!("{finish_msg}");
         print!("{}", diffstat(repo, head_tree, merged_tree, opts.stat)?);
     }
     run_post_merge(repo, false)?;
@@ -4094,12 +4087,10 @@ fn octopus_attempt(repo: &gix::Repository, ctx: &MergeCtx<'_>, opts: &Opts) -> R
             repo,
             ctx.local_id,
             mrc[0],
-            format!("{}: Fast-forward", reflog_action(&ctx.refs.join(" "))),
+            &reflog_action(&ctx.refs.join(" ")),
+            "Fast-forward",
             opts.quiet,
         )?;
-        if !opts.quiet {
-            println!("Fast-forward");
-        }
         return Ok(Attempt::Done { code: ExitCode::SUCCESS, autostash_applied: true });
     }
 
@@ -5615,29 +5606,36 @@ fn strerror(e: &std::io::Error) -> String {
     }
 }
 
-/// Move `name` from `old` to `new`, writing `reflog` as the reflog message, then
+/// Print `msg`, move `HEAD` from `old` to `new` with `<action>: <msg>` in its reflog, then
 /// run the automatic maintenance `finish()` runs right behind that update:
 ///
 /// ```c
+/// if (verbosity >= 0)
+///         printf("%s\n", msg);
 /// refs_update_ref(…, reflog_message.buf, "HEAD", new_head, head, 0, UPDATE_REFS_DIE_ON_ERR);
 /// /* We ignore errors in 'gc --auto', since the user should see them. */
 /// run_auto_maintenance(the_repository, verbosity < 0);
 /// ```
 ///
-/// (builtin/merge.c:500-509.)
-fn advance(repo: &gix::Repository, old: ObjectId, new: ObjectId, reflog: String, quiet: bool) -> Result<()> {
+/// (builtin/merge.c:491-509.) The worktree and index are already the merge's, so a refusal
+/// dies here: running the merge again would start from its own leftovers.
+fn advance(repo: &gix::Repository, old: ObjectId, new: ObjectId, action: &str, msg: &str, quiet: bool) -> Result<()> {
+    crate::lock::mark_state_changed();
+    if !quiet {
+        println!("{msg}");
+    }
     // git's `finish()` calls `update_ref(msg, "HEAD", …)`, and updating a symref
     // writes the entry to `.git/logs/HEAD` *and*, through the deref, to the
     // branch's own log. Editing the branch directly writes only the branch log
     // and leaves a hole in `HEAD`'s history where the merge was — `git reflog`
     // then shows the checkout before it as the most recent thing that happened.
     // The same edit is what `commit` uses (`commit.rs:1556`).
-    repo.edit_reference(RefEdit {
+    let moved = repo.edit_reference(RefEdit {
         change: Change::Update {
             log: LogChange {
                 mode: RefLog::AndReference,
                 force_create_reflog: false,
-                message: reflog.into(),
+                message: format!("{action}: {msg}").into(),
             },
             expected: PreviousValue::MustExistAndMatch(Target::Object(old)),
             new: Target::Object(new),
@@ -5646,7 +5644,14 @@ fn advance(repo: &gix::Repository, old: ObjectId, new: ObjectId, reflog: String,
             .try_into()
             .map_err(|e| anyhow::anyhow!("invalid ref name HEAD: {e}"))?,
         deref: true,
-    })?;
+    });
+    if let Err(e) = moved {
+        let e = anyhow::Error::from(e);
+        match crate::fatal::ref_update_refusal(&e) {
+            Some(refusal) => crate::git_fatal!("update_ref failed for ref 'HEAD': {refusal}"),
+            None => return Err(e),
+        }
+    }
     super::maintenance::run_auto_maintenance(repo, quiet)
 }
 
@@ -5967,6 +5972,18 @@ pub(super) fn update_worktree(
     new_tree: ObjectId,
     should_interrupt: &AtomicBool,
 ) -> Result<()> {
+    update_worktree_then(repo, old, old_tree, new_tree, should_interrupt, || Ok(()))
+}
+
+/// [`update_worktree`] with `before_index_write` run once the worktree holds `new_tree`.
+fn update_worktree_then(
+    repo: &gix::Repository,
+    old: &gix::index::File,
+    old_tree: Option<ObjectId>,
+    new_tree: ObjectId,
+    should_interrupt: &AtomicBool,
+    before_index_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let workdir = repo
         .workdir()
         .ok_or_else(|| anyhow::anyhow!("bare repository has no worktree to update"))?
@@ -6200,6 +6217,7 @@ pub(super) fn update_worktree(
     // `post-index-change` hook.
     crate::index_racy::mark_updated_workdir();
     crate::unpack_sparse::check_updates();
+    before_index_write()?;
     crate::index_racy::write(repo, &mut new_index)?;
 
     Ok(())

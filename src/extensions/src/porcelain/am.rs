@@ -1119,6 +1119,7 @@ fn setup(repo: &gix::Repository, state_dir: &Path, o: &Opts) -> Result<Setup> {
     // `mkdir(state->dir)` comes first, so a `die()` out of the next statement leaves the
     // empty directory behind; a failed split removes it again (`am_destroy()`).
     std::fs::create_dir_all(state_dir)?;
+    crate::lock::mark_state_changed();
 
     // `delete_ref(REBASE_HEAD)` runs before the split, so it happens even when the split then
     // fails, and it opens a ref transaction whether or not the ref exists — which is where a
@@ -2581,6 +2582,8 @@ enum Applied {
     /// returns (apply.c:5194) is [`Applied::Failed`] even though `git apply`
     /// exits 128 for both, so the child reports the die on a status of its own.
     Died,
+    /// `init_apply_state()` refused the configuration.
+    Uninitialized,
 }
 
 impl Applied {
@@ -2589,6 +2592,17 @@ impl Applied {
         match self {
             Applied::Usage => Some(ExitCode::from(129)),
             Applied::Died => Some(ExitCode::from(128)),
+            // `if (init_apply_state(…)) BUG("init_apply_state() failed");` (builtin/am.c:1501-1502),
+            // and `BUG()` ends in `abort()`.
+            Applied::Uninitialized => {
+                // Darwin's `abort()` writes out stdio's buffers, the `Applying:` line among them;
+                // glibc's drops them.
+                if cfg!(target_vendor = "apple") {
+                    crate::cstdio::flush();
+                }
+                crate::fatal::write_report("BUG: ", "builtin/am.c:1502: init_apply_state() failed");
+                std::process::abort()
+            }
             Applied::Ok | Applied::Failed => None,
         }
     }
@@ -2623,6 +2637,7 @@ fn run_apply(ctx: &Ctx, ld: &Loaded, index_file: Option<&Path>) -> Result<Applie
         Some(0) => Applied::Ok,
         Some(129) => Applied::Usage,
         Some(code) if code == i32::from(super::apply::LINKED_DIE_STATUS) => Applied::Died,
+        Some(code) if code == i32::from(super::apply::LINKED_INIT_STATUS) => Applied::Uninitialized,
         _ => Applied::Failed,
     })
 }
@@ -2755,10 +2770,11 @@ fn fall_back_threeway(
         &std::sync::atomic::AtomicBool::default(),
         !ld.quiet,
     )?;
+    // `merge_switch_to_result()` records the result either way (merge-ort.c:4950), before
+    // `write_locked_index()` in `merge_ort_generic()` (merge-ort-wrappers.c).
+    crate::merge_apply::write_auto_merge(repo, applied.tree_id)?;
     let mut index = applied.index;
     crate::index_racy::write(repo, &mut index)?;
-    // `merge_switch_to_result()` records the result either way (merge-ort.c:4950).
-    crate::merge_apply::write_auto_merge(repo, applied.tree_id)?;
 
     if !applied.conflicts.is_empty() {
         // ```c
@@ -3010,7 +3026,11 @@ fn do_commit(
     let tree = match capture(ctx.cmd("write-tree"))? {
         Some(t) => t,
         None => {
-            eprintln!("fatal: git write-tree failed to write a tree");
+            // `write_index_as_tree()` takes the lock with `LOCK_DIE_ON_ERROR` (cache-tree.c:816),
+            // which the child has reported; anything else is the caller's `die()`.
+            if !crate::lock::index_lock_exists(repo) {
+                eprintln!("fatal: git write-tree failed to write a tree");
+            }
             return Ok(Some(ExitCode::from(128)));
         }
     };
@@ -3140,7 +3160,12 @@ fn do_commit(
         deref: true,
     });
     if let Err(e) = updated {
-        eprintln!("error: {e}");
+        let e = anyhow::Error::from(e);
+        // `refs_update_ref(…, UPDATE_REFS_DIE_ON_ERR)` (builtin/am.c:1716-1718, refs.c:1579-1586).
+        match crate::fatal::ref_update_refusal(&e) {
+            Some(refusal) => crate::fatal::write_report("fatal: ", &format!("update_ref failed for ref 'HEAD': {refusal}")),
+            None => eprintln!("error: {e}"),
+        }
         return Ok(Some(ExitCode::from(128)));
     }
 
@@ -3165,17 +3190,9 @@ fn am_next(repo: &gix::Repository, state_dir: &Path, cur: &mut usize) -> Result<
     let _ = std::fs::remove_file(state_dir.join("author-script"));
     let _ = std::fs::remove_file(state_dir.join("final-commit"));
     let _ = std::fs::remove_file(state_dir.join("original-commit"));
-    if repo.find_reference("REBASE_HEAD").is_ok() {
-        repo.edit_reference(RefEdit {
-            change: Change::Delete {
-                expected: PreviousValue::Any,
-                log: RefLog::AndReference,
-                message: Default::default(),
-            },
-            name: full_name("REBASE_HEAD")?,
-            deref: false,
-        })?;
-    }
+    // `refs_delete_ref(…, "REBASE_HEAD", NULL, REF_NO_DEREF)` (builtin/am.c:1132-1133), a ref
+    // transaction whether or not there is one; its answer is dropped.
+    let _ = crate::refstore::state_ref_delete(repo, "REBASE_HEAD", "");
     match repo.head_id().ok().map(|id| id.detach()) {
         Some(head) => write_text(state_dir, "abort-safety", &head.to_hex().to_string())?,
         None => write_text(state_dir, "abort-safety", "")?,
@@ -3274,7 +3291,7 @@ fn am_skip(repo: &gix::Repository, state_dir: &Path, cli: &Cli) -> Result<ExitCo
         .unwrap_or_else(|_| ObjectId::empty_tree(repo.object_hash()))
         .to_string();
     if !clean_index(repo, &ctx, &head, &head)? {
-        eprintln!("fatal: failed to clean index");
+        report_clean_index_failure(repo);
         return Ok(ExitCode::from(128));
     }
     // `if (state->rebasing) { … fprintf(fp, "%s %s\n", orig_commit, head); }`
@@ -3336,7 +3353,7 @@ fn am_abort(repo: &gix::Repository, state_dir: &Path) -> Result<ExitCode> {
             .unwrap_or_else(|| ObjectId::empty_tree(repo.object_hash()))
             .to_string();
         if !clean_index(repo, &ctx, &head, &orig_head.to_string())? {
-            eprintln!("fatal: failed to clean index");
+            report_clean_index_failure(repo);
             return Ok(ExitCode::from(128));
         }
         repo.edit_reference(RefEdit {
@@ -3666,6 +3683,15 @@ fn index_has_no_changes(repo: &gix::Repository) -> Result<bool> {
 fn has_unmerged(repo: &gix::Repository) -> Result<bool> {
     let index = repo.index_or_empty()?;
     Ok(index.entries().iter().any(|e| e.stage_raw() != 0))
+}
+
+/// `die(_("failed to clean index"))`, unless the index lock is held: `fast_forward_to()` and
+/// `merge_tree()` take it with `LOCK_DIE_ON_ERROR` (builtin/am.c:2006, :2046), and the child that
+/// stands in for them has said so.
+fn report_clean_index_failure(repo: &gix::Repository) {
+    if !crate::lock::index_lock_exists(repo) {
+        eprintln!("fatal: failed to clean index");
+    }
 }
 
 /// `clean_index(head, remote)` (builtin/am.c:2071-2107): bring the index and

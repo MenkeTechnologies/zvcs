@@ -118,6 +118,10 @@ thread_local! {
     /// other threads do unrelated work, and only the invocation's own thread
     /// may unwind instead of exiting.
     static HOSTED: Cell<bool> = const { Cell::new(false) };
+
+    /// True while this thread is inside [`catch_exit`], where [`exit`] unwinds though the process
+    /// may be an ordinary `git` one: it still spawns its own binary and may still fork.
+    static CATCHING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The payload [`exit`] unwinds with, carrying the status the caller wanted.
@@ -131,9 +135,10 @@ pub fn is_hosted() -> bool {
 /// git's `exit(code)`, in a form a host process survives.
 ///
 /// Outside a host this is `std::process::exit` exactly. Inside one it unwinds
-/// to the [`run`] that started the invocation, which returns `code`.
+/// to the [`run`] that started the invocation, which returns `code`, and inside
+/// [`catch_exit`] to that.
 pub fn exit(code: i32) -> ! {
-    if is_hosted() {
+    if is_hosted() || CATCHING.with(Cell::get) {
         panic::panic_any(HostedExit(code));
     }
     std::process::exit(code)
@@ -143,9 +148,9 @@ pub fn exit(code: i32) -> ! {
 /// process running. Any other panic carries on unwinding.
 pub fn catch_exit<T>(f: impl FnOnce() -> T) -> Result<T, i32> {
     install_quiet_hook();
-    let previously = HOSTED.replace(true);
+    let previously = CATCHING.replace(true);
     let outcome = panic::catch_unwind(AssertUnwindSafe(f));
-    HOSTED.set(previously);
+    CATCHING.set(previously);
     outcome.or_else(|payload| match payload.downcast::<HostedExit>() {
         Ok(exit) => Err(exit.0),
         Err(payload) => panic::resume_unwind(payload),
@@ -308,6 +313,14 @@ mod tests {
     #[test]
     fn exit_from_inside_becomes_a_return_value() {
         assert_eq!(run(|| exit(3)), 3);
+    }
+
+    /// A command that catches an exit of its own is no host: its children run this binary, not
+    /// whichever `git` is first on `PATH`.
+    #[test]
+    fn catching_an_exit_does_not_make_the_process_a_host() {
+        assert_eq!(catch_exit(is_hosted), Ok(false));
+        assert_eq!(catch_exit(|| -> bool { exit(3) }), Err(3));
     }
 
     #[test]

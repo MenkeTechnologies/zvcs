@@ -756,11 +756,8 @@ fn run_mode(repo: &gix::Repository, mode: Cmd, edit: Option<bool>) -> Result<Exi
 /// `AUTO_MERGE`. It prints nothing (it is not a hard reset), which `--quiet`
 /// keeps true of the ported reset too.
 fn reset_merge(to: ObjectId) -> Result<ExitCode> {
-    super::reset::reset(&[
-        "--merge".to_string(),
-        "--quiet".to_string(),
-        to.to_string(),
-    ])
+    let args = ["--merge".to_string(), "--quiet".to_string(), to.to_string()];
+    crate::hooks::as_exiting_child(|| super::reset::reset(&args))
 }
 
 /// `sequencer_rollback()`: rewind to the pre-sequence `HEAD`, or undo the single
@@ -793,7 +790,11 @@ fn sequencer_rollback(repo: &gix::Repository, git_dir: &std::path::Path) -> Resu
         return Ok(ExitCode::from(128));
     };
     if crate::sequencer::rollback_is_safe(repo)? {
-        reset_merge(oid)?;
+        // `if (reset_merge(&oid)) goto fail;` (sequencer.c:3618): the sequence stays.
+        if reset_merge(oid)? != ExitCode::SUCCESS {
+            eprintln!("fatal: revert failed");
+            return Ok(ExitCode::from(128));
+        }
     } else {
         // A hand-made commit moved HEAD past the sequence; git declines the
         // rewind rather than discarding it, and still succeeds.
@@ -825,7 +826,7 @@ fn sequencer_skip(repo: &gix::Repository, git_dir: &std::path::Path, edit: Optio
     // `error(_("failed to skip the commit"))`.
     let skipped = match crate::sequencer::read_head_unresolved(repo)? {
         Some(head) => reset_merge(head)?,
-        None => super::reset::reset(&["--merge".to_string(), "--quiet".to_string()])?,
+        None => crate::hooks::as_exiting_child(|| super::reset::reset(&["--merge".to_string(), "--quiet".to_string()]))?,
     };
     if skipped != ExitCode::SUCCESS {
         return Ok(sequencer_failed("failed to skip the commit"));
@@ -1051,6 +1052,13 @@ fn revert_one(
         None => ObjectId::empty_tree(hash),
     };
 
+    // `do_recursive_merge()` takes the index lock before it merges (sequencer.c:760),
+    // and its -1 is `die(_("revert failed"))` in the end.
+    if crate::lock::index_lock_refuses_pick(repo)? {
+        eprintln!("fatal: revert failed");
+        return Ok(Step::Failed(ExitCode::from(128)));
+    }
+
     // --- the merge --------------------------------------------------------
     //
     // A revert is a three-way merge with the roles rotated: the *ancestor* is the
@@ -1193,8 +1201,8 @@ fn revert_one(
     // `result->clean = -1` and `return`s from merge_switch_to_result — past the
     // `record_conflicted_index_entries()` call and past this write. Writing first
     // left a `.git/AUTO_MERGE` stock never creates, and every later `git status`
-    // and `git diff AUTO_MERGE` read it as a merge in progress.
-    crate::merge_apply::write_auto_merge(repo, merged_tree)?;
+    // and `git diff AUTO_MERGE` read it as a merge in progress. The checkout itself comes
+    // first, so a ref store that refuses the write leaves the reverted worktree behind.
 
     let unresolved = gix::merge::tree::TreatAsUnresolved::git();
     let mut conflicted: Vec<BString> = Vec::new();
@@ -1238,6 +1246,7 @@ fn revert_one(
         }
         conflicted_paths
     };
+    crate::merge_apply::write_auto_merge(repo, merged_tree)?;
 
     // `merge_display_update_messages()` (merge-ort.c:4973-4974), the call after
     // the write above and therefore also after the refusals: merge-ort emits an
@@ -1308,12 +1317,10 @@ fn revert_one(
 
     // An unresolved merge stops the revert the way git's sequencer does: with the
     // marker'd tree checked out and the conflicting paths staged above, record
-    // `REVERT_HEAD` and `MERGE_MSG` before exiting 1 (`AUTO_MERGE` was already
+    // `MERGE_MSG` and `REVERT_HEAD` before exiting 1 (`AUTO_MERGE` was already
     // written above, by the merge itself).
     if !conflicted.is_empty() {
         let git_dir = repo.git_dir();
-        crate::sequencer::write_state_oid(repo, "REVERT_HEAD", target_id, "")?;
-
         // `append_conflicts_hint()` (sequencer.c:721-744): a blank line, the
         // header, then one commented line per path the **index** still holds at
         // a non-zero stage — not per printed conflict. The two lists differ
@@ -1339,6 +1346,7 @@ fn revert_one(
             cleanup.map_or_else(|| crate::merge_apply::config_cleanup_is_scissors(repo), |c| c == Cleanup::Scissors),
         );
         std::fs::write(git_dir.join("MERGE_MSG"), &merge_msg)?;
+        crate::sequencer::write_state_oid(repo, "REVERT_HEAD", target_id, "")?;
 
         // git's `do_pick_commit` names the reverted commit and *its* subject here,
         // not the generated `Revert "…"` message, then prints the revert advice.
@@ -1398,7 +1406,9 @@ fn revert_one(
         // (sequencer.c:2566-2571).
         let verbatim = (cleanup.is_none() && !o.signoff)
             || repo.config_snapshot().string("commit.cleanup").is_some_and(|v| v.to_str_lossy() == "verbatim");
-        if super::cherry_pick::continue_commit_identity(repo, repo.git_dir(), !verbatim).is_some() {
+        if super::cherry_pick::empty_commit_child_start(repo, !verbatim)?.is_some()
+            || super::cherry_pick::continue_commit_identity(repo, repo.git_dir(), !verbatim).is_some()
+        {
             return Ok(Step::Failed(ExitCode::from(1)));
         }
         // On an unborn branch the child `git commit` reports with its commit-template
@@ -1800,6 +1810,10 @@ fn apply(
         }
     }
     index.sort_entries();
+    // The source index's shared half, and no `ce->index` on the entries built from trees
+    // (unpack-trees.c:1941-1957).
+    index.inherit_split_index(&before);
+    index.unshare_entries_built_from_trees(&before);
     // `unpack_trees()` carries the source index's cache-tree over, invalidated at every path
     // it moved, and then repairs it (unpack-trees.c:2085-2093) — so the index git leaves here
     // carries one. The caller may still add conflict stages on top; it invalidates those paths

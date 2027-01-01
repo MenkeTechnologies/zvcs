@@ -92,6 +92,33 @@ pub(crate) fn as_child_process<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// [`as_child_process`] for a command git really runs as a child: a `die()` in it is reported
+/// and ends the child alone, and its status is what `run_command()` hands the caller. A lock
+/// the child cannot take is its `die()` too, not contention for the dispatcher to queue the
+/// whole parent on.
+pub(crate) fn as_exiting_child(
+    f: impl FnOnce() -> Result<std::process::ExitCode>,
+) -> Result<std::process::ExitCode> {
+    use crate::fatal;
+    let status = |code: u8| Ok(std::process::ExitCode::from(code));
+    let e = match as_child_process(|| crate::hosted::catch_exit(f)) {
+        Err(code) => return status(code as u8),
+        Ok(Ok(code)) => return Ok(code),
+        Ok(Err(e)) => e,
+    };
+    if let Some(silent) = e.downcast_ref::<fatal::Silent>() {
+        return status(silent.0);
+    }
+    let message = fatal::lock_held_fatal(&e).or_else(|| e.downcast_ref::<fatal::Fatal>().map(|f| f.0.clone()));
+    match message {
+        Some(message) => {
+            fatal::write_report("fatal: ", &message);
+            status(fatal::EXIT_FATAL)
+        }
+        None => Err(e),
+    }
+}
+
 /// The hook file as two strings: the path to stat and run, and the path git would
 /// print for it.
 ///

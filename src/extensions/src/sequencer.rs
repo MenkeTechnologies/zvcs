@@ -1375,6 +1375,7 @@ pub fn create(repo: &gix::Repository) -> Result<std::result::Result<(), ()>> {
         return Ok(Err(()));
     }
     std::fs::create_dir_all(dir(git_dir))?;
+    crate::lock::mark_state_changed();
     Ok(Ok(()))
 }
 

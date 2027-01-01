@@ -1837,9 +1837,13 @@ impl State<'_> {
                 eprintln!("error: 'git apply' failed");
             }
         }
-        if self.index_file.is_none() {
-            print_refresh_unmerged(self.repo);
-            refresh_and_write_gently(self.repo, None)?;
+        // `s->index == s->r->index` (add-patch.c:1577-1581): `stash -p` and `commit -p` point the
+        // repository at their own index file, and only `run_add_p_index()` brings another index.
+        if !std::ptr::eq(self.mode, &PATCH_MODE_SPLIT) {
+            if self.index_file.is_none() {
+                print_refresh_unmerged(self.repo);
+            }
+            refresh_and_write_gently(self.repo, self.index_file.as_deref())?;
         }
         Ok(())
     }

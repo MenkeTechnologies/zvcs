@@ -1356,7 +1356,7 @@ pub(crate) fn die_128(message: &str) -> ! {
 
     eprintln!("fatal: {message}");
     let _ = std::io::stdout().flush();
-    std::process::exit(i32::from(crate::fatal::EXIT_FATAL));
+    crate::hosted::exit(i32::from(crate::fatal::EXIT_FATAL));
 }
 
 /// `repo_config_get_string()` (config.c:2374-2383): the last value of `key`, or

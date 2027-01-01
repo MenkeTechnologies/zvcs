@@ -64,16 +64,6 @@
 //!     head to replay your work on top of it...` then `Fast-forwarded <b> to
 //!     <onto>.`, both on stdout, with the same ref/reflog dance and no
 //!     `Successfully rebased` line.
-//! * The one replay that is a re-commit rather than a merge: **`can_fast_forward()`
-//!   holds but `REBASE_FORCE` is set**, i.e. `git rebase -f`/`--no-ff`/
-//!   `--ignore-date`/`--committer-date-is-author-date` over a range already
-//!   sitting on `<onto>`. Both backends rewrite the range's metadata there —
-//!   the committer always, the author date under `--ignore-date` — while every
-//!   tree stays byte-identical. See the `exact_replay` comment below for why
-//!   that is exact rather than an approximation. This covers `Applying: <first
-//!   line>` per commit on stdout for the apply backend, `Rebasing (n/m)` on
-//!   stderr for the merge backend, the `rebase (pick)` reflog entries, and the
-//!   branch landing on the rewritten tip.
 //!
 //! ### The sequencer
 //!
@@ -166,8 +156,7 @@
 //!   does, a replay that would actually apply a patch stops at the format-patch
 //!   step, `run_am()` puts the branch back where it found it, and the refusal
 //!   quotes format-patch's own rejection rather than claiming `git am` is
-//!   missing. The shapes that write no patches — the fast-forward finish and the
-//!   exact replay above — are unaffected and still complete.
+//!   missing. The fast-forward finish writes no patches and is unaffected.
 //!
 //! ### `--root`
 //!
@@ -205,10 +194,9 @@
 //! the committer identity, and `--trailer <t>` folds its arguments in through
 //! `amend_strbuf_with_trailers()` — the whole of `trailer.c`'s
 //! `where`/`ifExists`/`ifMissing` machinery, so a trailer the message already
-//! ends with is not repeated. Both are applied on the exact-replay and sequencer
-//! paths, in git's order (sign-off first), and both are applied *before* the pick
-//! merges, so a conflict stop's `$state_dir/message` and `MERGE_MSG` already
-//! carry them and `--continue` commits what the stop recorded.
+//! ends with is not repeated. The sequencer applies both in git's order (sign-off
+//! first), and *before* the pick merges, so a conflict stop's `$state_dir/message` and
+//! `MERGE_MSG` already carry them and `--continue` commits what the stop recorded.
 //!
 //! Everything this module comments — the `Conflicts:` block a stopped pick
 //! appends, the todo list's help, the squash-message headers — is prefixed with
@@ -507,20 +495,6 @@ impl ModeOption {
             ModeOption::ShowCurrentPatch => "--show-current-patch",
         }
     }
-}
-
-/// One commit of an exact replay, resolved up front so a refusal further down
-/// still leaves the repository untouched. `parent_tree` is only read to spot the
-/// empty commits `git format-patch` would drop.
-struct Replay {
-    /// The commit being replayed. Only the `post-rewrite` payload reads it: it is
-    /// the "old" half of the `<old> <new>` pair `record_in_rewritten()` writes for
-    /// every pick.
-    oid: ObjectId,
-    tree: ObjectId,
-    parent_tree: ObjectId,
-    message: BString,
-    author: gix::actor::Signature,
 }
 
 /// git's `imply_merge()`: a merge-only option either selects the merge backend
@@ -1509,8 +1483,7 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
     // `<onto>` and the clean-work-tree state first, so a missing upstream
     // (`error_on_missing_default_upstream`, stdout, exit 1), an invalid upstream
     // or onto (`fatal:`, exit 128) or a dirty tree all take precedence over any
-    // message-rewrite refusal — the refusal moves down to the exact-replay
-    // decision, where it fires only if commits would actually be rewritten.
+    // message-rewrite refusal.
 
     // --- HEAD --------------------------------------------------------------
     let head = repo.head()?;
@@ -1640,9 +1613,6 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
     };
     // `options.switch_to`: the branch to check out once the tree is known clean.
     let mut switch_to: Option<String> = None;
-    // The subset of `switch_to` that actually moves `HEAD`: a `<branch>` that is not
-    // the current one has to be checked out before the replay can work off it.
-    let mut eager_switch: Option<String> = None;
     let branch_name = match branch_arg {
         Some(requested) => {
             // ```c
@@ -1731,7 +1701,6 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
                 // pick, finish — where an eager switch writes four.
                 head_oid = resolved.ok_or_else(|| anyhow!("no such branch/commit '{requested}'"))?;
                 branch = Some(FullName::try_from(format!("refs/heads/{requested}"))?);
-                eager_switch = Some(requested.clone());
             }
             requested.clone()
         }
@@ -1913,72 +1882,10 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
             // git's *only* use of `options.switch_to`: a `<branch>` operand that is
             // not the current branch is checked out here and nowhere else, which is
             // why a rebase that replays leaves no `rebase: checkout <branch>` line.
-            if let Some(requested) = eager_switch.as_ref() {
-                let switched = super::checkout::switch_to_branch(
-                    &repo,
-                    requested,
-                    true,
-                    false,
-                    Some(&format!("{}: checkout {requested}", reflog_action())),
-                );
-                super::checkout::settle_refreshed_index(&switched)?;
-                switched?;
-            } else if let Some(requested) = switch_to.as_ref() {
-                let message = format!("{}: checkout {requested}", reflog_action());
-                if let Some(name) = &branch {
-                    repo.edit_reference(RefEdit {
-                        change: Change::Update {
-                            log: LogChange {
-                                mode: RefLog::AndReference,
-                                force_create_reflog: false,
-                                message: message.clone().into(),
-                            },
-                            expected: PreviousValue::Any,
-                            new: Target::Object(head_oid),
-                        },
-                        name: name.clone(),
-                        deref: false,
-                    })?;
-                    // `update_refs()` (reset.c) does two ref updates when it has a
-                    // branch: `refs_update_ref(<branch>)` — which `split_head_update()`
-                    // mirrors into `logs/HEAD`, since HEAD points at that branch, and
-                    // which the `edit_reference` above already produced — and then
-                    // `refs_update_symref("HEAD", <branch>)`, appended here. Both carry
-                    // the same message, so an unmoved branch still gains two identical
-                    // `logs/HEAD` lines. Verified against stock 2.55.0. The reftable
-                    // backend logs both itself, the second through the real symref update.
-                    if crate::refstore::is_reftable(&repo) {
-                        update_head_symref(&repo, name.clone(), &message)?;
-                    } else {
-                        super::checkout::append_head_log(
-                            &repo,
-                            Some(head_oid),
-                            Some(head_oid),
-                            &message,
-                        );
-                    }
-                } else {
-                    // Detached (`<branch>` named a commit-ish rather than a local
-                    // branch, so `options.head_name` is NULL and `reset_head()` gets
-                    // `RESET_HEAD_DETACH`): `update_refs()` takes the single
-                    // `refs_update_ref("HEAD", …, REF_NO_DEREF)` branch instead, which
-                    // repoints `HEAD` itself at the commit. `reset_head()`'s two-way
-                    // merge carries the worktree and index along with it, so a
-                    // commit-ish that is not where `HEAD` already stands is a real
-                    // checkout, not just a reflog line.
-                    let at = repo.head_id().ok().map(|id| id.detach());
-                    if at == Some(head_oid) {
-                        set_head(&repo, Target::Object(head_oid), &message)?;
-                    } else {
-                        let old_index = repo.index_or_load_from_head()?.into_owned();
-                        set_head(&repo, Target::Object(head_oid), &message)?;
-                        update_clean_worktree(
-                            &repo,
-                            &old_index,
-                            head_oid,
-                            &AtomicBool::new(false),
-                        )?;
-                    }
+            if let Some(requested) = switch_to.as_ref() {
+                if !checkout_up_to_date(&repo, branch.as_ref(), head_oid, requested)? {
+                    eprintln!("error: could not switch to {requested}");
+                    return Ok(ExitCode::from(1));
                 }
             }
             if flags & NO_QUIET != 0 {
@@ -2192,70 +2099,13 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
         )
     };
 
-    // `can_fast_forward()` holding over a *non-empty* range is the one shape in
-    // which a replay is exactly a re-commit rather than a merge: `<onto>` is the
-    // merge base of `<onto>`/`<head>` *and* of `<upstream>`/`<head>`, and
-    // `<onto>..<head>` is linear. Every picked commit therefore lands on the very
-    // parent it already had, so its patch applies to a byte-identical tree and
-    // reproduces that commit's tree verbatim. Both blockers named in the module
-    // header are vacuous here — there is nothing to three-way merge, and nothing
-    // in the range can already be in `<upstream>`, so patch-id equivalence has no
-    // work to do. What git rewrites is the commit *metadata*: always the
-    // committer, plus the author date under `--ignore-date`. That is why it does
-    // not simply leave the branch alone.
-    //
-    // Reaching this with `can_ff` set implies `REBASE_FORCE` is set: without it
-    // the up-to-date exit above already returned.
-    let exact_replay = allow_preemptive_ff && can_ff && !replay_range.is_empty();
-
-    // Resolve every step before anything is written, so a refusal below still
-    // leaves the repository untouched.
-    //
-    // `is_linear_history()` stops at a root as well as at `<onto>`, so the walk
-    // below re-establishes what the replay actually needs — that `<onto>` really
-    // is reachable by first parents — and yields `None` if it is not, falling
-    // through to the refusals rather than replaying a range it did not verify.
-    let plan = if exact_replay {
-        first_parent_plan(&repo, head_oid, onto_oid)?
-    } else {
-        None
-    };
-    // The exact-replay shortcut is a *merge-backend* shape only. `cmd_rebase()`
-    // sends every apply-backend rebase that is not a plain fast-forward through
-    // `run_am()` (builtin/rebase.c:1892-1911), and that path is now ported, so
-    // short-cutting it here would diverge on everything `git am` does along the
-    // way — the `Applying:` lines, the session directory, and `Patch is empty.`
-    // on a commit that changes no tree.
-    //
-    // git has no such shortcut: every pick goes through `do_pick_commit()`, whose
-    // `commit_tree_extended()` asks `git_committer_info(IDENT_STRICT)`
-    // (commit.c:1713-1714) and dies with the first pick applied and the state
-    // directory, `CHERRY_PICK_HEAD` and `MERGE_MSG` written. A committer that
-    // refusal awaits is therefore replayed through the sequencer, which stops there.
-    let exact_replay = plan.is_some() && !apply_backend && crate::commit_tree_refusal(true).is_none();
-    let plan = if exact_replay { plan.unwrap_or_default() } else { Vec::new() };
-
-    if exact_replay {
-        // `--signoff`/`--trailer` rewrite the *message* of every picked commit
-        // (a Signed-off-by / custom trailer). Both are applied by the replay loop
-        // below, in `do_pick_commit()`'s order (sequencer.c:2433-2437): sign-off
-        // first, then the command-line trailers.
-        if gpg_sign_on {
-            return Err(refuse_gpg_sign());
-        }
-    } else if apply_backend {
-        // The apply backend detaches first and only then notices it merely
-        // fast-forwarded. Deciding here keeps a refused rebase from mutating
-        // anything.
-        // Signing a replayed commit is unported everywhere in this file, and
-        // `run_am()` would otherwise hand `git am` a `-S` it refuses mid-replay,
-        // after HEAD had already moved.
-        if gpg_sign_on && branch_base != Some(head_oid) {
-            return Err(refuse_gpg_sign());
-        }
+    // The apply backend detaches first and only then notices it merely fast-forwarded;
+    // deciding here keeps a refused rebase from mutating anything. Signing a replayed
+    // commit is unported everywhere in this file, and `run_am()` would otherwise hand
+    // `git am` a `-S` it refuses mid-replay, after HEAD had already moved.
+    if apply_backend && gpg_sign_on && branch_base != Some(head_oid) {
+        return Err(refuse_gpg_sign());
     }
-    // Genuine picks (a real three-way merge per commit) are replayed in the finish
-    // below via [`crate::merge_apply`]; no refusal here anymore.
 
     // --- the finish --------------------------------------------------------
     // Serialize the whole read-modify-write through the repo coordinator (a
@@ -2279,16 +2129,11 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
     // Every merge-backend rebase runs through the sequencer, not only `-i`:
     // `run_specific_rebase()` forces `GIT_SEQUENCE_EDITOR=:` when `-i` was not
     // given rather than taking a different path, so the todo list is built,
-    // (not) edited and executed either way. Only the exact-replay shape above
-    // and the apply backend bypass it.
-    //
-    // An empty range bypasses it only while `allow_preemptive_ff` holds. `-i`,
-    // `--exec` and `--autosquash` clear it (builtin/rebase.c:1476-1481), so
-    // `can_fast_forward()` is never asked (:1804) and `is_merge()` goes straight
-    // to `run_specific_rebase()` (:1872-1873), where `complete_action()` hands the
-    // editor a `noop` sheet even when `<onto>` already descends from `HEAD`.
-    if !apply_backend && !exact_replay && (!replay_range.is_empty() || !allow_preemptive_ff) {
-        if gpg_sign_on {
+    // (not) edited and executed either way, and `is_merge()` goes straight there
+    // (builtin/rebase.c:1872-1873): a range that is empty, or that already sits on
+    // `<onto>`, is no exception.
+    if !apply_backend {
+        if gpg_sign_on && (!replay_range.is_empty() || !allow_preemptive_ff) {
             return Err(refuse_gpg_sign());
         }
         let head_name = match &branch {
@@ -2344,177 +2189,43 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
         });
     }
 
-    if apply_backend && flags & NO_QUIET != 0 {
+    if flags & NO_QUIET != 0 {
         println!("First, rewinding head to replay your work on top of it...");
     }
 
-    // `reset_head()` runs before `ORIG_HEAD` is written and before `HEAD` moves,
-    // so a checkout it refuses leaves the repository exactly as it was — which
-    // is why `git rebase --quit` afterwards still says `no rebase in progress`.
-    // See [`detach_blocked`]; the apply backend's wording is its own.
-    if detach_blocked(&repo, &old_index, onto_oid)? {
-        match apply_backend {
-            // `ret = error(_("Could not detach HEAD")); goto cleanup_autostash;`
-            true => eprintln!("error: Could not detach HEAD"),
-            false => eprintln!("error: could not detach HEAD"),
-        }
+    // `reset_working_tree()` updates the worktree and index before it writes
+    // `ORIG_HEAD` and moves `HEAD`, so a checkout it refuses leaves the repository
+    // exactly as it was — which is why `git rebase --quit` afterwards still says
+    // `no rebase in progress`.
+    crate::lock::mark_state_changed();
+    let should_interrupt = AtomicBool::new(false);
+    let detached = !crate::lock::report_held_index_lock(&repo) && !detach_blocked(&repo, &old_index, onto_oid)? && {
+        update_clean_worktree(&repo, &old_index, onto_oid, &should_interrupt)?;
+        move_detached_head(
+            &repo,
+            &HeadMove {
+                oid: onto_oid,
+                orig_head: Some(head_oid),
+                head_msg: &format!("{} (start): checkout {onto_spec}", reflog_action()),
+                run_hook: true,
+            },
+        )?
+    };
+    if !detached {
+        // `ret = error(_("Could not detach HEAD")); goto cleanup_autostash;`
+        eprintln!("error: Could not detach HEAD");
         finish_early(&repo, autostash_oid)?;
         return Ok(ExitCode::from(1));
     }
 
-    // git writes ORIG_HEAD only once it commits to actually rebasing. It is a
-    // pseudo-ref, so no reflog is created for it (gix applies git's own
-    // `should_autocreate_reflog` rule).
-    write_orig_head(&repo, head_oid)?;
-
-    // The sequencer detaches HEAD at <onto> first, ...
-    // The `HEAD` `reset_working_tree()` read before moving it is what `post-checkout`
-    // is shown as the old head (reset.c:126-128, :80-83) — `<branch>` of
-    // `rebase <upstream> <branch>` is not checked out yet.
-    let head_before = repo.head_id().ok().map(|id| id.detach());
-    set_head_expecting(
-        &repo,
-        Target::Object(onto_oid),
-        &format!("{} (start): checkout {onto_spec}", reflog_action()),
-        head_old_value(&repo),
-    )?;
-
-    // ... moves the worktree and index onto the new tree, ...
-    //
-    // ... except during an exact replay, which ends on `<head>`'s own tree — the
-    // tree the worktree and index already hold. The round trip down to `<onto>`
-    // and back would rewrite every differing file twice to land exactly where it
-    // started, so it is skipped rather than performed and undone.
-    let should_interrupt = AtomicBool::new(false);
-    if !exact_replay {
-        update_clean_worktree(&repo, &old_index, onto_oid, &should_interrupt)?;
-    }
-    run_post_checkout(&repo, head_before, onto_oid);
-
     // ... replays each commit onto the growing tip, ...
     let mut tip = onto_oid;
-    // `record_in_rewritten()`'s payload for the exact-replay shape. The sequencer
-    // accumulates the same `<old> <new>` pairs in `$state_dir/rewritten-list`;
-    // this path has no state directory to keep them in (it never stops), so the
-    // list is built in memory and handed to the same hook at the end.
-    let mut rewritten_pairs: Vec<u8> = Vec::new();
-    if exact_replay {
-        // One `now` for the whole run: git caches `ident_default_date()` per
-        // process, so every commit `--ignore-date` restamps gets one value.
-        let now = gix::date::Time::now_local_or_utc();
-        let committer = repo
-            .committer()
-            .ok_or_else(|| anyhow!("committer identity is not configured"))??
-            .to_owned()?;
-        let total = plan.len();
-        for (n, step) in plan.iter().enumerate() {
-            if flags & NO_QUIET != 0 {
-                if apply_backend {
-                    // `git am` announces each patch by the first line of its
-                    // message — not the folded summary the reflog gets.
-                    let subject = match step.message.find_byte(b'\n') {
-                        Some(p) => &step.message[..p],
-                        None => &step.message[..],
-                    };
-                    println!("Applying: {}", subject.as_bstr());
-                } else {
-                    eprint!(
-                        "Rebasing ({}/{total}){}",
-                        n + 1,
-                        if flags & VERBOSE != 0 { "\n" } else { "\r" }
-                    );
-                }
-            }
-
-            // `--ignore-date`/`--reset-author-date` drops the recorded author
-            // date for the current time; `--committer-date-is-author-date` then
-            // copies whichever author date survived onto the committer.
-            let mut author = step.author.clone();
-            if ignore_date {
-                author.time = now;
-            }
-            let mut committer = committer.clone();
-            if committer_date_is_author_date {
-                committer.time = author.time;
-            }
-
-            // `do_pick_commit()` (sequencer.c:2433-2437):
-            //
-            // ```c
-            // if (opts->signoff && !is_fixup(command))
-            //         append_signoff(&ctx->message, 0, 0);
-            // if (opts->trailer_args.nr && !is_fixup(command))
-            //         amend_strbuf_with_trailers(&ctx->message, &opts->trailer_args);
-            // ```
-            //
-            // An exact replay only ever picks, so neither `is_fixup` guard fires.
-            let message = apply_trailers(sign_off(&committer, signoff, &step.message)?, &trailers)?;
-
-            let new = repo
-                .write_object(&gix::objs::Commit {
-                    message,
-                    tree: step.tree,
-                    author,
-                    committer,
-                    encoding: None,
-                    parents: std::iter::once(tip).collect(),
-                    extra_headers: Default::default(),
-                })?
-                .detach();
-            set_head(
-                &repo,
-                Target::Object(new),
-                &gix::reference::log::message(&format!("{} (pick)", reflog_action()), step.message.as_bstr(), 1)
-                    .to_string(),
-            )?;
-            // `try_to_commit()`'s `post-commit` (sequencer.c:1697). `git am`,
-            // which is what the apply backend replays through, does not run it
-            // in rebasing mode — measured against stock, whose `rebase --apply`
-            // fires none.
-            if !apply_backend {
-                run_commit_hooks(&repo, None, new);
-            }
-            rewritten_pairs.extend_from_slice(format!("{} {new}\n", step.oid).as_bytes());
-            tip = new;
-        }
-        // `do_pick_commit()` runs every pick through merge-ort, and
-        // `merge_switch_to_result()` records each result as `AUTO_MERGE`
-        // (merge-ort.c:4950); the last pick's is the one that survives the run,
-        // since nothing on the success path removes it. An exact replay reuses
-        // each commit's tree verbatim instead of merging for it — the merge base
-        // is the pick's own parent, so the answer is known — but the artifact is
-        // the same tree, so it is recorded here rather than skipped along with
-        // the merge. The apply backend is excluded: `git am` applies patches and
-        // only falls back to a three-way merge per patch, so a clean replay
-        // through it writes none.
-        // Gated on `REBASE_FORCE` for the same reason the sequencer path is
-        // gated on `!fast_forward`: with `allow_ff` still on, `do_pick_commit()`
-        // takes its fast-forward arm and never calls `do_recursive_merge()`, so
-        // no merge-ort runs and no `AUTO_MERGE` is written. `-f`/`--no-ff` clear
-        // `allow_ff`, and so do `--signoff`, `--committer-date-is-author-date`,
-        // `--ignore-date` and `--reset-author-date`, which is exactly the set of
-        // rebases stock leaves an `AUTO_MERGE` behind for.
-        if !apply_backend && flags & FORCE != 0 {
-            if let Some(last) = plan.last() {
-                crate::merge_apply::write_auto_merge(&repo, last.tree)?;
-            }
-        }
-        // The apply backend runs the hook from inside `git am`
-        // (builtin/am.c:1930-1934), which is over before `run_am()` calls
-        // `move_to_original_branch()` — so the hook sees a still-detached `HEAD`
-        // and the branch still on its pre-rebase tip. The merge backend runs it
-        // from `pick_commits()`'s tail, after the branch has been re-pointed.
-        // Both were measured; a hook that reads refs can tell them apart, so the
-        // two calls are placed separately rather than merged.
-        if apply_backend {
-            rewritten::post_rewrite(&repo, &rewritten_pairs);
-        }
-    } else if apply_backend && branch_base == Some(head_oid) {
+    if branch_base == Some(head_oid) {
         // `if (oideq(&branch_base, &options.orig_head->object.oid))`
         // (builtin/rebase.c:1892): the detach above already moved everything, so
         // there is nothing to replay. Printed on stdout, ungated by `--quiet`.
         println!("Fast-forwarded {branch_name} to {onto_spec}.");
-    } else if apply_backend {
+    } else {
         // `run_specific_rebase()` -> `run_am()` (builtin/rebase.c:620).
         let head_name = branch.as_ref().map(|b| b.as_bstr().to_string());
         // `options.revisions`: `<restrict|upstream|onto>..<orig_head>`, quoted in
@@ -2585,96 +2296,28 @@ pub fn rebase(args: &[String]) -> Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             }
         }
-    } else if flags & FORCE != 0 && flags & NO_QUIET != 0 {
-        // `complete_action()` appends a `noop` item to an empty todo list, and
-        // with `allow_ff` off `skip_unnecessary_picks()` cannot drop it, so
-        // `pick_commits()` reports exactly one step.
-        eprint!(
-            "Rebasing (1/1){}",
-            if flags & VERBOSE != 0 { "\n" } else { "\r" }
-        );
-    }
-    if !apply_backend && !exact_replay {
-        // The sequencer runs over the empty list all the same: `complete_action()`'s
-        // `require_clean_work_tree()` and `pick_commits()`'s `read_and_refresh_cache()` each
-        // write the index `checkout_onto()` left changed in core (sequencer.c:6774-6781,
-        // :5134, :2612-2630).
-        super::status::refresh_and_update_index_if_able(&repo, true)?;
-        super::status::refresh_and_update_index_if_able(&repo, true)?;
     }
 
     // ... then re-points the branch and re-attaches HEAD to it. On a detached
     // HEAD there is no branch, and git writes no `rebase (finish)` entry.
-    let label = match &branch {
-        Some(b) => {
-            let name = b.as_bstr().to_string();
-            repo.edit_reference(RefEdit {
-                change: Change::Update {
-                    log: LogChange {
-                        mode: RefLog::AndReference,
-                        force_create_reflog: false,
-                        message: format!("{} (finish): {name} onto {onto_oid}", reflog_action()).into(),
-                    },
-                    // The sequencer's tail passes the original head as the old value
-                    // (sequencer.c:5276-5277); the apply backend's
-                    // `move_to_original_branch()` updates the branch through
-                    // `update_refs()` with none (builtin/rebase.c:592-619, reset.c:70-73).
-                    expected: if apply_backend {
-                        PreviousValue::Any
-                    } else {
-                        PreviousValue::MustExistAndMatch(Target::Object(head_oid))
-                    },
-                    new: Target::Object(tip),
-                },
-                name: b.clone(),
-                deref: false,
-            })?;
-            let message = format!("{} (finish): returning to {name}", reflog_action());
-            set_head(&repo, Target::Symbolic(b.clone()), &message)?;
-            // The vendored `gix-ref` writes no reflog line for a symbolic-target
-            // update, so `HEAD`'s own log would lose the entry git ends every
-            // rebase with — the same compensation `checkout` makes.
-            if !crate::refstore::is_reftable(&repo) {
-                super::checkout::record_head_move(&repo, Some(tip), Some(tip), &message);
-            }
-            name
+    if let Some(b) = &branch {
+        // `if (!status) return move_to_original_branch(opts);` (builtin/rebase.c:737): a
+        // failure is the backend's, so `finish_rebase()` is skipped and the session directory
+        // stays. After a fast-forward its answer is dropped (:1903-1904). `update_refs()` is
+        // given no old value for the branch (:592-619, reset.c:70-73).
+        if return_to_branch(&repo, b, tip, onto_oid, PreviousValue::Any)?.is_some() && branch_base != Some(head_oid) {
+            return Ok(ExitCode::from(1));
         }
-        None => "detached HEAD".to_string(),
-    };
-
-    // The closing diffstat belongs to the **sequencer**: `pick_commits()` prints
-    // it from `opts->verbose` once the replay is done, and `run_am()` has no
-    // equivalent — `git am` was already handed `--quiet`/`-v` and reports per
-    // patch instead. Measured against stock 2.55.0: `rebase --verbose <up>` ends
-    // with a second `<file> | n +-` block, `rebase --apply --verbose <up>` ends
-    // with `Applying: …` and nothing after it.
-    if flags & VERBOSE != 0 && !apply_backend {
-        verbose_replay_diffstat(head_oid, tip)?;
     }
 
-    // `pick_commits()`'s tail order (sequencer.c:5190-5210): the `post-rewrite`
-    // hook runs after the branch has been re-pointed and `HEAD` re-attached, and
-    // before the autostash is restored and the summary line printed.
-    if !apply_backend {
-        rewritten::post_rewrite(&repo, &rewritten_pairs);
-    }
-
-    // The single-shot rebase completed. `run_specific_rebase()` calls
-    // `finish_rebase()` for the **apply** backend only — the merge backend
-    // "cleans up after itself" and never reaches it — so the two pseudo-refs are
-    // dropped here on the `git am` path and left alone on the sequencer's.
-    if apply_backend {
-        finish_rebase_refs(&repo);
-    }
+    // `finish_rebase()`, which `run_specific_rebase()` calls for this backend only: the two
+    // pseudo-refs and the session directory go.
+    finish_rebase_refs(&repo);
+    let _ = std::fs::remove_dir_all(rebase_apply_dir(&repo));
     if let Some(oid) = autostash_oid {
         crate::porcelain::stash::apply_autostash(&repo, oid, false)?;
     }
     super::maintenance::run_auto_maintenance(&repo, flags & NO_QUIET == 0)?;
-    // The apply backend's fast-forward finishes silently; only the sequencer
-    // announces itself.
-    if !apply_backend && flags & NO_QUIET != 0 {
-        eprintln!("Successfully rebased and updated {label}.");
-    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -2718,38 +2361,6 @@ fn write_synth_root(repo: &gix::Repository) -> Result<ObjectId> {
             extra_headers: Default::default(),
         })?
         .detach())
-}
-
-/// Resolve `onto..head` into replay steps by walking first parents from `head`
-/// down to `onto`, oldest first — the order both backends replay in.
-///
-/// `None` means `onto` was not reached: a root or a merge came first, so the
-/// range is not the plain re-commit the caller is about to perform.
-fn first_parent_plan(
-    repo: &gix::Repository,
-    head: ObjectId,
-    onto: ObjectId,
-) -> Result<Option<Vec<Replay>>> {
-    let mut plan = Vec::new();
-    let mut cur = head;
-    while cur != onto {
-        let commit = repo.find_commit(cur)?;
-        let mut parents = commit.parent_ids();
-        let (Some(parent), None) = (parents.next(), parents.next()) else {
-            return Ok(None);
-        };
-        let parent = parent.detach();
-        plan.push(Replay {
-            oid: cur,
-            tree: commit.tree_id()?.detach(),
-            parent_tree: repo.find_commit(parent)?.tree_id()?.detach(),
-            message: commit.message_raw()?.to_owned(),
-            author: commit.author()?.to_owned()?,
-        });
-        cur = parent;
-    }
-    plan.reverse();
-    Ok(Some(plan))
 }
 
 /// git's `can_fast_forward()`: `<head>` already sits on top of `<onto>` and
@@ -3148,8 +2759,7 @@ mod rewritten {
         post_rewrite(repo, &list);
     }
 
-    /// The hook call itself, shared with the exact-replay finish, which rewrites
-    /// commits without ever building a `$state_dir` to keep the list in.
+    /// The hook call itself.
     ///
     /// `hook_opt.path_to_stdin = rebase_path_rewritten_list()` — the payload is
     /// the file's bytes on the hook's stdin, one `<old> <new>` pair per line,
@@ -3581,6 +3191,7 @@ fn apply_pending_ref_updates(
 fn write_basic_state(repo: &gix::Repository, st: &RebaseState) -> Result<()> {
     let dir = rebase_merge_dir(repo);
     std::fs::create_dir_all(&dir)?;
+    crate::lock::mark_state_changed();
     std::fs::write(dir.join("head-name"), format!("{}\n", st.head_name))?;
     std::fs::write(dir.join("onto"), format!("{}\n", st.onto))?;
     std::fs::write(dir.join("orig-head"), format!("{}\n", st.orig_head))?;
@@ -3741,9 +3352,52 @@ fn marker(dir: &std::path::Path, name: &str, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// The files `read_basic_state()` cannot do without (builtin/rebase.c:439-472): `head-name`, the
+/// commit in `onto` and the one in `orig-head`, or in `head` when there is no `orig-head`. What
+/// is wrong with them is reported here, and the error is `cmd_rebase()`'s `exit(1)`.
+fn read_basic_commits(repo: &gix::Repository, dir: &std::path::Path) -> Result<(String, ObjectId, ObjectId)> {
+    let refuse = || anyhow::Error::new(crate::fatal::Silent(1));
+    // `read_oneliner(…, READ_ONELINER_WARN_MISSING)` (sequencer.c:591-613).
+    let read = |name: &str| -> Result<String> {
+        let path = dir.join(name);
+        let mut buf = std::fs::read(&path).map_err(|err| {
+            let shown = crate::setup::git_path_display(repo, &path);
+            let why = crate::external::strerror(&err);
+            crate::fatal::write_report("warning: ", &format!("could not read '{shown}': {why}"));
+            refuse()
+        })?;
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    };
+    let commit = |what: &str, hex: String| -> Result<ObjectId> {
+        let found = ObjectId::from_hex(hex.as_bytes()).ok().and_then(|id| {
+            let kind = repo.find_object(id).ok()?.kind;
+            if kind != gix::object::Kind::Commit {
+                crate::fatal::write_report("error: ", &format!("object {id} is a {kind}, not a commit"));
+                return None;
+            }
+            Some(id)
+        });
+        found.ok_or_else(|| {
+            crate::fatal::write_report("error: ", &format!("invalid {what}: '{hex}'"));
+            refuse()
+        })
+    };
+    let head_name = read("head-name")?;
+    let onto = commit("onto", read("onto")?)?;
+    let orig = if dir.join("orig-head").exists() { "orig-head" } else { "head" };
+    Ok((head_name, onto, commit("orig-head", read(orig)?)?))
+}
+
 /// `read_populate_opts()` — read back what [`write_basic_state`] wrote.
 fn read_basic_state(repo: &gix::Repository) -> Result<RebaseState> {
     let dir = rebase_merge_dir(repo);
+    let (head_name, onto, orig_head) = read_basic_commits(repo, &dir)?;
     let read = |f: &str| -> Result<String> {
         Ok(std::fs::read_to_string(dir.join(f))
             .map_err(|e| anyhow!("reading rebase state {f}: {e}"))?
@@ -3751,9 +3405,9 @@ fn read_basic_state(repo: &gix::Repository) -> Result<RebaseState> {
             .to_string())
     };
     Ok(RebaseState {
-        head_name: read("head-name")?,
-        onto: ObjectId::from_hex(read("onto")?.as_bytes())?,
-        orig_head: ObjectId::from_hex(read("orig-head")?.as_bytes())?,
+        head_name,
+        onto,
+        orig_head,
         squash_onto: read("squash-onto")
             .ok()
             .and_then(|s| ObjectId::from_hex(s.as_bytes()).ok()),
@@ -3910,6 +3564,10 @@ fn rebase_abort(repo: &gix::Repository) -> Result<ExitCode> {
     let should_interrupt = AtomicBool::new(false);
     let old_index = repo.index_or_load_from_head()?.into_owned();
     let orig_tree = repo.find_commit(st.orig_head)?.tree_id()?.detach();
+    if crate::lock::report_held_index_lock(repo) {
+        return Err(could_not_move_back(st.orig_head));
+    }
+    crate::lock::mark_state_changed();
     // A hard restore: every tracked file (including any left with conflict markers)
     // is overwritten from orig-head, and files the rebase added are removed. The
     // diff-based `update_clean_worktree` cannot be used here because the index is
@@ -3935,38 +3593,23 @@ fn rebase_abort(repo: &gix::Repository) -> Result<ExitCode> {
     // `reflog_branch ? reflog_branch : reflog_head` (reset.c:72-75) — so the
     // branch update carries the *same* string as the `HEAD` update rather than a
     // wording of its own.
-    let head_msg = format!(
-        "{} (abort): returning to {}",
-        reflog_action(),
-        if st.head_name == "detached HEAD" { st.orig_head.to_string() } else { st.head_name.clone() }
-    );
-    if st.head_name != "detached HEAD" {
-        let name = full_name(&st.head_name)?;
-        repo.edit_reference(RefEdit {
-            change: Change::Update {
-                log: LogChange {
-                    mode: RefLog::AndReference,
-                    force_create_reflog: false,
-                    message: head_msg.clone().into(),
-                },
-                expected: PreviousValue::Any,
-                new: Target::Object(st.orig_head),
-            },
-            name: name.clone(),
-            deref: false,
-        })?;
-        set_head(repo, Target::Symbolic(name), &head_msg)?;
-    } else {
-        set_head(repo, Target::Object(st.orig_head), &head_msg)?;
+    //
+    // `update_refs()`'s answer is `reset_working_tree()`'s, which has no `die()` for it:
+    // `refs_update_ref()` returns 1 and only `refs_update_symref()` a negative value
+    // (refs.c:1556-1593, :2518-2529), so a branch that could not be moved is reported and the
+    // abort goes on, while a `HEAD` that could not be re-attached ends it
+    // (builtin/rebase.c:1418-1420).
+    if !return_to_orig_head(repo, st.orig_head, Some(&st.head_name))? {
+        return Err(could_not_move_back(st.orig_head));
     }
     // `remove_branch_state(the_repository, 0)` (builtin/rebase.c's `ACTION_ABORT`;
     // branch.c:874-879, its `save_autostash_ref(r, "MERGE_AUTOSTASH")` included),
-    // then `finish_rebase()`'s `refs_delete_ref(…, "REBASE_HEAD", …)`
-    // (builtin/rebase.c:564). An abort is the one resume path that drops
+    // then `finish_rebase()`'s two deletions
+    // (builtin/rebase.c:563-566). An abort is the one resume path that drops
     // `REBASE_HEAD` — `--continue` and `--skip` both leave it naming the commit
     // they were applying, which stock does too.
     super::reset::remove_branch_state(repo, false)?;
-    let _ = crate::refstore::state_ref_delete(repo, "REBASE_HEAD", "");
+    finish_rebase_refs(repo);
     // Re-apply any autostash the interrupted rebase saved, onto the restored
     // orig-head tree, before dropping the state dir that holds its reference.
     let autostash = read_autostash(repo);
@@ -4226,7 +3869,7 @@ fn run_am(a: &AmRun<'_>) -> Result<AmOutcome> {
         let _ = std::fs::remove_file(&rebased_patches);
         // `reset_head(oid = orig_head, branch = head_name)` — git puts the branch
         // back exactly where it was before the detach above.
-        reset_to_orig_head(a.repo, a.orig_head, a.head_name.as_deref())?;
+        let _ = reset_to_orig_head(a.repo, a.orig_head, a.head_name.as_deref())?;
         let err = String::from_utf8_lossy(&fp_out.stderr).into_owned();
         // A missing flag in *this* binary is not the failure git's message
         // describes, so it is named instead of dressed up as one.
@@ -4319,9 +3962,8 @@ fn spawn_am(
 
 /// The tail of a successful `run_am()`: `am --rebasing` leaves its session
 /// directory behind ("it's up to the caller to take care of housekeeping",
-/// builtin/am.c:1937), and `finish_rebase()` is the caller that removes it.
+/// builtin/am.c:1937), and `finish_rebase()` removes it once the branch has moved.
 fn finish_am(repo: &gix::Repository) -> Result<AmOutcome> {
-    let _ = std::fs::remove_dir_all(rebase_apply_dir(repo));
     let tip = repo
         .head_id()
         .map_err(|e| anyhow!("could not read HEAD after git am: {e}"))?
@@ -4336,40 +3978,179 @@ fn reset_to_orig_head(
     repo: &gix::Repository,
     orig_head: ObjectId,
     head_name: Option<&str>,
-) -> Result<()> {
+) -> Result<bool> {
+    if crate::lock::report_held_index_lock(repo) {
+        return Ok(false);
+    }
+    crate::lock::mark_state_changed();
     let should_interrupt = AtomicBool::new(false);
     let old_index = repo.index_or_load_from_head()?.into_owned();
     let tree = repo.find_commit(orig_head)?.tree_id()?.detach();
     restore_worktree_to_tree(repo, &old_index, tree, &should_interrupt)?;
-    match head_name.filter(|n| *n != "detached HEAD") {
-        Some(name) => {
-            let full = full_name(name)?;
-            repo.edit_reference(RefEdit {
-                change: Change::Update {
-                    log: LogChange {
-                        mode: RefLog::AndReference,
-                        force_create_reflog: false,
-                        message: format!("{} (abort): returning to {name}", reflog_action()).into(),
-                    },
-                    expected: PreviousValue::Any,
-                    new: Target::Object(orig_head),
-                },
-                name: full.clone(),
-                deref: false,
-            })?;
-            set_head(
-                repo,
-                Target::Symbolic(full),
-                &format!("{} (abort): returning to {name}", reflog_action()),
-            )?;
-        }
-        None => set_head(
+    return_to_orig_head(repo, orig_head, head_name)
+}
+
+/// The `update_refs()` half of the abort's `reset_working_tree()`. `Ok(false)` is its
+/// negative answer, which only a `HEAD` that could not be re-attached gives.
+fn return_to_orig_head(repo: &gix::Repository, orig_head: ObjectId, head_name: Option<&str>) -> Result<bool> {
+    let branch = head_name.filter(|n| *n != "detached HEAD").map(full_name).transpose()?;
+    let returning_to = branch.as_ref().map_or_else(|| orig_head.to_string(), |b| b.as_bstr().to_string());
+    let head_msg = format!("{} (abort): returning to {returning_to}", reflog_action());
+    let Some(name) = branch else {
+        move_detached_head(
             repo,
-            Target::Object(orig_head),
-            &format!("{} (abort): returning to {orig_head}", reflog_action()),
-        )?,
+            &HeadMove { oid: orig_head, orig_head: None, head_msg: &head_msg, run_hook: false },
+        )?;
+        return Ok(true);
+    };
+    match move_branch_and_head(repo, &name, orig_head, &head_msg, &head_msg, PreviousValue::Any)? {
+        Some(MoveRefusal::Head(message)) => {
+            eprintln!("error: {message}");
+            Ok(false)
+        }
+        Some(MoveRefusal::Branch(message)) => {
+            eprintln!("error: update_ref failed for ref '{}': {message}", name.as_bstr());
+            Ok(true)
+        }
+        None => Ok(true),
     }
-    Ok(())
+}
+
+/// `die(_("could not move back to %s"), oid_to_hex(…))` (builtin/rebase.c:1419-1420).
+fn could_not_move_back(orig_head: ObjectId) -> anyhow::Error {
+    crate::fatal::die(format!("could not move back to {orig_head}"))
+}
+
+/// What `update_refs()` (reset.c:14-89) is asked to do when it leaves `HEAD` detached;
+/// a branch goes through [`move_branch_and_head`].
+struct HeadMove<'a> {
+    oid: ObjectId,
+    /// `opts->orig_head` under `RESET_WORKING_TREE_UPDATE_ORIG_HEAD`.
+    orig_head: Option<ObjectId>,
+    head_msg: &'a str,
+    /// `RESET_WORKING_TREE_RUN_POST_CHECKOUT_HOOK`.
+    run_hook: bool,
+}
+
+/// `update_refs()` (reset.c:14-89), which `reset_working_tree()` calls last, with the index
+/// and the worktree already written. An `ORIG_HEAD` it cannot write is only reported;
+/// `HEAD`'s failure is its answer, and keeps the `post-checkout` hook from running.
+fn move_detached_head(repo: &gix::Repository, to: &HeadMove<'_>) -> Result<bool> {
+    // The `HEAD` `reset_working_tree()` read before moving it is what `post-checkout` is
+    // shown as the old head (reset.c:126-128, :80-83) — `<branch>` of `rebase <upstream>
+    // <branch>` is not checked out yet.
+    let head_before = repo.head_id().ok().map(|id| id.detach());
+    if let Some(orig_head) = to.orig_head {
+        report_update_ref("ORIG_HEAD", write_orig_head(repo, orig_head))?;
+    }
+    let moved = report_update_ref(
+        "HEAD",
+        set_head_expecting(repo, Target::Object(to.oid), to.head_msg, head_old_value(repo)),
+    )?;
+    if moved && to.run_hook {
+        run_post_checkout(repo, head_before, to.oid);
+    }
+    Ok(moved)
+}
+
+/// `refs_update_ref(…, UPDATE_REFS_MSG_ON_ERR)` (refs.c:1556-1593): a ref another process
+/// holds or moved is reported and answered with `false`.
+fn report_update_ref(name: &str, moved: Result<()>) -> Result<bool> {
+    match refused(moved)? {
+        Some(message) => {
+            eprintln!("error: update_ref failed for ref '{name}': {message}");
+            Ok(false)
+        }
+        None => Ok(true),
+    }
+}
+
+/// The refusal [`crate::fatal::ref_update_refusal`] reads out of a failed update; any other
+/// failure is passed through.
+fn refused(moved: Result<()>) -> Result<Option<String>> {
+    match moved {
+        Ok(()) => Ok(None),
+        Err(e) => match crate::fatal::ref_update_refusal(&e) {
+            Some(message) => Ok(Some(message)),
+            None => Err(e),
+        },
+    }
+}
+
+/// Which half of [`move_branch_and_head`] another process was in the way of.
+enum MoveRefusal {
+    Branch(String),
+    Head(String),
+}
+
+impl MoveRefusal {
+    /// What `pick_commits()` prints for it (sequencer.c:5276-5289), on top of the ref
+    /// layer's own line.
+    fn report_sequencer(&self, branch: &BStr) {
+        match self {
+            MoveRefusal::Branch(_) => eprintln!("error: could not update {branch}"),
+            MoveRefusal::Head(_) => eprintln!("error: could not update HEAD to {branch}"),
+        }
+    }
+}
+
+/// Point `name` at `oid`, then `HEAD` at `name`: `refs_update_ref()` followed by
+/// `refs_update_symref()`, the second only if the first succeeded.
+fn move_branch_and_head(
+    repo: &gix::Repository,
+    name: &FullName,
+    oid: ObjectId,
+    branch_msg: &str,
+    head_msg: &str,
+    expected: PreviousValue,
+) -> Result<Option<MoveRefusal>> {
+    let moved = repo.edit_reference(RefEdit {
+        change: Change::Update {
+            log: LogChange {
+                mode: RefLog::AndReference,
+                force_create_reflog: false,
+                message: branch_msg.into(),
+            },
+            expected,
+            new: Target::Object(oid),
+        },
+        name: name.clone(),
+        deref: false,
+    });
+    if let Some(message) = refused(moved.map(|_| ()).map_err(Into::into))? {
+        return Ok(Some(MoveRefusal::Branch(message)));
+    }
+    Ok(refused(set_head(repo, Target::Symbolic(name.clone()), head_msg))?.map(MoveRefusal::Head))
+}
+
+/// The end of a rebase of a branch, with the `(finish)` reflog messages both backends
+/// write (builtin/rebase.c:600-604, sequencer.c:5274-5284). A refusal's own `error:` line
+/// has been printed.
+fn return_to_branch(
+    repo: &gix::Repository,
+    name: &FullName,
+    tip: ObjectId,
+    onto: ObjectId,
+    expected: PreviousValue,
+) -> Result<Option<MoveRefusal>> {
+    let action = reflog_action();
+    let branch_msg = format!("{action} (finish): {} onto {onto}", name.as_bstr());
+    let head_msg = format!("{action} (finish): returning to {}", name.as_bstr());
+    let refusal = move_branch_and_head(repo, name, tip, &branch_msg, &head_msg, expected)?;
+    match &refusal {
+        Some(MoveRefusal::Branch(message)) => {
+            eprintln!("error: update_ref failed for ref '{}': {message}", name.as_bstr());
+        }
+        Some(MoveRefusal::Head(message)) => eprintln!("error: {message}"),
+        // The vendored `gix-ref` writes no reflog line for a symbolic-target update, so
+        // `HEAD`'s own log would lose the entry git ends every rebase with — the same
+        // compensation `checkout` makes.
+        None if !crate::refstore::is_reftable(repo) => {
+            super::checkout::record_head_move(repo, Some(tip), Some(tip), &head_msg);
+        }
+        None => {}
+    }
+    Ok(refusal)
 }
 
 /// `rebase_write_basic_state()` (builtin/rebase.c:333) for the apply backend.
@@ -4425,18 +4206,12 @@ struct ApplyState {
 
 fn read_apply_state(repo: &gix::Repository) -> Result<ApplyState> {
     let dir = rebase_apply_dir(repo);
-    let read = |name: &str| -> Result<String> {
-        Ok(std::fs::read_to_string(dir.join(name))
-            .map_err(|e| anyhow!("could not read '{}': {e}", dir.join(name).display()))?
-            .trim_end_matches('\n')
-            .to_string())
-    };
-    let head_name = read("head-name")?;
+    let (head_name, onto, orig_head) = read_basic_commits(repo, &dir)?;
     let rr = std::fs::read_to_string(dir.join("allow_rerere_autoupdate")).ok();
     Ok(ApplyState {
-        head_name: (head_name != "detached HEAD").then_some(head_name),
-        onto: ObjectId::from_hex(read("onto")?.as_bytes())?,
-        orig_head: ObjectId::from_hex(read("orig-head")?.as_bytes())?,
+        head_name: head_name.starts_with("refs/").then_some(head_name),
+        onto,
+        orig_head,
         quiet: dir.join("quiet").exists(),
         verbose: dir.join("verbose").exists(),
         rerere_autoupdate: rr.map(|s| s.trim() == "--rerere-autoupdate"),
@@ -4461,8 +4236,12 @@ fn rebase_apply_resume(repo: &gix::Repository, action: ModeOption) -> Result<Exi
             return Ok(ExitCode::from(1));
         }
     }
-    let st = read_apply_state(repo)?;
     let dir = rebase_apply_dir(repo);
+    if matches!(action, ModeOption::Abort | ModeOption::Skip) {
+        // `rerere_clear(&merge_rr)` comes before the state is read (builtin/rebase.c:1388, :1403).
+        super::rerere::rerere_clear(repo)?;
+        let _ = std::fs::remove_file(repo.git_dir().join("MERGE_RR"));
+    }
     match action {
         ModeOption::Quit => {
             // `ACTION_QUIT`: `save_autostash(state_dir_path("autostash", &options))`
@@ -4473,15 +4252,15 @@ fn rebase_apply_resume(repo: &gix::Repository, action: ModeOption) -> Result<Exi
             return Ok(ExitCode::SUCCESS);
         }
         ModeOption::Abort => {
-            // `rerere_clear(&merge_rr)`.
-            super::rerere::rerere_clear(repo)?;
-            let _ = std::fs::remove_file(repo.git_dir().join("MERGE_RR"));
-            reset_to_orig_head(repo, st.orig_head, st.head_name.as_deref())?;
+            let st = read_apply_state(repo)?;
+            if !reset_to_orig_head(repo, st.orig_head, st.head_name.as_deref())? {
+                return Err(could_not_move_back(st.orig_head));
+            }
             // `remove_branch_state(the_repository, 0)` (branch.c:874-879), its
             // `save_autostash_ref(r, "MERGE_AUTOSTASH")` included, then `finish_rebase()`'s
-            // `refs_delete_ref(…, "REBASE_HEAD", …)` (builtin/rebase.c:564).
+            // two deletions (builtin/rebase.c:563-566).
             super::reset::remove_branch_state(repo, false)?;
-            let _ = crate::refstore::state_ref_delete(repo, "REBASE_HEAD", "");
+            finish_rebase_refs(repo);
             // `finish_rebase()` (builtin/rebase.c) is what `ACTION_ABORT` ends in, and it
             // runs `apply_autostash(state_dir_path("autostash", opts))` *before*
             // `remove_dir_recursively(state_dir)` — the snapshot's only reference lives in
@@ -4498,6 +4277,10 @@ fn rebase_apply_resume(repo: &gix::Repository, action: ModeOption) -> Result<Exi
         _ => {}
     }
 
+    if action == ModeOption::Skip {
+        discard_stopped_instruction(repo)?;
+    }
+    let st = read_apply_state(repo)?;
     let a = AmRun {
         repo,
         onto: st.onto,
@@ -4511,22 +4294,16 @@ fn rebase_apply_resume(repo: &gix::Repository, action: ModeOption) -> Result<Exi
         quiet: st.quiet,
         head_name: st.head_name.clone(),
     };
-    // Carried across the resume so `finish_rebase()` can put it back when the replay
-    // finally lands, and re-written when this attempt stops again.
+    // Read before the session directory goes, for `finish_rebase()` to put back.
     let autostash = read_autostash_in(&dir);
     let skip = action == ModeOption::Skip;
-    if skip {
-        // `ACTION_SKIP`'s `reset_head(RESET_HEAD_HARD)` before the `am --skip`:
-        // `am` does its own `clean_index`, but git discards the worktree here
-        // first so a half-applied patch cannot survive into the next one.
-        super::rerere::rerere_clear(repo)?;
-        let _ = std::fs::remove_file(repo.git_dir().join("MERGE_RR"));
-    }
     match run_am_resume(&a, skip)? {
         AmOutcome::Done(tip) => {
-            move_to_original_branch(repo, tip, st.head_name.as_deref(), st.onto)?;
-            let _ = crate::refstore::state_ref_delete(repo, "REBASE_HEAD", "");
-            let _ = crate::refstore::state_ref_delete(repo, "AUTO_MERGE", "");
+            if !move_to_original_branch(repo, tip, st.head_name.as_deref(), st.onto)? {
+                return Ok(ExitCode::from(1));
+            }
+            finish_rebase_refs(repo);
+            let _ = std::fs::remove_dir_all(&dir);
             // `finish_rebase()`'s `apply_autostash(state_dir_path("autostash", opts))`: the
             // replay is done, so the snapshot goes back on top of the rebased tree.
             if let Some(oid) = autostash {
@@ -4535,25 +4312,9 @@ fn rebase_apply_resume(repo: &gix::Repository, action: ModeOption) -> Result<Exi
             super::maintenance::run_auto_maintenance(repo, st.quiet)?;
             Ok(ExitCode::SUCCESS)
         }
-        AmOutcome::Stopped(code) => {
-            rebase_write_basic_state_apply(
-                &dir,
-                st.head_name.as_deref(),
-                st.onto,
-                st.orig_head,
-                st.quiet,
-                st.verbose,
-                st.rerere_autoupdate,
-            )?;
-            // Still stopped: the reference has to survive into the next resume.
-            if let Some(oid) = autostash {
-                write_autostash_in(&dir, oid)?;
-            }
-            // `return !!ret` again: a resumed apply-backend rebase that stops
-            // reports 1, not `git am`'s 128.
-            let _ = code;
-            Ok(ExitCode::from(1))
-        }
+        // `run_am()` hands a resumed `am`'s status straight back (builtin/rebase.c:632-651) and the
+        // session directory stays as `am` left it; `return !!ret` makes the status 1.
+        AmOutcome::Stopped(_) => Ok(ExitCode::from(1)),
     }
 }
 
@@ -4565,30 +4326,11 @@ fn move_to_original_branch(
     tip: ObjectId,
     head_name: Option<&str>,
     onto: ObjectId,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(name) = head_name else {
-        return Ok(()); /* nothing to move back to */
+        return Ok(true); /* nothing to move back to */
     };
-    let full = full_name(name)?;
-    repo.edit_reference(RefEdit {
-        change: Change::Update {
-            log: LogChange {
-                mode: RefLog::AndReference,
-                force_create_reflog: false,
-                message: format!("{} (finish): {name} onto {onto}", reflog_action()).into(),
-            },
-            expected: PreviousValue::Any,
-            new: Target::Object(tip),
-        },
-        name: full.clone(),
-        deref: false,
-    })?;
-    let message = format!("{} (finish): returning to {name}", reflog_action());
-    set_head(repo, Target::Symbolic(full), &message)?;
-    if !crate::refstore::is_reftable(repo) {
-        super::checkout::record_head_move(repo, Some(tip), Some(tip), &message);
-    }
-    Ok(())
+    Ok(return_to_branch(repo, &full_name(name)?, tip, onto, PreviousValue::Any)?.is_none())
 }
 
 /// Everything `do_interactive_rebase()` carries into `complete_action()`.
@@ -4735,7 +4477,7 @@ fn sequencer_rebase(start: SequencerStart<'_>) -> Result<ExitCode> {
             // git's `res == -4`: the sheet is unusable, but the rebase is
             // already checked out at `<onto>` so the user can fix it with
             // `--edit-todo`. Checking out first keeps the two in step.
-            checkout_onto(repo, &start)?;
+            checkout_onto(repo, &start, start.state.onto)?;
             return Ok(ExitCode::from(1));
         }
     };
@@ -4758,29 +4500,9 @@ fn sequencer_rebase(start: SequencerStart<'_>) -> Result<ExitCode> {
     // The reflog names `<onto>` as the caller spelled it (sequencer.c:4875 passes
     // `onto_name`, not the id), even when `skip_unnecessary_picks()` has advanced the
     // base past it — the entry describes the rebase, not the commit it landed on.
-    let onto_label = start.onto_spec.to_string();
-    // `checkout_onto()`'s `reset_head()` gate (sequencer.c:4879-4883): the
-    // sequencer state it has already written is torn down and the autostash put
-    // back, then `error(_("could not detach HEAD"))`. See [`detach_blocked`].
-    if detach_blocked(repo, start.old_index, base)? {
-        eprintln!("error: could not detach HEAD");
-        finish_early(repo, start.autostash)?;
+    if !checkout_onto(repo, &start, base)? {
         return Ok(ExitCode::from(1));
     }
-    write_orig_head(repo, start.state.orig_head)?;
-    // `reset_working_tree()` hands the hook the `HEAD` it read before moving it
-    // (reset.c:126-128, :80-83), not `<orig-head>`: `rebase <upstream> <branch>`
-    // has not switched to `<branch>` yet.
-    let head_before = repo.head_id().ok().map(|id| id.detach());
-    set_head_expecting(
-        repo,
-        Target::Object(base),
-        &format!("{} (start): checkout {onto_label}", reflog_action()),
-        head_old_value(repo),
-    )?;
-    let should_interrupt = AtomicBool::new(false);
-    update_clean_worktree(repo, start.old_index, base, &should_interrupt)?;
-    run_post_checkout(repo, head_before, base);
     // `complete_action()`'s `require_clean_work_tree(r, "rebase", NULL, 1, 1)` after
     // `checkout_onto()` (sequencer.c:6774-6778): its refresh writes the index the
     // checkout left back: that index is an `unpack_trees()` result, whose `cache_changed`
@@ -4978,29 +4700,67 @@ fn finish_early(repo: &gix::Repository, autostash: Option<ObjectId>) -> Result<(
     Ok(())
 }
 
-/// `checkout_onto()` on the `res == -4` path: the sheet was rejected, but the
-/// state directory stays so `--edit-todo` can fix it, and `HEAD` is detached at
-/// `<onto>` so the two agree.
-fn checkout_onto(repo: &gix::Repository, start: &SequencerStart<'_>) -> Result<()> {
-    // The same `reset_head()` gate the ordinary start goes through: a refused
-    // checkout leaves `ORIG_HEAD` and `HEAD` alone (sequencer.c:4879-4883).
-    if detach_blocked(repo, start.old_index, start.state.onto)? {
-        eprintln!("error: could not detach HEAD");
-        return Ok(());
+/// `checkout_up_to_date()` (builtin/rebase.c:857-877): the worktree and index, then the
+/// branch and `HEAD` — both logged even when neither moves — then `post-checkout`.
+fn checkout_up_to_date(repo: &gix::Repository, branch: Option<&FullName>, to: ObjectId, requested: &str) -> Result<bool> {
+    if crate::lock::report_held_index_lock(repo) {
+        return Ok(false);
     }
-    write_orig_head(repo, start.state.orig_head)?;
-    // The `HEAD` `reset_working_tree()` read before moving it (reset.c:126-128, :80-83).
+    let old_index = repo.index_or_load_from_head()?.into_owned();
+    if detach_blocked(repo, &old_index, to)? {
+        return Ok(false);
+    }
+    crate::lock::mark_state_changed();
     let head_before = repo.head_id().ok().map(|id| id.detach());
-    set_head_expecting(
-        repo,
-        Target::Object(start.state.onto),
-        &format!("{} (start): checkout {}", reflog_action(), start.onto_spec),
-        head_old_value(repo),
-    )?;
-    let should_interrupt = AtomicBool::new(false);
-    update_clean_worktree(repo, start.old_index, start.state.onto, &should_interrupt)?;
-    run_post_checkout(repo, head_before, start.state.onto);
-    Ok(())
+    update_clean_worktree(repo, &old_index, to, &AtomicBool::new(false))?;
+    let head_msg = format!("{}: checkout {requested}", reflog_action());
+    let Some(name) = branch else {
+        return move_detached_head(repo, &HeadMove { oid: to, orig_head: None, head_msg: &head_msg, run_hook: true });
+    };
+    let on_branch = repo.head_name()?.as_ref() == Some(name);
+    match move_branch_and_head(repo, name, to, &head_msg, &head_msg, PreviousValue::Any)? {
+        Some(MoveRefusal::Branch(message)) => {
+            // `refs_update_ref()` answers 1 and only a negative answer is a failure.
+            eprintln!("error: update_ref failed for ref '{}': {message}", name.as_bstr());
+            return Ok(true);
+        }
+        Some(MoveRefusal::Head(message)) => {
+            eprintln!("error: {message}");
+            return Ok(false);
+        }
+        None => {}
+    }
+    // With `HEAD` on the branch, `split_head_update()` has logged the branch's update there, and
+    // the symref update logs the same line again; `record_head_move()` takes the two for one.
+    if on_branch && !crate::refstore::is_reftable(repo) {
+        super::checkout::append_head_log(repo, head_before, Some(to), &head_msg);
+    }
+    run_post_checkout(repo, head_before, to);
+    Ok(true)
+}
+
+/// `checkout_onto()` (sequencer.c:4962-4986): `reset_working_tree()` takes the index lock,
+/// writes the worktree and the index of `onto`, and only then `ORIG_HEAD` and the detached
+/// `HEAD` (reset.c:91-196). When any of that is refused — see [`detach_blocked`] — the
+/// autostash is put back, the sequencer state torn down, and the answer is `false`.
+fn checkout_onto(repo: &gix::Repository, start: &SequencerStart<'_>, onto: ObjectId) -> Result<bool> {
+    let detached = !crate::lock::report_held_index_lock(repo) && !detach_blocked(repo, start.old_index, onto)? && {
+        update_clean_worktree(repo, start.old_index, onto, &AtomicBool::new(false))?;
+        move_detached_head(
+            repo,
+            &HeadMove {
+                oid: onto,
+                orig_head: Some(start.state.orig_head),
+                head_msg: &format!("{} (start): checkout {}", reflog_action(), start.onto_spec),
+                run_hook: true,
+            },
+        )?
+    };
+    if !detached {
+        finish_early(repo, start.autostash)?;
+        eprintln!("error: could not detach HEAD");
+    }
+    Ok(detached)
 }
 
 /// git writes `ORIG_HEAD` only once it commits to actually rebasing. It is a
@@ -5074,6 +4834,23 @@ fn short_revisions(repo: &gix::Repository, upstream: Option<ObjectId>, head: Obj
         None => short_head,
     }
 }
+
+/// `ACTION_SKIP`'s `reset_working_tree(HARD | UPDATE_HEAD)` and `remove_branch_state()`, which
+/// come before the state directory is read (builtin/rebase.c:1390-1394): the worktree and index
+/// go back to the tip the rebase had reached, and the merge state the stop recorded goes with the
+/// instruction being thrown away — `CHERRY_PICK_HEAD`, `AUTO_MERGE`, `SQUASH_MSG` and every
+/// `MERGE_*` file (branch.c:863-879). `REBASE_HEAD` stays, naming the skipped commit.
+fn discard_stopped_instruction(repo: &gix::Repository) -> Result<()> {
+    if crate::lock::report_held_index_lock(repo) {
+        crate::git_fatal!("could not discard worktree changes");
+    }
+    crate::lock::mark_state_changed();
+    let old = repo.index_or_load_from_head()?.into_owned();
+    let tip_tree = repo.head_commit()?.tree_id()?.detach();
+    restore_worktree_to_tree(repo, &old, tip_tree, &AtomicBool::new(false))?;
+    super::reset::remove_branch_state(repo, false)
+}
+
 /// `git rebase --continue` / `--skip`.
 ///
 /// `sequencer_continue()`: read the state and the remaining instruction stream,
@@ -5104,11 +4881,13 @@ fn rebase_continue(repo: &gix::Repository, skip: bool) -> Result<ExitCode> {
     // `ACTION_SKIP` opens with `rerere_clear(the_repository, &merge_rr)`.
     if skip {
         super::rerere::rerere_clear(repo)?;
+        discard_stopped_instruction(repo)?;
     }
     // `ACTION_CONTINUE` refreshes the index and writes it back when that moved stat data
     // or an entry is racily clean (builtin/rebase.c:1367-1374); the `cache_changed` the
     // refresh leaves in core is still set when `sequencer_continue()` refreshes again.
-    let mut cache_changed = false;
+    // `ACTION_SKIP`'s `reset_working_tree()` is an `unpack_trees()`, which leaves it set too.
+    let mut cache_changed = skip;
     if !skip {
         cache_changed = super::status::refresh_and_update_index_if_able(repo, false)?;
         let (unstaged, _staged, conflicts) = dirty_state(repo)?;
@@ -5164,25 +4943,6 @@ fn rebase_continue(repo: &gix::Repository, skip: bool) -> Result<ExitCode> {
     let stopped = read_stopped_sha(repo);
     let next_is_fixup = peek_command(&list, 0).is_some_and(|c| c.is_fixup());
 
-    if skip {
-        // Discard the stopped instruction's half-applied work: restore the
-        // worktree and index to the tip the rebase had reached.
-        let old = repo.index_or_load_from_head()?.into_owned();
-        let tip = repo.head_id()?.detach();
-        let tip_tree = repo.find_commit(tip)?.tree_id()?.detach();
-        restore_worktree_to_tree(repo, &old, tip_tree, &seq.should_interrupt)?;
-        // `ACTION_SKIP`'s `reset_working_tree()` is an `unpack_trees()`, which leaves the
-        // in-core index changed.
-        cache_changed = true;
-        // `remove_branch_state(the_repository, 0)` (builtin/rebase.c:1394,
-        // branch.c:863-879) — the merge state the stop recorded belongs to the
-        // instruction being thrown away: `CHERRY_PICK_HEAD`, `AUTO_MERGE`,
-        // `SQUASH_MSG` and every `MERGE_*` file, which includes the `MERGE_HEAD`
-        // and `MERGE_MODE` a stopped `merge` instruction left. `REBASE_HEAD` is
-        // *not* dropped here: stock leaves it naming the skipped commit, and this
-        // measured the same.
-        super::reset::remove_branch_state(repo, false)?;
-    }
     // `ACTION_SKIP` falls through to `sequencer_continue()` (builtin/rebase.c:
     // 1385-1397), so a skip reaches `commit_staged_changes()` too — with a clean
     // index, which is where a skipped fixup/squash is taken back off the chain
@@ -5301,7 +5061,10 @@ impl Sequencer<'_> {
 
         if is_clean {
             let git_dir = repo.git_dir();
-            let _ = crate::refstore::state_ref_delete(repo, "CHERRY_PICK_HEAD", "");
+            // `refs_ref_exists(…, "CHERRY_PICK_HEAD") && refs_delete_ref(…)` (sequencer.c:5534-5540).
+            if crate::refstore::state_ref_exists(repo, "CHERRY_PICK_HEAD") {
+                let _ = crate::refstore::state_ref_delete(repo, "CHERRY_PICK_HEAD", "");
+            }
             let _ = std::fs::remove_file(git_dir.join("MERGE_MSG"));
             if !final_fixup {
                 let _ = std::fs::remove_file(dir.join("message"));
@@ -5610,6 +5373,7 @@ impl<'r> Sequencer<'r> {
     fn run(&mut self, mut list: todo::List, start: usize, cache_changed: bool) -> Result<ExitCode> {
         // `pick_commits()` opens with `read_and_refresh_cache()` (sequencer.c:5134), over
         // the in-core index `complete_action()`'s `checkout_onto()` left changed.
+        crate::lock::mark_state_changed();
         self.refresh_index()?;
         super::cherry_pick::read_and_refresh_cache(self.repo, &mut self.index, cache_changed)?;
         self.count_progress(&list)?;
@@ -5638,13 +5402,10 @@ impl<'r> Sequencer<'r> {
             // the next instruction starts. That is why `git rebase --exec` leaves
             // none behind while a plain rebase does: the trailing `exec` clears
             // the last pick's record and writes no merge of its own.
-            let _ = std::fs::remove_file(dir.join("author-script"));
-            let git_dir = self.repo.git_dir();
-            let _ = std::fs::remove_file(git_dir.join("MERGE_HEAD"));
-            for name in ["AUTO_MERGE", "REBASE_HEAD"] {
-                let _ = crate::refstore::state_ref_delete(self.repo, name, "");
-            }
-
+            //
+            // The progress line comes first (sequencer.c:5147-5164): a deletion that
+            // dies — `core.packedRefsTimeout` and the like are first read there —
+            // dies after it.
             if item.cmd != todo::Cmd::Comment {
                 self.done_nr += 1;
                 std::fs::write(dir.join("msgnum"), format!("{}\n", self.done_nr))?;
@@ -5656,6 +5417,12 @@ impl<'r> Sequencer<'r> {
                         if self.st.verbose { "\n" } else { "\r" }
                     );
                 }
+            }
+            let _ = std::fs::remove_file(dir.join("author-script"));
+            let git_dir = self.repo.git_dir();
+            let _ = std::fs::remove_file(git_dir.join("MERGE_HEAD"));
+            for name in ["AUTO_MERGE", "REBASE_HEAD"] {
+                let _ = crate::refstore::state_ref_delete(self.repo, name, "");
             }
 
             let step = match item.cmd {
@@ -6095,6 +5862,11 @@ impl<'r> Sequencer<'r> {
         // index write after the merge compares a racily clean entry's content again
         // (read-cache.c:2916-2917), reading `.gitattributes` as the merge left it.
         self.index = repo.index_or_load_from_head()?.into_owned();
+        // `repo_hold_locked_index(r, &index_lock, LOCK_REPORT_ON_ERROR) < 0` (sequencer.c:760, and
+        // `checkout_fast_forward()`'s, merge.c:65): nothing is merged and the pick is rescheduled.
+        if child_strategy.is_none() && crate::lock::report_held_index_lock(repo) {
+            return Err(Reschedule.into());
+        }
         let applied = match child_strategy {
             Some(strategy) => {
                 let xopts: Vec<&str> =
@@ -6178,15 +5950,16 @@ impl<'r> Sequencer<'r> {
             .emit("merge.renamelimit");
         }
         self.index = applied.index;
+        // `merge_switch_to_result()` records the merged tree as `AUTO_MERGE`, clean or not
+        // (merge-ort.c:4959-4971), before `do_recursive_merge()` writes the index
+        // (sequencer.c:800-801). `do_pick_commit()` takes its fast-forward arm before any merge,
+        // and a `merge-<strategy>` child never reaches that function, so neither leaves one.
+        if !fast_forward && child_strategy.is_none() {
+            crate::merge_apply::write_auto_merge(repo, applied.tree_id)?;
+        }
         crate::index_racy::write(repo, &mut self.index)?;
 
         if !applied.conflicts.is_empty() {
-            // `merge_switch_to_result()` records the merged tree as `AUTO_MERGE`
-            // whether or not the merge came out clean (merge-ort.c:4702-4707) —
-            // a conflicted pick is precisely when `git diff AUTO_MERGE` is worth
-            // having, and `sequencer_post_commit_cleanup()` is what removes it
-            // again once the stop is over.
-            crate::merge_apply::write_auto_merge(repo, applied.tree_id)?;
             // `append_conflicts_hint()` reads the **index**, not the conflict
             // messages: a rename/rename leaves three unmerged paths behind one
             // `CONFLICT (rename/rename)` line and a directory rename leaves the
@@ -6206,22 +5979,6 @@ impl<'r> Sequencer<'r> {
             );
         }
 
-        // `merge_switch_to_result()`'s `write_auto_merge` region — but only for
-        // a pick that git really merged. `do_pick_commit()` tests the
-        // fast-forward arm *before* `do_recursive_merge()` and `goto leave`s
-        // through `fast_forward_to()`, so no merge-ort runs and no `AUTO_MERGE`
-        // is written; this port runs the merge either way (it is what keeps the
-        // worktree and index in step) and so has to withhold the record here
-        // instead. Observable: `git rebase --onto main HEAD~1` leaves none while
-        // `git rebase -f HEAD~1`, whose `-f` clears `allow_ff`, leaves the last
-        // pick's tree.
-        //
-        // A `merge-<strategy>` child is excluded for the same reason: the file is
-        // `merge_switch_to_result()`'s, and that function belongs to merge-ort —
-        // a strategy run out of process never reaches it and leaves none.
-        if !fast_forward && child_strategy.is_none() {
-            crate::merge_apply::write_auto_merge(repo, applied.tree_id)?;
-        }
         if fast_forward {
             // `do_pick_commit()` takes its fast-forward arm *before* any merge
             // runs, so nothing has written `MERGE_MSG` by this point. This port
@@ -6382,8 +6139,10 @@ impl<'r> Sequencer<'r> {
             })?
             .detach();
         // `update_head_with_reflog(current_head, …)` (sequencer.c:1261-1297, :1693): the
-        // transaction carries the `HEAD` the pick was made on as its old value.
-        set_head_expecting(
+        // transaction carries the `HEAD` the pick was made on as its old value. A refusal is
+        // `error("%s", err.buf)`, and `do_pick_commit()` turns it into a stop, not a
+        // reschedule: `res = !!res` (:2570).
+        let moved = set_head_expecting(
             repo,
             Target::Object(new),
             &gix::reference::log::message(
@@ -6393,7 +6152,21 @@ impl<'r> Sequencer<'r> {
             )
             .to_string(),
             PreviousValue::MustExistAndMatch(Target::Object(head)),
-        )?;
+        );
+        if let Err(e) = moved {
+            let Some(refusal) = crate::fatal::ref_update_refusal(&e) else {
+                return Err(e);
+            };
+            crate::fatal::write_report("error: ", &refusal);
+            std::fs::write(repo.git_dir().join("MERGE_MSG"), &merge_msg)?;
+            self.stop_files(&self.dir(), oid, &merge_msg, None, false, true)?;
+            eprintln!("Could not apply {short}... {}", item.arg.to_str_lossy());
+            return Ok(Step::Stop(1));
+        }
+        // A plain pick carries no `AMEND_MSG`, so only `post-commit` fires here, from
+        // `try_to_commit()` and so ahead of `do_commit()`'s clean-up (sequencer.c:1699, :1741);
+        // a `reword` adds the `amend` half below, from the `git commit --amend` it re-enters.
+        run_commit_hooks(repo, None, new);
         if is_pick_like(item.cmd) {
             crate::sequencer::delete_state_ref(repo, "CHERRY_PICK_HEAD")?;
         }
@@ -6411,11 +6184,6 @@ impl<'r> Sequencer<'r> {
         // where stock leaves none. The in-process merge never writes it on a
         // clean pick, so the removal is a no-op there.
         let _ = std::fs::remove_file(repo.git_dir().join("MERGE_MSG"));
-        // A plain pick carries no `AMEND_MSG`, so only `post-commit` fires here;
-        // a `reword` adds the `amend` half below, from the `git commit --amend`
-        // it re-enters.
-        run_commit_hooks(repo, None, new);
-
         match item.cmd {
             todo::Cmd::Reword => self.reword(item, &commit, &short, Some(&merge_msg)),
             // `error_with_patch(r, commit, …)` (sequencer.c:4965) is handed
@@ -7819,7 +7587,7 @@ impl<'r> Sequencer<'r> {
         }
         // A child process of its own as far as hook advice and the hook config
         // cache are concerned.
-        let out = crate::hooks::as_child_process(|| super::commit::commit(args));
+        let out = super::replay_commit::commit_child(args);
         for (k, v) in restore {
             unsafe {
                 match v {
@@ -7840,35 +7608,12 @@ impl<'r> Sequencer<'r> {
         let tip = repo.head_id()?.detach();
         let label = if self.st.head_name != "detached HEAD" {
             let name = full_name(&self.st.head_name)?;
-            let label = name.as_bstr().to_string();
-            repo.edit_reference(RefEdit {
-                change: Change::Update {
-                    log: LogChange {
-                        mode: RefLog::AndReference,
-                        force_create_reflog: false,
-                        message: format!(
-                            "{} (finish): {} onto {}",
-                            reflog_action(),
-                            name.as_bstr(),
-                            self.st.onto
-                        )
-                        .into(),
-                    },
-                    expected: PreviousValue::MustExistAndMatch(Target::Object(self.st.orig_head)),
-                    new: Target::Object(tip),
-                },
-                name: name.clone(),
-                deref: false,
-            })?;
-            let message = format!("{} (finish): returning to {label}", reflog_action());
-            set_head(repo, Target::Symbolic(name), &message)?;
-            // The vendored `gix-ref` writes no reflog line for a symbolic-target
-            // update, so `HEAD`'s own log would lose the entry git ends every
-            // rebase with — the same compensation `checkout` makes.
-            if !crate::refstore::is_reftable(repo) {
-                super::checkout::record_head_move(repo, Some(tip), Some(tip), &message);
+            let expected = PreviousValue::MustExistAndMatch(Target::Object(self.st.orig_head));
+            if let Some(refusal) = return_to_branch(repo, &name, tip, self.st.onto, expected)? {
+                refusal.report_sequencer(name.as_bstr());
+                return Ok(ExitCode::from(1));
             }
-            label
+            name.as_bstr().to_string()
         } else {
             "detached HEAD".to_string()
         };
@@ -8320,25 +8065,6 @@ fn set_head_expecting(repo: &gix::Repository, target: Target, message: &str, exp
     if !crate::refstore::is_reftable(repo) {
         super::checkout::record_head_move(repo, from, to, message);
     }
-    Ok(())
-}
-
-/// `refs_update_symref(…, "HEAD", <branch>, msg)` in a reftable repository,
-/// where the store logs the update itself.
-fn update_head_symref(repo: &gix::Repository, branch: gix::refs::FullName, message: &str) -> Result<()> {
-    repo.edit_reference(RefEdit {
-        change: Change::Update {
-            log: LogChange {
-                mode: RefLog::AndReference,
-                force_create_reflog: false,
-                message: message.into(),
-            },
-            expected: PreviousValue::Any,
-            new: Target::Symbolic(branch),
-        },
-        name: full_name("HEAD")?,
-        deref: false,
-    })?;
     Ok(())
 }
 

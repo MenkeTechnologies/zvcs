@@ -902,14 +902,11 @@ pub fn reset(args: &[String]) -> Result<ExitCode> {
     // Serialize the whole read-modify-write; held for the rest of the function.
     let _lock = crate::lock::RepoLock::acquire(repo.git_dir());
     // `repo_hold_locked_index(the_repository, &lock, LOCK_DIE_ON_ERROR)` (builtin/reset.c:491)
-    // comes before the reset touches the work tree or a ref. The lock is only probed here and
-    // let go again: the index write takes it for itself.
+    // comes before the reset touches the work tree or a ref: a run that is refused, and queued,
+    // starts over from the `HEAD` its `HEAD~1` was typed against. The lock is only asked about
+    // here: the index write takes it for itself.
     if mode != ResetMode::Soft {
-        drop(gix::lock::File::acquire_to_update_resource(
-            repo.index_path(),
-            gix::lock::acquire::Fail::Immediately,
-            None,
-        )?);
+        crate::lock::ensure_index_unlocked(&repo)?;
     }
 
     // Capture the pre-reset index (worktree stats + tracked set) before mutating.
@@ -1113,6 +1110,7 @@ pub fn reset(args: &[String]) -> Result<ExitCode> {
     }
 
     match mode {
+        // The index came before the ref move.
         ResetMode::Soft | ResetMode::Mixed => {}
         ResetMode::Hard => {
             // `print_new_head_line()` sits inside the same `!unborn` guard as

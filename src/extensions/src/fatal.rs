@@ -538,25 +538,46 @@ pub fn lock_held_fatal(err: &anyhow::Error) -> Option<String> {
 /// handed back (see `crate::lock::is_ref_race` for why each has to be named).
 fn locked_ref_name(err: &anyhow::Error) -> Option<String> {
     use gix::refs::file::transaction::prepare::Error as Prepare;
-    fn name(e: &Prepare) -> Option<String> {
-        match e {
-            Prepare::LockAcquire { full_name, .. } => Some(full_name.to_string()),
-            _ => None,
-        }
+    match ref_prepare_error(err)? {
+        Prepare::LockAcquire { full_name, .. } => Some(full_name.to_string()),
+        _ => None,
     }
+}
+
+/// The failure of a ref transaction's prepare step, from whichever carrier wraps it.
+fn ref_prepare_error(err: &anyhow::Error) -> Option<&gix::refs::file::transaction::prepare::Error> {
     err.chain().find_map(|e| {
-        if let Some(p) = e.downcast_ref::<Prepare>() {
-            return name(p);
+        if let Some(p) = e.downcast_ref::<gix::refs::file::transaction::prepare::Error>() {
+            return Some(p);
         }
-        match e.downcast_ref::<gix::reference::edit::Error>() {
-            Some(gix::reference::edit::Error::FileTransactionPrepare(p)) => return name(p),
-            _ => {}
+        if let Some(gix::reference::edit::Error::FileTransactionPrepare(p)) =
+            e.downcast_ref::<gix::reference::edit::Error>()
+        {
+            return Some(p);
         }
         match e.downcast_ref::<gix::commit::Error>() {
-            Some(gix::commit::Error::ReferenceEdit(gix::reference::edit::Error::FileTransactionPrepare(p))) => name(p),
+            Some(gix::commit::Error::ReferenceEdit(gix::reference::edit::Error::FileTransactionPrepare(p))) => Some(p),
             _ => None,
         }
     })
+}
+
+/// What `ref_transaction_commit()` leaves in `err` when another process is in the way: the
+/// held lock of [`lock_held_fatal`], or the moved value of `check_old_oid()`
+/// (refs/files-backend.c:2634-2665). `None` for any other failure.
+pub fn ref_update_refusal(err: &anyhow::Error) -> Option<String> {
+    use gix::refs::file::transaction::prepare::Error as Prepare;
+    if let Some(message) = lock_held_fatal(err) {
+        return Some(message);
+    }
+    match ref_prepare_error(err)? {
+        Prepare::ReferenceOutOfDate { full_name, expected, actual } => Some(format!(
+            "cannot lock ref '{full_name}': is at {} but expected {}",
+            actual.try_id()?,
+            expected.try_id()?
+        )),
+        _ => None,
+    }
 }
 
 /// `EEXIST`, the errno `O_EXCL` answers with; 17 on every platform this port targets.

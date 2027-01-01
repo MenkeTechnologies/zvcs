@@ -786,31 +786,37 @@ fn collect_hook_roots(
     if expire == 0 {
         return Ok(());
     }
-    let hooks = configured_hooks(repo);
-    if hooks.is_empty() {
-        return Ok(());
-    }
-
-    let hash = repo.object_hash();
-    for hook in hooks {
-        let Some(output) = run_recent_objects_hook(&hook) else {
-            eprintln!("fatal: unable to enumerate additional recent objects");
+    match gc_recent_objects(repo) {
+        // "Objects which cannot be found in the repository are ignored."
+        Ok(ids) => roots.extend(ids.into_iter().filter(|id| repo.has_object(*id))),
+        Err(message) => {
+            eprintln!("fatal: {message}");
             return Err(ExitCode::from(128));
-        };
-        for line in output.lines() {
-            let Ok(oid) = ObjectId::from_hex(line.as_bytes()) else {
-                eprintln!("error: invalid extra cruft tip: '{line}'");
-                eprintln!("fatal: unable to enumerate additional recent objects");
-                return Err(ExitCode::from(128));
-            };
-            if oid.kind() != hash || !repo.has_object(oid) {
-                // "Objects which cannot be found in the repository are ignored."
-                continue;
-            }
-            roots.push(oid);
         }
     }
     Ok(())
+}
+
+/// `load_gc_recent_objects()` (reachable.c:164-181): the ids every
+/// `gc.recentObjectsHook` prints. `Err` is the `fatal:` body of a hook that
+/// fails or prints something else, whose own `error:` line is already out.
+pub(super) fn gc_recent_objects(repo: &gix::Repository) -> std::result::Result<Vec<ObjectId>, String> {
+    let failed = || "unable to enumerate additional recent objects".to_string();
+    let hash = repo.object_hash();
+    let mut ids = Vec::new();
+    for hook in configured_hooks(repo) {
+        for line in run_recent_objects_hook(&hook).ok_or_else(failed)?.lines() {
+            match ObjectId::from_hex(line.as_bytes()) {
+                Ok(id) if id.kind() == hash => ids.push(id),
+                Ok(_) => {}
+                Err(_) => {
+                    eprintln!("error: invalid extra cruft tip: '{line}'");
+                    return Err(failed());
+                }
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Every `gc.recentObjectsHook` value in the merged config, in order — git reads
@@ -1295,31 +1301,6 @@ pub(super) fn loose_object_ids(repo: &gix::Repository, objdir: &Path) -> Vec<Obj
             }
         }
     }
-    out
-}
-
-/// Every object this repository's own store holds, loose or packed.
-///
-/// This is what `pack-objects --keep-unreachable` / `--pack-loose-unreachable` enumerate
-/// beyond the traversal: the objects that exist but nothing reaches. Alternates are not
-/// included — a repack rewrites this repository's store and must not absorb one it merely
-/// borrows from.
-pub(super) fn all_object_ids(repo: &gix::Repository, objdir: &Path) -> Vec<ObjectId> {
-    let mut out = loose_object_ids(repo, objdir);
-    let pack_dir = objdir.join("pack");
-    if let Some(names) = read_dir_raw(&pack_dir) {
-        for name in names {
-            let name = name.to_string_lossy().into_owned();
-            if !name.ends_with(".idx") {
-                continue;
-            }
-            if let Ok(index) = pack::index::File::at(pack_dir.join(&name), repo.object_hash()) {
-                out.extend(index.iter().map(|e| e.oid));
-            }
-        }
-    }
-    out.sort();
-    out.dedup();
     out
 }
 

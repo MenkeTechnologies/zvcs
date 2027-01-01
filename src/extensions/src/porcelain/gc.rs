@@ -873,7 +873,14 @@ pub fn gc(args: &[String]) -> Result<ExitCode> {
     // child's stderr, so the child's line is rendered here, in its place, before
     // `gc`'s own. An error that is neither of git's two shapes is this port
     // speaking for itself and is left to the caller to render as such.
-    if let Err(err) = repack_cmd.as_ref().map(|cmd| super::repack::repack(&cmd.argv)).transpose() {
+    let repacked = repack_cmd.as_ref().map(|cmd| super::repack::repack(&cmd.argv)).transpose();
+    if matches!(&repacked, Ok(Some(code)) if *code != ExitCode::SUCCESS) {
+        // The child has printed its own `fatal:` and only exits nonzero; the
+        // objects it did not pack must not reach the `prune` below.
+        report_failed_child();
+        return Err(anyhow::Error::new(crate::fatal::Silent(crate::fatal::EXIT_FATAL)));
+    }
+    if let Err(err) = repacked {
         // An index the `pack-objects` grandchild cannot decode for `--indexed-objects`
         // is `do_read_index()`'s `die()` in that child (read-cache.c:1826).
         let index_fatal = crate::fatal::index_entry_format_fatal(&err);
@@ -960,17 +967,6 @@ pub fn gc(args: &[String]) -> Result<ExitCode> {
         && !super::commit_graph::replacements_in_use(&repo)
     {
         super::commit_graph::commit_graph(&["write".to_string(), "--reachable".to_string()])?;
-    }
-
-    // `repack` refreshes `objects/info/packs` at the end of a successful run
-    // unless `repack.updateServerInfo` turns it off.
-    if !precious
-        && repo
-        .config_snapshot()
-        .boolean("repack.updateServerInfo")
-        .unwrap_or(true)
-    {
-        super::update_server_info::update_server_info(&["update-server-info".to_string()])?;
     }
 
     // `if (!daemonized) unlink(git_path("gc.log"));` (builtin/gc.c:741-745): a

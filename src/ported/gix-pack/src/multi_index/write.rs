@@ -1,5 +1,3 @@
-use std::time::SystemTime;
-
 use crate::multi_index;
 
 mod error {
@@ -22,8 +20,28 @@ pub(crate) struct Entry {
     pub(crate) id: gix_hash::ObjectId,
     pub(crate) pack_index: u32,
     pub(crate) pack_offset: crate::data::Offset,
-    /// Used for sorting in case of duplicates
-    index_mtime: SystemTime,
+    /// `p->mtime` in whole seconds, or 0 for an entry copied out of an existing
+    /// multi-index. Used for sorting in case of duplicates.
+    pack_mtime: u64,
+    /// Whether the entry was read from the preferred pack's own index.
+    preferred: bool,
+}
+
+/// What `write_midx_internal()` has in `struct write_midx_context` when it gets
+/// to `compute_sorted_entries()` (midx-write.c:393-450, v2.56.0).
+pub struct Sources<'a> {
+    /// `ctx.m`: the multi-index whose packs and entries are carried forward
+    /// without opening the indices of its packs, and the directory they are in.
+    pub existing: Option<(&'a multi_index::File, &'a std::path::Path)>,
+    /// The `.idx` names of `existing` that are left out of the new file
+    /// (`packs_to_drop`). No entry of `existing` may refer to them.
+    pub dropped: &'a [std::path::PathBuf],
+    /// The indices of the packs `existing` does not have, in the order git
+    /// numbered them, which decides between copies of one object in packs of
+    /// the same age.
+    pub index_paths: Vec<std::path::PathBuf>,
+    /// The `.idx` file name of the pack whose copy of an object always wins.
+    pub preferred_index_name: Option<std::ffi::OsString>,
 }
 
 /// Options for use in [`multi_index::write_from_index_paths()`].
@@ -179,14 +197,14 @@ pub(super) mod function {
     use std::{
         path::PathBuf,
         sync::atomic::{AtomicBool, Ordering},
-        time::{Instant, SystemTime},
+        time::{Instant, SystemTime, UNIX_EPOCH},
     };
 
     use gix_features::progress::{Count, DynNestedProgress, Progress};
 
     use crate::{MMap, multi_index};
 
-    use super::{Entry, Error, Options, Outcome, ProgressId};
+    use super::{Entry, Error, Options, Outcome, ProgressId, Sources};
 
     /// Create a new multi-index file for writing to `out` from the pack index files at `index_paths`.
     ///
@@ -201,15 +219,64 @@ pub(super) mod function {
             bitmap_order,
         }: Options,
     ) -> Result<Outcome, Error> {
-        let out = gix_hash::io::Write::new(out, object_hash);
-        let (index_paths_sorted, index_filenames_sorted) = {
-            index_paths.sort();
-            let file_names = index_paths
-                .iter()
-                .map(|p| PathBuf::from(p.file_name().expect("file name present")))
-                .collect::<Vec<_>>();
-            (index_paths, file_names)
+        index_paths.sort();
+        let sources = Sources {
+            existing: None,
+            dropped: &[],
+            index_paths,
+            preferred_index_name: bitmap_order.as_ref().and_then(|order| order.preferred_index_name.clone()),
         };
+        write_from_sources(sources, out, progress, should_interrupt, object_hash, bitmap_order.is_some())
+    }
+
+    /// `p->mtime` of the pack beside `index`, whole seconds as `st_mtime` is.
+    fn pack_mtime(index: &std::path::Path) -> u64 {
+        index
+            .with_extension("pack")
+            .metadata()
+            .or_else(|_| index.metadata())
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// Create a new multi-index file for writing to `out` from `sources`, with the `RIDX` and `BTMP`
+    /// chunks when `reverse_index` is set and there is an object to put in them.
+    pub fn write_from_sources(
+        sources: Sources<'_>,
+        out: &mut dyn std::io::Write,
+        progress: &mut dyn DynNestedProgress,
+        should_interrupt: &AtomicBool,
+        object_hash: gix_hash::Kind,
+        reverse_index: bool,
+    ) -> Result<Outcome, Error> {
+        let Sources {
+            existing,
+            dropped,
+            index_paths,
+            preferred_index_name,
+        } = sources;
+        let out = gix_hash::io::Write::new(out, object_hash);
+        // `ctx.info`: the packs of the existing multi-index first, in its order.
+        let mut names: Vec<PathBuf> = existing.map_or_else(Vec::new, |(file, _)| file.index_names().to_vec());
+        let start_pack = names.len();
+        names.extend(
+            index_paths
+                .iter()
+                .map(|p| PathBuf::from(p.file_name().expect("file name present"))),
+        );
+        // `pack_perm`: where each pack is once they are sorted by name and the dropped ones are gone.
+        let mut by_name: Vec<usize> = (0..names.len()).filter(|&id| !dropped.contains(&names[id])).collect();
+        by_name.sort_by(|a, b| names[*a].cmp(&names[*b]));
+        let mut pack_perm = vec![u32::MAX; names.len()];
+        for (to, from) in by_name.iter().enumerate() {
+            pack_perm[*from] = to as u32;
+        }
+        let index_filenames_sorted: Vec<PathBuf> = by_name.iter().map(|id| names[*id].clone()).collect();
+        let preferred_id = preferred_index_name
+            .as_ref()
+            .and_then(|name| names.iter().position(|candidate| candidate.as_os_str() == name.as_os_str()));
 
         let entries = {
             let mut entries = Vec::new();
@@ -218,27 +285,46 @@ pub(super) mod function {
                 "Collecting entries".into(),
                 ProgressId::FromPathsCollectingEntries.into(),
             );
-            progress.init(Some(index_paths_sorted.len()), gix_features::progress::count("indices"));
+            progress.init(Some(index_paths.len()), gix_features::progress::count("indices"));
 
-            // This could be parallelized… but it's probably not worth it unless you have 500mio objects.
-            for (index_id, index) in index_paths_sorted.iter().enumerate() {
-                let mtime = index
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                let index = crate::index::File::at(index, object_hash)?;
-
+            let mut add_pack = |pack_id: usize, path: &std::path::Path| -> Result<(), Error> {
+                let index = crate::index::File::at(path, object_hash)?;
+                let pack_mtime = pack_mtime(path);
                 entries.reserve(index.num_objects() as usize);
                 entries.extend(index.iter().map(|e| Entry {
                     id: e.oid,
-                    pack_index: index_id as u32,
+                    pack_index: pack_id as u32,
                     pack_offset: e.pack_offset,
-                    index_mtime: mtime,
+                    pack_mtime,
+                    preferred: Some(pack_id) == preferred_id,
                 }));
+                Ok(())
+            };
+            // This could be parallelized… but it's probably not worth it unless you have 500mio objects.
+            for (at, path) in index_paths.iter().enumerate() {
+                add_pack(start_pack + at, path)?;
                 progress.inc();
                 if should_interrupt.load(Ordering::Relaxed) {
                     return Err(Error::Interrupted);
                 }
+            }
+            if let Some((file, dir)) = existing {
+                // `midx_fanout_add_midx_fanout_1()` skips what the preferred pack holds, as that pack's own
+                // index is read instead (midx-write.c:276-305, :360-364).
+                let preferred_id = preferred_id.filter(|id| *id < start_pack);
+                if let Some(id) = preferred_id {
+                    add_pack(id, &dir.join(&names[id]))?;
+                }
+                entries.extend((0..file.num_objects()).filter_map(|at| {
+                    let (pack_index, pack_offset) = file.pack_id_and_pack_offset_at_index(at);
+                    (Some(pack_index as usize) != preferred_id).then(|| Entry {
+                        id: file.oid_at_index(at).to_owned(),
+                        pack_index,
+                        pack_offset,
+                        pack_mtime: 0,
+                        preferred: false,
+                    })
+                }));
             }
             progress.show_throughput(start);
 
@@ -249,23 +335,17 @@ pub(super) mod function {
             // one object, the preferred pack's comes first ("Sort objects in a
             // preferred pack first when multiple copies exist"), then the newest
             // pack's, then the lowest pack id's — and dedup keeps the first.
-            let preferred: Option<u32> = bitmap_order
-                .as_ref()
-                .and_then(|order| order.preferred_index_name.as_ref())
-                .and_then(|name| {
-                    index_filenames_sorted
-                        .iter()
-                        .position(|candidate| candidate.as_os_str() == name.as_os_str())
-                })
-                .map(|at| at as u32);
-            let is_preferred = |e: &Entry| Some(e.pack_index) == preferred;
             entries.sort_by(|l, r| {
                 l.id.cmp(&r.id)
-                    .then_with(|| is_preferred(r).cmp(&is_preferred(l)))
-                    .then_with(|| l.index_mtime.cmp(&r.index_mtime).reverse())
+                    .then_with(|| r.preferred.cmp(&l.preferred))
+                    .then_with(|| r.pack_mtime.cmp(&l.pack_mtime))
                     .then_with(|| l.pack_index.cmp(&r.pack_index))
             });
             entries.dedup_by_key(|e| e.id);
+            for entry in &mut entries {
+                // An id past the packs a damaged file names has no place to go to.
+                entry.pack_index = pack_perm.get(entry.pack_index as usize).copied().unwrap_or(u32::MAX);
+            }
             progress.inc_by(entries.len());
             progress.show_throughput(start);
             if should_interrupt.load(Ordering::Relaxed) {
@@ -273,6 +353,7 @@ pub(super) mod function {
             }
             entries
         };
+        let reverse_index = reverse_index && !entries.is_empty();
 
         let mut cf = gix_chunk::file::Index::for_writing();
         cf.plan_chunk(
@@ -299,21 +380,15 @@ pub(super) mod function {
 
         // git plans `RIDX` and `BTMP` last, after the optional `LOFF`, and both
         // together (midx-write.c:1674-1682, v2.55.0).
-        let (order, bitmapped_packs) = match &bitmap_order {
-            None => (Vec::new(), Vec::new()),
-            Some(super::BitmapOrder { preferred_index_name }) => {
-                let preferred = preferred_index_name.as_ref().and_then(|name| {
-                    index_filenames_sorted
-                        .iter()
-                        .position(|candidate| candidate.as_os_str() == name.as_os_str())
-                        .map(|at| at as u32)
-                });
-                let placement: Vec<(u32, crate::data::Offset)> =
-                    entries.iter().map(|e| (e.pack_index, e.pack_offset)).collect();
-                super::pack_order(&placement, preferred, index_filenames_sorted.len())
-            }
+        let (order, bitmapped_packs) = if reverse_index {
+            let placement: Vec<(u32, crate::data::Offset)> =
+                entries.iter().map(|e| (e.pack_index, e.pack_offset)).collect();
+            let preferred = preferred_id.map(|id| pack_perm[id]);
+            super::pack_order(&placement, preferred, index_filenames_sorted.len())
+        } else {
+            (Vec::new(), Vec::new())
         };
-        if bitmap_order.is_some() {
+        if reverse_index {
             cf.plan_chunk(
                 multi_index::chunk::revindex::ID,
                 multi_index::chunk::revindex::storage_size(entries.len()),
@@ -339,7 +414,7 @@ pub(super) mod function {
         let bytes_written = multi_index::File::<MMap>::write_header(
             &mut out,
             cf.num_chunks().try_into().expect("BUG: wrote more than 256 chunks"),
-            index_paths_sorted.len() as u32,
+            index_filenames_sorted.len() as u32,
             object_hash,
         )
         .map_err(gix_hash::io::Error::from)?;

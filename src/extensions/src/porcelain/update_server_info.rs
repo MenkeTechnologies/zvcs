@@ -15,9 +15,10 @@
 //!
 //! Both are written through `update_info_file()`'s contract: without `--force`
 //! a file whose contents already match is left untouched (mtime preserved), and
-//! the pack list keeps the order of the packs already named in the old file,
-//! dropping stale entries and appending newly-seen packs after them. With
-//! `--force` the old file is ignored and the list is rebuilt from scratch.
+//! the pack list keeps the order of the packs already named in the old file and
+//! appends newly-seen packs after them, unless the old file names a pack that is
+//! gone: that makes the whole of it stale. With `--force` the old file is
+//! ignored as well and the list is rebuilt from scratch.
 //!
 //! Packs are enumerated the way `add_packed_git()` accepts them: every `*.idx`
 //! in `objects/pack` whose `.pack` sibling is a readable regular file. Packs
@@ -27,10 +28,9 @@
 //! Not covered exactly: git orders packs that appear in neither the old file nor
 //! a fixed position by `struct packed_git` pointer value — its own source calls
 //! that order arbitrary ("then it does not matter but at least keep the
-//! comparison stable"). This port orders such newcomers by file name, which is
-//! deterministic but can differ from git when two or more previously-unlisted
-//! packs are written in the same run. Everything else — the single-pack case,
-//! the "preserve existing order" case, and every `info/refs` byte — matches.
+//! comparison stable"). One `struct packed_git` is allocated per pack as it is
+//! found, so an allocator that hands out rising addresses leaves them in the
+//! order they were found, and that order is the one used here.
 //! `core.sharedRepository` widening is applied to each replacement before it is
 //! renamed into place, as `update_info_file()` does
 //! (`adjust_shared_perm(r, get_tempfile_path(f))`, server-info.c:81).
@@ -135,6 +135,17 @@ pub fn update_server_info(args: &[String]) -> Result<ExitCode> {
     }
 
     let repo = crate::setup::discover()?;
+    Ok(if update_info_files(&repo, force, &[]) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// `update_server_info()` (server-info.c:356-374), answering whether it failed.
+/// `loaded` names the packs the process had already opened before the ones there
+/// are now appeared.
+pub(super) fn update_info_files(repo: &gix::Repository, force: bool, loaded: &[String]) -> bool {
     let objdir = repo.objects.store_ref().path().to_path_buf();
 
     // `update_server_info()` runs both updaters unconditionally and ORs their
@@ -145,17 +156,17 @@ pub fn update_server_info(args: &[String]) -> Result<ExitCode> {
     // `core.sharedRepository`, where `umask`/`0`/absent all mean "not shared" and so
     // widen nothing. A value this build cannot read is left as not-shared rather than
     // made fatal here — `git update-server-info` is not where git reports it.
-    let shared = shared_repository(&repo);
+    let shared = shared_repository(repo);
 
     let packs_path = objdir.join("info").join("packs");
-    let packs = info_packs(&objdir, force);
+    let packs = info_packs(&objdir, force, loaded);
     if let Err(reason) = write_info_file(&packs_path, &packs, force, shared) {
         report(&packs_path, &reason);
         errs = true;
     }
 
     let refs_path = repo.common_dir().join("info").join("refs");
-    match info_refs(&repo) {
+    match info_refs(repo) {
         Err(reason) => {
             report(&refs_path, &reason);
             errs = true;
@@ -168,11 +179,7 @@ pub fn update_server_info(args: &[String]) -> Result<ExitCode> {
         }
     }
 
-    Ok(if errs {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    errs
 }
 
 /// git's parse-options failure shape: an optional `error: <msg>` line followed
@@ -205,22 +212,36 @@ fn report(path: &Path, reason: &str) {
 /// single empty line, mirroring `write_pack_info_file()`.
 ///
 /// Ordering follows `compare_info()`: packs already named in the previous file
-/// keep their relative order and come first, packs that have since disappeared
-/// are dropped, and the rest follow. `--force` skips reading the old file
-/// entirely, exactly as `update_info_packs()` does.
-fn info_packs(objdir: &Path, force: bool) -> String {
-    let present = local_packs(objdir);
+/// keep their relative order and come first, and the rest follow, those in
+/// `loaded` before the others. An old file `read_pack_info_file()` finds stale
+/// (server-info.c:223-260) — one naming a pack that is gone, or with a `D` or
+/// `T` line — counts for nothing. `--force` skips reading it entirely, exactly
+/// as `update_info_packs()` does.
+fn info_packs(objdir: &Path, force: bool, loaded: &[String]) -> String {
+    let mut present = local_packs(objdir);
+    present.sort_by_key(|name| loaded.iter().position(|p| p == name).unwrap_or(usize::MAX));
     let mut ordered: Vec<String> = Vec::new();
 
     if !force {
         if let Ok(old) = fs::read_to_string(objdir.join("info").join("packs")) {
             for line in old.lines() {
                 let Some(name) = line.strip_prefix("P ") else {
+                    if line.starts_with(['D', 'T']) {
+                        ordered.clear();
+                        break;
+                    }
+                    if !line.is_empty() {
+                        eprintln!("error: unrecognized: {line}");
+                    }
                     continue;
                 };
-                if present.iter().any(|p| p == name) && !ordered.iter().any(|p| p == name) {
-                    ordered.push(name.to_string());
+                if !present.iter().any(|p| p == name) {
+                    ordered.clear();
+                    break;
                 }
+                // A pack listed twice goes where its last line puts it.
+                ordered.retain(|p| p != name);
+                ordered.push(name.to_string());
             }
         }
     }
@@ -240,20 +261,19 @@ fn info_packs(objdir: &Path, force: bool) -> String {
     out
 }
 
-/// The `<name>.pack` basenames of every pack in this object directory, in file
-/// name order. A pack counts when `<name>.idx` exists and its `.pack` sibling is
+/// The `<name>.pack` basenames of every pack in this object directory, in
+/// `readdir()` order. A pack counts when `<name>.idx` exists and its `.pack` sibling is
 /// a regular file — the pair `add_packed_git()` insists on. Alternates are not
 /// scanned, matching git's `pack_local` filter.
-fn local_packs(objdir: &Path) -> Vec<String> {
+pub(super) fn local_packs(objdir: &Path) -> Vec<String> {
     let dir = objdir.join("pack");
     let Ok(rd) = fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut names: Vec<String> = rd
+    let names: Vec<String> = rd
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    names.sort();
 
     names
         .iter()

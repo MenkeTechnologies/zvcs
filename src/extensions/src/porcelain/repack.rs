@@ -176,16 +176,13 @@
 //! # Deliberate gaps, so this doc claims no more than the code does
 //!
 //! ```text
-//!   * **`--cruft`** writes the cruft pack and its `.mtimes` sidecar, but dates
-//!     an object that came out of an existing *cruft* pack by that pack's file
-//!     mtime rather than by the stamp its `.mtimes` recorded — there is no
-//!     reader for that format here. `gc.recentObjectsHook`
-//!     (`load_gc_recent_objects()`, reachable.c:189-191) is not consulted under
-//!     `--cruft-expiration` either, so an object it would have called recent is
-//!     dated by its own mtime. `--combine-cruft-below-size` and
-//!     `--max-cruft-size` do not size or split the result: one cruft pack is
-//!     always written. `-d --expire-to=<prefix>` writes the second, limbo
-//!     cruft pack at that prefix (`cmd_repack()`, builtin/repack.c:654-689).
+//!   * **`--cruft`** writes the cruft pack and its `.mtimes` from the
+//!     enumeration `pack-objects --cruft` makes of the same lists
+//!     ([`super::pack_enumeration`]), `--combine-cruft-below-size` leaving the
+//!     larger cruft packs out of them. `--max-cruft-size` does not split the
+//!     result: one cruft pack is always written. `-d --expire-to=<prefix>`
+//!     writes the second, limbo cruft pack at that prefix (`cmd_repack()`,
+//!     builtin/repack.c:654-689).
 //!   * **`--max-pack-size`** does not split the output; one pack is always
 //!     written. Its diagnostics *are* reproduced: a value below 1 MiB warns
 //!     `warning: minimum pack size limit is 1 MiB`, and `pack.packSizeLimit`
@@ -195,16 +192,14 @@
 //!     [`warn_min_pack_size`] — which is twice under `--cruft` and three times
 //!     under `--cruft -d --expire-to=<dir>`. `--max-cruft-size` supplies the
 //!     cruft child's limit on its own (builtin/repack.c:496-497).
-//!   * **`--geometric`** selects the subset of packs that restores a geometric
-//!     size progression, through the ported `init_pack_geometry()` /
-//!     `split_pack_geometry()` (builtin/repack.c:323-445): the new pack holds
-//!     the objects of every pack below the split plus every loose object, minus
-//!     anything a surviving pack already holds, and `-d` removes the rolled-up
-//!     packs alone. What it does *not* model is git's overflow deaths (`pack %s
-//!     too large to consider in geometric progression` / `to roll up`), which
-//!     need a pack whose object count overflows `uint32_t` times the factor —
-//!     the arithmetic here is 64-bit and saturating, so those packs are simply
-//!     weighed.
+//!   * **`--geometric`** weighs the packs as `init_pack_geometry()` and
+//!     `split_pack_geometry()` do, the promisor packs in a progression of their
+//!     own, and packs what `pack-objects --stdin-packs --unpacked` enumerates
+//!     from the split; `-d` removes the rolled-up packs alone. What it does
+//!     *not* model is git's overflow deaths (`pack %s too large to consider in
+//!     geometric progression` / `to roll up`), which need a pack whose object
+//!     count overflows `uint32_t` times the factor: the arithmetic here is
+//!     64-bit and saturating, so those packs are simply weighed.
 //!   * **`--write-midx`** writes `objects/pack/multi-pack-index` over the packs
 //!     `midx_included_packs()` picks, before `-d` removes anything, through the
 //!     same writer `git multi-pack-index write` uses. `--write-midx=incremental`
@@ -214,9 +209,9 @@
 //!     its `multi-pack-index-<hash>.bitmap`; a bitmap that cannot be built is
 //!     that child's exit 255, and `-d`, `prune-packed` and `update-server-info`
 //!     are skipped as `goto cleanup` skips them.
-//!   * **`--path-walk`/`--name-hash-version`** tune parts of git's search that
-//!     have no counterpart here, and stay no-ops. `-i`/`--delta-islands` reaches
-//!     the main pack's delta search, as `pack-objects --delta-islands` does.
+//!   * **`--path-walk`** is a no-op: the walk has no counterpart here.
+//!     `--name-hash-version` and `-i`/`--delta-islands` reach the delta search
+//!     as the `pack-objects` options do.
 //!   * `repack.writeBitmaps`, or its older spelling `pack.writeBitmaps` (the
 //!     last of the two wins), turns `-b` on by itself, so an incremental repack
 //!     under it dies; `--no-write-bitmap-index` overrides either. `-l` in a
@@ -534,6 +529,9 @@ struct State {
     /// `--max-cruft-size=<n>`, which is `cruft_po_args.max_pack_size`
     /// (builtin/repack.c:181) and so steers the *cruft* child alone.
     max_cruft_size: Option<u64>,
+    /// `--combine-cruft-below-size=<n>`: without a `--cruft-expiration`, leave
+    /// the cruft packs of at least this many bytes alone.
+    combine_cruft_below_size: Option<u64>,
     /// `--expire-to=<dir>`: with `-d` it makes `cmd_repack()` run
     /// `write_cruft_pack()` a second time, into that prefix
     /// (builtin/repack.c:654-689).
@@ -770,6 +768,7 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     // `existing->midx_packs`, read before `-d` can delete a pack out from under
     // the MIDX; see [`midx_included_packs`].
     let existing_midx_packs = super::multi_pack_index::midx_pack_names(&pack_dir);
+    let packs_at_start = super::update_server_info::local_packs(&objdir);
     // git's `packdir` *string*, which is the only thing the locality rule looks
     // at; see [`git_packdir`].
     let packdir = git_packdir(&repo, &objdir);
@@ -866,12 +865,7 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     // (`cmd_repack()`, builtin/repack.c:872-875.) The split is what turns
     // `--geometric` from "repack everything" into "repack only the light end".
     let geometry = match st.geometric_factor != 0.0 {
-        true => Some(Geometry::compute(
-            st,
-            &existing,
-            &pack_dir,
-            st.geometric_factor,
-        )),
+        true => Some(Geometry::compute(st, &repo)),
         false => None,
     };
     let candidates: Vec<ObjectId> = reachable
@@ -888,6 +882,8 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         .into_iter()
         .filter(|id| filter_shown.as_ref().is_none_or(|shown| shown.contains(id)))
         .collect();
+    to_pack.sort();
+    to_pack.dedup();
     // `-l` is `pack-objects --local` (builtin/repack.c): nothing an alternate
     // holds goes into the new pack.
     if st.local {
@@ -909,51 +905,62 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     // loose object that made it into the pack is deleted while one that did not stays
     // loose. `--cruft` is deliberately not here: it writes the unreachable objects to a
     // cruft pack of its own.
-    if let Some(geo) = geometry.as_ref().filter(|_| !st.cruft) {
-        // ```c
-        // } else if (geometry) {
-        //         strvec_push(&cmd.args, "--stdin-packs");
-        //         strvec_push(&cmd.args, "--unpacked");
-        // ```
-        //
-        // (`cmd_repack()`, builtin/repack.c:936-938), fed the packs below the
-        // split as includes and the ones above it as `^` excludes
-        // (:953-965). `read_packs_list_from_stdin()` marks every excluded pack
-        // `pack_keep_in_core` with `ignore_packed_keep_in_core` set, so an
-        // object one of them holds is dropped however it was reached, and
-        // `--unpacked` adds `add_unreachable_loose_objects()` on top —
-        // *every* loose object, reachable or not
-        // (builtin/pack-objects.c:4465-4470, :3826-3834).
-        // No `--all`, so no traversal decides membership: the walk
-        // `read_stdin_packs()` runs only names what the included packs hold, and
-        // `add_unreachable_loose_objects()` reads the local source alone
-        // (builtin/pack-objects.c:4093-4136, :4577-4581). A loose object an
-        // alternate holds is not packed, however reachable.
-        to_pack.clear();
-        let survivors = geo.surviving_objects(&existing);
-        let mut packed: HashSet<ObjectId> = HashSet::new();
-        let rolled = geo.rolled_up_objects(&existing);
-        for id in rolled
-            .into_iter()
-            .chain(super::prune::loose_object_ids(&repo, &objdir))
-        {
-            if !survivors.contains(&id) && packed.insert(id) {
-                to_pack.push(id);
+    //
+    // ```c
+    // } else if (geometry.split_factor) {
+    //         [...]
+    //         if (midx_must_contain_cruft)
+    //                 strvec_push(&cmd.args, "--stdin-packs");
+    //         else
+    //                 strvec_push(&cmd.args, "--stdin-packs=follow");
+    //         strvec_push(&cmd.args, "--unpacked");
+    // ```
+    //
+    // (builtin/repack.c:532-540.) No `--all`, so no traversal decides
+    // membership, and the enumeration applies `--honor-pack-keep`,
+    // `--keep-pack` and `--local` itself.
+    let mut geometric: Option<super::pack_objects::Enumeration> = None;
+    if let Some(geo) = geometry.as_ref() {
+        let follow = !midx.must_contain_cruft;
+        let stdin = geo.stdin(follow.then(|| existing_midx_packs.as_deref().unwrap_or_default()));
+        let enumerated = enumerate_stdin_packs(
+            &repo,
+            st,
+            &st.keep_packs,
+            &stdin,
+            follow,
+            true,
+            super::rev_list::has_promisor_remote(&repo),
+        );
+        match enumerated {
+            Ok(enumeration) => {
+                to_pack.clone_from(&enumeration.ids);
+                geometric = Some(enumeration);
+            }
+            Err(message) => {
+                eprintln!("fatal: {message}");
+                return Ok(ExitCode::from(128));
             }
         }
     } else if st.keep_unreachable && pushes_pack_loose_unreachable(st) {
         // `--pack-loose-unreachable` adds every loose object; `--keep-unreachable`, which only
-        // comes with packs to delete, adds the unreachable ones those packs hold on top.
-        let packed: HashSet<ObjectId> = to_pack.iter().copied().collect();
-        let candidates = match pushes_keep_unreachable(st, &existing, &pack_dir) {
-            true => super::prune::all_object_ids(&repo, &objdir),
-            false => super::prune::loose_object_ids(&repo, &objdir),
-        };
-        for id in candidates {
-            if !packed.contains(&id) {
-                to_pack.push(id);
-            }
+        // comes with packs to delete, adds the unreachable ones those packs hold on top, pack
+        // by pack in pack order and ahead of the loose ones
+        // (builtin/pack-objects.c:4992-4995).
+        let mut packed: HashSet<ObjectId> = to_pack.iter().copied().collect();
+        let mut unreached: Vec<ObjectId> = Vec::new();
+        if pushes_keep_unreachable(st, &existing, &pack_dir) {
+            let inventory = super::pack_objects::PackInventory::load(
+                &repo,
+                &super::pack_objects::PackScan { keep_packs: &st.keep_packs, ..Default::default() },
+            );
+            unreached.extend(
+                inventory.unkept_local().flat_map(super::pack_objects::KnownPack::in_pack_order).map(|(id, _)| id),
+            );
         }
+        unreached.extend(super::prune::loose_object_ids(&repo, &objdir));
+        unreached.retain(|id| packed.insert(*id));
+        to_pack.extend(unreached);
     }
     // The pack's entry order is *not* ours to choose: it is what the delta search
     // and `compute_write_order()` work from, so it decides the pack's bytes and
@@ -977,19 +984,11 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     //
     // What the traversal does not reach is what `--keep-unreachable` and
     // `--pack-loose-unreachable` add *after* `get_object_list()`'s
-    // `traverse_commit_list()` returns, so it keeps the tail. Its order is
-    // git's raw `readdir()` over each `objects/??` fanout
-    // (`for_each_file_in_obj_subdir()`, object-file.c:1457-1490, which sorts
-    // nothing), which is not reproducible from outside that directory read; the
-    // id sort is this port's stand-in for it.
+    // `traverse_commit_list()` returns, so it keeps the tail.
     //
     // A geometric run gets none of this: the three pseudo-options are pushed
-    // only `if (!geometry.split_factor)` (builtin/repack.c:339-353), and what
-    // git asks for instead is `--stdin-packs` + `--unpacked`, whose enumeration
-    // is `for_each_object_in_pack(..., ODB_FOR_EACH_OBJECT_PACK_ORDER)` over the
-    // included packs by ascending mtime (`stdin_packs_add_pack_entries()`,
-    // builtin/pack-objects.c:3936-3979) and then the loose fanout. So there the
-    // id order stands.
+    // only `if (!geometry.split_factor)` (builtin/repack.c:480-494), and the
+    // `--stdin-packs` enumeration above has its own order.
     // `--keep-pack=<name>` does not merely spare a pack from `-d`: the name is
     // forwarded to `pack-objects` (builtin/repack.c:335-337), where
     // `add_extra_kept_packs()` matches it against each local pack's basename and
@@ -1021,7 +1020,7 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     // reached through the `--honor-pack-keep` that [`honor_pack_keep`] decides.
     // The two are separate switches with one effect, so they share the sweep.
     let honor_keep_on_disk = honor_pack_keep(st, &repo);
-    if !st.keep_packs.is_empty() || honor_keep_on_disk {
+    if geometric.is_none() && (!st.keep_packs.is_empty() || honor_keep_on_disk) {
         let kept_objects: HashSet<ObjectId> = existing
             .iter()
             .filter(|file| file.path().parent() == Some(pack_dir.as_path()))
@@ -1055,8 +1054,15 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
             rank.entry(id).or_insert(position);
         }
     }
-    to_pack.sort_by_key(|id| (rank.get(id).copied().unwrap_or(usize::MAX), *id));
-    to_pack.dedup();
+    let main_names = match &geometric {
+        Some(enumeration) => enumeration.names.clone(),
+        None => {
+            to_pack.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
+            super::pack_objects::EntryNames::Traversal {
+                unnamed: to_pack.iter().filter(|id| !rank.contains_key(*id)).copied().collect(),
+            }
+        }
+    };
 
     // The `pack-objects` child `cmd_repack()` runs checks the `delta` attribute
     // of the first object it adds (`no_try_delta()`), which is where a bad
@@ -1067,35 +1073,15 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         }
     }
 
-    // `write_filtered_pack()` (`repack-filtered.c`) drives the second pack with
-    // `pack-objects --stdin-packs`, fed the existing non-kept and cruft packs
-    // with the just-written pack excluded by `^`. So it holds what those packs
-    // held and the new pack does not — never the run's own traversal, which is
-    // why an incremental run with nothing new to pack still copies every packed
-    // object into it rather than writing an empty pack. `--stdin-packs`
-    // enumerates objects *out of packs*, so a filtered-out object that was only
-    // ever loose is not in it: `prune-packed` leaves a loose object no pack holds
-    // alone, so it simply stays loose. Keeping it here instead would move it into
-    // a pack git never writes.
-    let mut in_new_pack: HashSet<ObjectId> = to_pack.iter().copied().collect();
-    // `names` at that point holds the promisor pack too, so its objects are
-    // `^`-excluded from the filtered pack alongside the main pack's.
-    if st.all_into_one {
-        in_new_pack.extend(promisor_held.iter().copied());
-    }
-    let mut filtered_out: Vec<ObjectId> = existing
-        .iter()
-        .filter(|f| is_existing_local(&pack_dir, f.path()) && droppable(st, f.path()))
-        .flat_map(|f| f.iter().map(|e| e.oid))
-        .filter(|id| !in_new_pack.contains(id))
-        .collect();
-    filtered_out.sort();
-    filtered_out.dedup();
+    let in_new_pack: HashSet<ObjectId> = match st.all_into_one {
+        true => to_pack.iter().chain(&promisor_held).copied().collect(),
+        false => to_pack.iter().copied().collect(),
+    };
 
     // Which packs `-d` may drop: everything that existed before this run, minus
     // any protected by a `.keep` or named by `--keep-pack`. Captured before the
     // new pack lands so it is never a candidate for its own removal.
-    let superseded: Vec<PathBuf> = match (st.delete_redundant, st.all_into_one, geometry.as_ref()) {
+    let mut superseded: Vec<PathBuf> = match (st.delete_redundant, st.all_into_one, geometry.as_ref()) {
         (false, _, _) => Vec::new(),
         (true, true, _) => existing
             .iter()
@@ -1113,71 +1099,12 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         // (`cmd_repack()`, builtin/repack.c:1133-1149.) Only the packs that were
         // rolled into the new one go; everything above the split is what the
         // progression is made of and stays where it is.
-        (true, false, Some(geo)) => geo.rolled_up_paths(&existing, &pack_dir),
+        (true, false, Some(geo)) => geo
+            .rolled_up()
+            .filter(|p| p.local && droppable(st, &p.path))
+            .map(|p| p.path.clone())
+            .collect(),
         (true, false, None) => Vec::new(),
-    };
-    // What `write_cruft_pack()` (repack-cruft.c:40-98) feeds `pack-objects
-    // --cruft`: every local pack, the kept ones as INCLUDE and the rest — the
-    // non-kept and the cruft packs alike — with a `-`. `read_cruft_objects()`
-    // (pack-objects.c:4300-4357) marks the INCLUDE ones kept-in-core, so
-    // `add_objects_in_unpacked_packs()` (:4501-4526) skips their objects and
-    // takes everything else, and `add_unreachable_loose_objects()` (:4564-4568)
-    // adds every loose object on top. `want_found_object()` then drops whatever
-    // a kept pack — which by then includes the packs this run just wrote — also
-    // holds.
-    //
-    // ```c
-    // if (pack->is_cruft) {
-    //         if (load_pack_mtimes(pack) < 0)
-    //                 die(_("could not load cruft pack .mtimes"));
-    //         mtime = nth_packed_mtime(pack, pos);
-    // } else {
-    //         mtime = pack->mtime;
-    // }
-    // ```
-    //
-    // (`add_object_in_unpacked_pack()`, builtin/pack-objects.c:3762-3786, git
-    // 2.39.0-rc2.) An ordinary pack dates its objects by the `.pack` file, but a
-    // *cruft* pack dates each one by the `.mtimes` entry beside it — which is
-    // what keeps an object's age its own rather than the age of the last cruft
-    // pack that carried it. `pos` is the index position
-    // (`for_each_object_in_pack()`, packfile.c:2167-2176, which hands the
-    // callback `index_pos` under either ordering), so the sidecar is read in the
-    // same order [`write_mtimes`] writes it.
-    let (cruft_candidates, cruft_kept): (Vec<(ObjectId, u32)>, HashSet<ObjectId>) = match st.cruft {
-        false => (Vec::new(), HashSet::new()),
-        true => {
-            let mut candidates = Vec::new();
-            let mut kept = HashSet::new();
-            for file in &existing {
-                // `ODB_FOR_EACH_OBJECT_LOCAL_ONLY`: a borrowed pack is not this
-                // repository's to repack.
-                if file.path().parent() != Some(pack_dir.as_path()) {
-                    continue;
-                }
-                if !droppable(st, file.path()) {
-                    kept.extend(file.iter().map(|e| e.oid));
-                    continue;
-                }
-                let stamp = super::prune::mtime_of(&file.path().with_extension("pack"))
-                    .unwrap_or(0)
-                    .clamp(0, i64::from(u32::MAX)) as u32;
-                // `load_pack_mtimes()` is only reached for `p->is_cruft`, which
-                // is exactly "a `.mtimes` sits beside the pack"; an unreadable or
-                // corrupt one leaves the pack's own mtime standing, where git
-                // dies. Dying would be the faithful reading, but this is the path
-                // that decides what survives a `gc`, and refusing to expire is
-                // the safe half of the divergence.
-                let mtimes = file.path().with_extension("mtimes");
-                let per_object = read_mtimes(&mtimes, file.num_objects());
-                for (pos, entry) in file.iter().enumerate() {
-                    let stamp =
-                        per_object.as_ref().and_then(|m| m.get(pos).copied()).unwrap_or(stamp);
-                    candidates.push((entry.oid, stamp));
-                }
-            }
-            (candidates, kept)
-        }
     };
     // `-A` / `--unpack-unreachable`: turn what the packs `-d` will delete held and the new one does
     // not carry back into loose objects (builtin/repack.c:505-523).
@@ -1194,9 +1121,9 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         .collect();
     let geometry_midx = geometry.as_ref().map(|geo| {
         (
-            geo.surviving_paths(&existing),
-            geo.rolled_up_paths(&existing, &pack_dir),
-            geo.preferred_pack(&existing),
+            geo.surviving_paths(),
+            geo.packs[..geo.split].iter().map(|p| p.path.clone()).collect::<Vec<_>>(),
+            geo.preferred_pack(),
         )
     });
     drop(existing);
@@ -1209,13 +1136,6 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     // git's repack reports the pack write through its `pack-objects` child, so
     // the meters appear here on the same terms: a terminal, and no `-q`.
     let progress = crate::progress::enabled(st.quiet);
-    {
-        let mut enumerating = crate::progress::Meter::unknown("Enumerating objects", progress);
-        for _ in 0..to_pack.len() {
-            enumerating.tick();
-        }
-        enumerating.stop("done");
-    }
     // git writes every pack a run produces under one temporary prefix and only
     // moves them into place afterwards, in a single `generated_pack_install()`
     // pass; anything that goes wrong in between therefore leaves the object
@@ -1268,9 +1188,21 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         // when the store holds no promisor object (repack-promisor.c:104-108), so
         // this child — and its warning — only exist when one does.
         warn_min_pack_size(po_pack_size_limit(st, pack_size_limit_cfg));
-        let mut ids = promisor_kept;
-        ids.sort();
-        let path = write_pack(&repo, st, &ids, &packtmp, write_rev, progress, false, false)?;
+        // `odb_for_each_object(..., ODB_FOR_EACH_OBJECT_PROMISOR_ONLY)`: pack
+        // by pack, each in index order, and each id a bare line, so its name
+        // is empty.
+        let mut wanted: HashSet<ObjectId> = promisor_kept.into_iter().collect();
+        let inventory = super::pack_objects::PackInventory::load(&repo, &Default::default());
+        let ids: Vec<ObjectId> = inventory
+            .packs
+            .iter()
+            .filter(|p| p.index.path().with_extension("promisor").exists())
+            .flat_map(|p| p.index.iter().map(|e| e.oid))
+            .filter(|id| wanted.remove(id))
+            .collect();
+        let names = super::pack_objects::EntryNames::Listed(ids.iter().map(|id| (*id, Vec::new())).collect());
+        let entries = PackEntries { ids: &ids, names };
+        let path = write_pack(&repo, st, entries, &packtmp, write_rev, progress, false, PackChild::Other)?;
         let hash = pack_hash(&pack_base_name(&path));
         // `write_promisor_file(promisor_name, NULL, 0)`: an empty file, named
         // for the pack it marks.
@@ -1278,9 +1210,49 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         new_packs.push((hash, ids.len()));
     }
 
+    // `pack_geometry_repack_promisors()` (repack-promisor.c:112-140): the
+    // promisor packs below their own split, rolled into one.
+    if let Some(stdin) = geometry.as_ref().and_then(Geometry::promisor_stdin) {
+        match enumerate_stdin_packs(&repo, st, &[], &stdin, false, false, false) {
+            Ok(enumeration) => {
+                enumeration.draw_meters(false, progress);
+                let entries = PackEntries { ids: &enumeration.ids, names: enumeration.names.clone() };
+                let hash = match enumeration.ids.is_empty() {
+                    true => pack_hash(&write_empty_pack(repo.object_hash(), &packtmp, write_rev)?),
+                    false => pack_hash(&pack_base_name(&write_pack(
+                        &repo, st, entries, &packtmp, write_rev, progress, false, PackChild::Other,
+                    )?)),
+                };
+                fs::write(suffixed(&packtmp, &format!("-{hash}.promisor")), b"")?;
+                new_packs.push((hash, enumeration.ids.len()));
+            }
+            Err(message) => {
+                eprintln!("fatal: {message}");
+                crate::git_fatal!("could not finish pack-objects to repack promisor objects");
+            }
+        }
+    }
+
+    match &geometric {
+        Some(enumeration) => enumeration.draw_meters(false, progress),
+        None => {
+            let mut enumerating = crate::progress::Meter::unknown("Enumerating objects", progress);
+            for _ in 0..to_pack.len() {
+                enumerating.tick();
+            }
+            enumerating.stop("done");
+        }
+    }
+
     // The main `pack-objects` is unconditional in `cmd_repack()` — an empty
     // object set still spawns it — so its warning does not depend on `to_pack`.
     warn_min_pack_size(po_pack_size_limit(st, pack_size_limit_cfg));
+
+    // `validate_name_hash_version()` (builtin/pack-objects.c:300-308).
+    let main_bitmap = st.write_bitmaps != 0 && !st.write_midx;
+    if main_bitmap && st.name_hash_version > 1 && geometry.is_none() {
+        eprintln!("warning: currently, --write-bitmap-index requires --name-hash-version=1");
+    }
 
     // Everything filtered out is about to be written elsewhere, so a run whose
     // spec rejects the whole set still has a second pack to produce.
@@ -1288,7 +1260,7 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         let path = write_pack(
             &repo,
             st,
-            &to_pack,
+            PackEntries { ids: &to_pack, names: main_names },
             &packtmp,
             write_rev,
             progress,
@@ -1296,10 +1268,10 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
             // MIDX is being written (`if (write_midx == REPACK_WRITE_MIDX_NONE)`
             // around both `--write-bitmap-index` pushes): with `--write-midx` the
             // bitmap belongs to the MIDX instead, and git leaves the packs bare.
-            st.write_bitmaps != 0 && !st.write_midx,
+            main_bitmap,
             // `--delta-islands` is pushed onto this child alone
             // (builtin/repack.c:503-504).
-            true,
+            PackChild::Main,
         )?;
         new_packs.push((pack_hash(&pack_base_name(&path)), to_pack.len()));
     }
@@ -1341,116 +1313,35 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     // objects are already delivered — is the main pack plus the promisor one.
     // What is left over is by construction what the traversal did not reach.
     //
-    // `cruft_written` is what that pack holds: the filtered pack is written after it, with the
-    // cruft pack among its `^` exclusions.
-    let mut cruft_written: HashSet<ObjectId> = HashSet::new();
+    // What `existing_packs_collect()` (repack.c:127-168) sorts the local packs
+    // into, as `.pack` basenames.
+    let lists = ExistingPacks::collect(st, &local_packs);
     if st.cruft {
         // `write_cruft_pack()` spawns a `pack-objects` of its own whether or not
         // anything is left over, so its floor warning is unconditional here too.
         // With `-d --expire-to=<dir>` `cmd_repack()` runs it a second time
         // (builtin/repack.c:654-689) and the child warns again.
         warn_min_pack_size(cruft_pack_size_limit(st, pack_size_limit_cfg));
-        let mut stamps: HashMap<ObjectId, u32> = HashMap::new();
-        for (id, stamp) in cruft_candidates {
-            if in_new_pack.contains(&id) || cruft_kept.contains(&id) {
-                continue;
+        // `combine_cruft_below_size && !cruft_expiration` (repack-cruft.c:83).
+        let combine_below = st.combine_cruft_below_size.filter(|n| *n > 0 && st.cruft_expiration.is_none());
+        let (stdin, retained) = lists.cruft_stdin(&pack_dir, &packtmp_name, &new_packs, combine_below);
+        superseded.retain(|path| !retained.contains(path));
+        let cruft = match enumerate_cruft(&repo, st, &stdin, st.cruft_expiration.as_deref()) {
+            Ok(cruft) => cruft,
+            Err(message) => {
+                eprintln!("fatal: {message}");
+                return Ok(ExitCode::from(128));
             }
-            // Two packs holding one object date it by the newer of them, which
-            // is the copy `add_object_in_unpacked_pack()` reaches last.
-            let slot = stamps.entry(id).or_insert(stamp);
-            *slot = (*slot).max(stamp);
-        }
-        // ```c
-        // static void add_unreachable_loose_objects(void)
-        // {
-        //         for_each_loose_file_in_objdir(get_object_directory(),
-        //                                       add_loose_object,
-        //                                       NULL, NULL, NULL);
-        // }
-        // ```
-        //
-        // (builtin/pack-objects.c:3829-3834, git 2.39.0-rc2.) *Loose* files and
-        // nothing else — the packed half of the enumeration is
-        // `add_objects_in_unpacked_packs()`, which is `cruft_candidates` above.
-        // Walking every object here instead, loose or packed, gave a packed-only
-        // object the `st_mtime` of a loose file that does not exist — zero — and
-        // this `insert` overwrote the stamp its pack had just supplied. Under
-        // `--cruft-expiration` (which is how `gc` always calls this) a zero stamp
-        // is older than any date, so the object was no longer a traversal tip,
-        // fell out of the closure, and the cruft pack came back empty while `-d`
-        // deleted the one that had held it: a second `gc` over an unchanged
-        // object set destroyed the unreachable objects the first one preserved.
-        for id in super::prune::loose_object_ids(&repo, &objdir) {
-            if in_new_pack.contains(&id) || cruft_kept.contains(&id) {
-                continue;
-            }
-            let stamp = super::prune::mtime_of(&loose_path(&objdir, &id))
-                .unwrap_or(0)
-                .clamp(0, i64::from(u32::MAX)) as u32;
-            // A loose copy is the fresher one by definition: `add_loose_object()`
-            // stamps it with its own `st_mtime` whatever a pack said.
-            stamps.insert(id, stamp);
-        }
-        // ```c
-        // if (cruft_expiration)
-        //         enumerate_and_traverse_cruft_objects(&fresh_packs);
-        // else
-        //         enumerate_cruft_objects();
-        // ```
-        //
-        // (`read_cruft_objects()`, pack-objects.c:4349-4352.) With a date, only
-        // the objects *newer* than it are tips (`obj_is_recent()`,
-        // reachable.c:183-192, a strict `>`), and the pack is their closure:
-        // an older object still goes in when something recent reaches it, since
-        // dropping it would break the recent object. `show_cruft_object()`
-        // (pack-objects.c:4188-4201) stamps one reached that way with the
-        // expiration itself rather than its real mtime, so it is still "too old"
-        // on the next run with the same date.
-        //
-        // `load_gc_recent_objects()`'s `gc.recentObjectsHook` (reachable.c:189-191)
-        // has no reader here, so an object it would have rescued is dated by its
-        // own mtime like any other.
-        // The limbo pack below enumerates without an expiration, so it starts
-        // from every candidate.
-        let unexpired = match st.delete_redundant && st.expire_to.is_some() {
-            true => stamps.clone(),
-            false => HashMap::new(),
         };
-        if let Some(spec) = st.cruft_expiration.as_deref() {
-            let expire = crate::date::approxidate(spec);
-            let expire = expire.clamp(0, i64::from(u32::MAX)) as u32;
-            let tips: Vec<ObjectId> = stamps
-                .iter()
-                .filter(|(_, mtime)| **mtime > expire)
-                .map(|(id, _)| *id)
-                .collect();
-            // `cruft_include_check()` (pack-objects.c:4208-4216): the walk stops
-            // at anything a kept pack holds, which by now includes the packs this
-            // run wrote.
-            let mut delivered: HashSet<ObjectId> = in_new_pack.clone();
-            delivered.extend(cruft_kept.iter().copied());
-            let reached = super::prune::close_over_excluding(&repo, tips, &delivered, super::prune::TrueParents::Keep);
-            stamps = reached
-                .into_iter()
-                .map(|id| {
-                    let mtime = stamps.get(&id).copied().filter(|m| *m > expire).unwrap_or(expire);
-                    (id, mtime)
-                })
-                .collect();
-        }
-
-        let mut cruft: Vec<ObjectId> = stamps.keys().copied().collect();
-        cruft.sort();
+        cruft.draw_meters(true, progress);
         // `--non-empty`: with nothing left over there is no cruft pack, which is
         // the ordinary case for a repository whose objects are all reachable.
-        if !cruft.is_empty() {
-            let path = write_pack_with(
-                &repo, st, &cruft, &packtmp, write_rev, progress, false, false, true,
-            )?;
+        if !cruft.ids.is_empty() {
+            let entries = PackEntries { ids: &cruft.ids, names: cruft.names.clone() };
+            let path = write_pack(&repo, st, entries, &packtmp, write_rev, progress, false, PackChild::Cruft)?;
             let hash = pack_hash(&pack_base_name(&path));
-            write_mtimes(&repo, &path, &suffixed(&packtmp, &format!("-{hash}.mtimes")), &stamps)?;
-            cruft_written.extend(cruft.iter().copied());
-            new_packs.push((hash, cruft.len()));
+            write_mtimes(&repo, &path, &suffixed(&packtmp, &format!("-{hash}.mtimes")), &cruft.mtimes)?;
+            new_packs.push((hash, cruft.ids.len()));
         }
 
         // ```c
@@ -1472,14 +1363,20 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         // only when the prefix begins with `packdir` (repack.c:91-122).
         if let Some(expire_to) = st.expire_to.as_deref().filter(|_| st.delete_redundant) {
             warn_min_pack_size(cruft_pack_size_limit(st, pack_size_limit_cfg));
-            let limbo: HashMap<ObjectId, u32> =
-                unexpired.into_iter().filter(|(id, _)| !cruft_written.contains(id)).collect();
-            let mut ids: Vec<ObjectId> = limbo.keys().copied().collect();
-            ids.sort();
+            let (stdin, _) = lists.cruft_stdin(&pack_dir, &packtmp_name, &new_packs, None);
+            let limbo = match enumerate_cruft(&repo, st, &stdin, None) {
+                Ok(limbo) => limbo,
+                Err(message) => {
+                    eprintln!("fatal: {message}");
+                    return Ok(ExitCode::from(128));
+                }
+            };
+            limbo.draw_meters(true, progress);
             // `--non-empty`, as for the first.
-            if !ids.is_empty() {
+            if !limbo.ids.is_empty() {
                 let prefix = PathBuf::from(expire_to);
-                let path = match write_pack_with(&repo, st, &ids, &prefix, write_rev, progress, false, false, true) {
+                let entries = PackEntries { ids: &limbo.ids, names: limbo.names.clone() };
+                let path = match write_pack(&repo, st, entries, &prefix, write_rev, progress, false, PackChild::Cruft) {
                     Ok(path) => path,
                     // `pack-objects` cannot move its temporary pack into a
                     // directory that is not there; it dies, and `cmd_repack()`
@@ -1495,7 +1392,7 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
                     },
                 };
                 let hash = pack_hash(&pack_base_name(&path));
-                write_mtimes(&repo, &path, &suffixed(&prefix, &format!("-{hash}.mtimes")), &limbo)?;
+                write_mtimes(&repo, &path, &suffixed(&prefix, &format!("-{hash}.mtimes")), &limbo.mtimes)?;
                 // A local prefix is in `names`, but `generated_pack_populate()`
                 // looked for it under `packtmp`, so `generated_pack_install()`
                 // dies as it does for a local `--filter-to`.
@@ -1512,7 +1409,6 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     // pack once `-d` removes the ones they came from. `--drop-filtered` (dry run
     // included) writes no such pack (2.56, builtin/repack.c:691).
     if st.filter && !st.drop_filtered {
-        filtered_out.retain(|id| !cruft_written.contains(id));
         // `write_filtered_pack()` is the fourth `pack-objects` child, driven by
         // `po_args` (builtin/repack.c:547-558), so it warns on the same limit the
         // main pack did.
@@ -1530,14 +1426,34 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
         } else {
             PathBuf::from(destination)
         };
-        let outcome = if filtered_out.is_empty() {
+        // `write_filtered_pack()` (repack-filtered.c:12-58) drives it with
+        // `pack-objects --stdin-packs`, fed the packs that were here with the
+        // ones just written excluded by `^`. So it holds what those packs held
+        // and the new ones do not — never the run's own traversal, which is why
+        // an incremental run with nothing new to pack still copies every packed
+        // object into it. An object that was only ever loose is not in it:
+        // `prune-packed` leaves one no pack holds alone, so it stays loose.
+        //
+        // The `--keep-pack` names it is given have no `.pack` suffix
+        // (:25-26), so they match nothing.
+        let stdin = lists.filtered_stdin(&packtmp_name, &new_packs, honor_keep_on_disk);
+        let filtered = match enumerate_stdin_packs(&repo, st, &[], &stdin, false, false, false) {
+            Ok(filtered) => filtered,
+            Err(message) => {
+                eprintln!("fatal: {message}");
+                return Ok(ExitCode::from(128));
+            }
+        };
+        filtered.draw_meters(false, progress);
+        let outcome = if filtered.ids.is_empty() {
             // git still writes the pack, its index and its reverse index when the
             // spec rejected nothing; their presence is what marks a filtered run.
             write_empty_pack(repo.object_hash(), &prefix, write_rev)
         } else {
             // No bitmap: a bitmap describes a reachability closure, and this pack
             // is deliberately a fragment of one.
-            write_pack(&repo, st, &filtered_out, &prefix, write_rev, progress, false, false)
+            let entries = PackEntries { ids: &filtered.ids, names: filtered.names.clone() };
+            write_pack(&repo, st, entries, &prefix, write_rev, progress, false, PackChild::Other)
                 .map(|path| pack_base_name(&path))
         };
         let stem = match outcome {
@@ -1560,7 +1476,7 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
                 // `finish_pack_objects_cmd()` appends a locally-written pack to
                 // `names`, which is the set `--preferred-pack` is drawn from and
                 // the set `generated_pack_install()` installs.
-                new_packs.push((pack_hash(&stem), filtered_out.len()));
+                new_packs.push((pack_hash(&stem), filtered.ids.len()));
             } else {
                 // A local `--filter-to` that is not `packtmp` is the one
                 // combination git cannot complete: the pack is in `names`, but
@@ -1675,7 +1591,7 @@ fn execute(st: &State, midx: &MidxConfig, pack_size_limit_cfg: Option<u64>) -> R
     }
 
     if run_server_info {
-        let _ = super::update_server_info::update_server_info(&["update-server-info".to_string()])?;
+        super::update_server_info::update_info_files(&repo, false, &packs_at_start);
     }
 
     Ok(ExitCode::SUCCESS)
@@ -1775,43 +1691,48 @@ fn write_midx_included_packs(
         return Ok(None);
     }
     // `.write_bitmaps = write_bitmaps > 0` (builtin/repack.c:733): the unasked
-    // `-1` writes a MIDX without one.
-    if st.write_bitmaps <= 0 {
-        let paths = include.iter().map(|name| pack_dir.join(name)).collect();
-        super::multi_pack_index::write_midx_of(pack_dir, repo.object_hash(), paths)?;
-        return Ok(None);
-    }
+    // `-1` writes a MIDX without one, and without a refs snapshot (:440-450).
+    let write_bitmaps = st.write_bitmaps > 0;
 
-    // `pack_geometry_preferred_pack()`, or else the first of `names` that is
-    // not a cruft pack (repack-midx.c:339-369).
+    // `pack_geometry_preferred_pack()`, or else the first of `names`
+    // (repack-midx.c:339-369). The loop there means to skip a cruft pack, but
+    // `generated_pack_has_ext()` asks whether the `.mtimes` tempfile is still
+    // held, and `generated_pack_install()` has renamed every one into place by
+    // then, which clears it (repack.c:362-392, tempfile.c:354-355).
     let preferred = geometry_preferred.or_else(|| {
         let mut names: Vec<&String> = new_packs.iter().map(|(hash, _)| hash).collect();
         names.sort();
-        names
-            .into_iter()
-            .find(|hash| !pack_dir.join(format!("pack-{hash}.mtimes")).is_file())
-            .map(|hash| format!("pack-{hash}.pack"))
+        names.first().map(|hash| format!("pack-{hash}.pack"))
     });
-    let snapshot = write_refs_snapshot(repo, objdir)?;
+    let snapshot = write_bitmaps.then(|| write_refs_snapshot(repo, objdir)).transpose()?;
 
     // `repack_prepare_midx_command()` (repack-midx.c:280-297) and the
     // `--preferred-pack`, `--refs-snapshot` and `--stdin-packs` it is given.
     let mut args: Vec<String> = vec![
         if progress { "--progress" } else { "--no-progress" }.to_string(),
-        "--bitmap".to_string(),
     ];
+    if write_bitmaps {
+        args.push("--bitmap".to_string());
+    }
     if let Some(name) = preferred {
         args.push(format!("--preferred-pack={name}"));
     }
-    args.push(format!("--refs-snapshot={}", snapshot.display()));
+    if let Some(snapshot) = &snapshot {
+        args.push(format!("--refs-snapshot={}", snapshot.display()));
+    }
     args.push("--stdin-packs".to_string());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = super::multi_pack_index::write_child(&args, include);
     // The snapshot is a tempfile, unlinked when `cmd_repack()` exits.
-    let _ = fs::remove_file(&snapshot);
+    if let Some(snapshot) = &snapshot {
+        let _ = fs::remove_file(snapshot);
+    }
     let code = code?;
     if code != ExitCode::SUCCESS {
         return Ok(Some(code));
+    }
+    if !write_bitmaps {
+        return Ok(None);
     }
 
     // `remove_redundant_bitmaps()` (repack-midx.c:253-278): a pack the MIDX now
@@ -2074,21 +1995,143 @@ fn push_cache_tree(tree: &gix::index::extension::Tree, out: &mut Vec<ObjectId>) 
     }
 }
 
-/// Encode `ids` as a pack under the pack *prefix* `base_prefix`, which
-/// `pack-objects` completes with `-<hash>` and the extension of each artifact,
-/// and hand back the path of the `.idx`.
-#[allow(clippy::too_many_arguments)]
-fn write_pack(
+/// What a pack is made of: its objects in the order the `pack-objects` child
+/// would add them, and the names it would add them under.
+struct PackEntries<'a> {
+    ids: &'a [ObjectId],
+    names: super::pack_objects::EntryNames,
+}
+
+/// Which of `cmd_repack()`'s `pack-objects` children a pack stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackChild {
+    /// The one that also gets `--delta-islands` and `--write-bitmap-index`.
+    Main,
+    /// `write_cruft_pack()`'s, run from `cruft_po_args`.
+    Cruft,
+    /// The promisor and filtered packs', run from `po_args`.
+    Other,
+}
+
+/// `pack-objects --stdin-packs` as `prepare_pack_objects()` (repack.c:12-46)
+/// starts it, up to the packing list. `Err` is its `die()`.
+fn enumerate_stdin_packs(
     repo: &gix::Repository,
     st: &State,
-    ids: &[ObjectId],
-    base_prefix: &Path,
-    write_rev: bool,
-    progress: bool,
-    write_bitmap: bool,
-    main: bool,
-) -> Result<PathBuf> {
-    write_pack_with(repo, st, ids, base_prefix, write_rev, progress, write_bitmap, main, false)
+    keep_packs: &[String],
+    stdin: &str,
+    follow: bool,
+    unpacked: bool,
+    exclude_promisor: bool,
+) -> Result<super::pack_objects::Enumeration, String> {
+    let mut inventory = super::pack_objects::PackInventory::load(
+        repo,
+        &super::pack_objects::PackScan {
+            keep_packs,
+            honor_pack_keep: honor_pack_keep(st, repo),
+            local: st.local,
+            incremental: false,
+        },
+    );
+    super::pack_enumeration::read_stdin_packs(repo, &mut inventory, stdin.as_bytes(), follow, unpacked, exclude_promisor)
+}
+
+/// `pack-objects --cruft`, with `--cruft-expiration` when there is one, as
+/// `write_cruft_pack()` starts it. `cruft_po_args.pack_kept_objects` is 0
+/// (builtin/repack.c:646), so it always honors a `.keep`.
+fn enumerate_cruft(
+    repo: &gix::Repository,
+    st: &State,
+    stdin: &str,
+    expiration: Option<&str>,
+) -> Result<super::pack_objects::Enumeration, String> {
+    let mut inventory = super::pack_objects::PackInventory::load(
+        repo,
+        &super::pack_objects::PackScan {
+            keep_packs: &[],
+            honor_pack_keep: true,
+            local: st.local,
+            incremental: false,
+        },
+    );
+    let expiration = expiration.map_or(0, crate::date::approxidate);
+    super::pack_enumeration::read_cruft_objects(repo, &mut inventory, stdin.as_bytes(), expiration)
+}
+
+/// `struct existing_packs`: the local packs as `.pack` basenames, each list
+/// sorted (repack.c:127-168).
+#[derive(Default)]
+struct ExistingPacks {
+    kept: Vec<String>,
+    non_kept: Vec<String>,
+    cruft: Vec<String>,
+}
+
+impl ExistingPacks {
+    fn collect(st: &State, local_packs: &[PathBuf]) -> Self {
+        let mut out = ExistingPacks::default();
+        for path in local_packs {
+            let list = if !droppable(st, path) {
+                &mut out.kept
+            } else if path.with_extension("mtimes").exists() {
+                &mut out.cruft
+            } else {
+                &mut out.non_kept
+            };
+            list.push(format!("{}.pack", pack_base_name(path)));
+        }
+        out.kept.sort();
+        out.non_kept.sort();
+        out.cruft.sort();
+        out
+    }
+
+    /// What `write_cruft_pack()` (repack-cruft.c:81-94) writes to its child,
+    /// and the `.idx` paths of the cruft packs `combine_small_cruft_packs()`
+    /// (:7-38) retains because they are not below `combine_below` bytes.
+    fn cruft_stdin(
+        &self,
+        pack_dir: &Path,
+        packtmp_name: &str,
+        new_packs: &[(String, usize)],
+        combine_below: Option<u64>,
+    ) -> (String, Vec<PathBuf>) {
+        let mut stdin = String::new();
+        let mut retained = Vec::new();
+        for (hash, _) in new_packs {
+            stdin.push_str(&format!("{packtmp_name}-{hash}.pack\n"));
+        }
+        for name in &self.cruft {
+            let path = pack_dir.join(name);
+            let keep = combine_below.is_some_and(|size| fs::metadata(&path).is_ok_and(|md| md.len() >= size));
+            if keep {
+                retained.push(path.with_extension("idx"));
+            }
+            stdin.push_str(&format!("{}{name}\n", if keep { "" } else { "-" }));
+        }
+        for name in &self.non_kept {
+            stdin.push_str(&format!("-{name}\n"));
+        }
+        for name in &self.kept {
+            stdin.push_str(&format!("{name}\n"));
+        }
+        (stdin, retained)
+    }
+
+    /// What `write_filtered_pack()` (repack-filtered.c:41-53) writes to its.
+    fn filtered_stdin(&self, packtmp_name: &str, new_packs: &[(String, usize)], exclude_kept: bool) -> String {
+        let mut stdin = String::new();
+        for (hash, _) in new_packs {
+            stdin.push_str(&format!("^{packtmp_name}-{hash}.pack\n"));
+        }
+        for name in self.non_kept.iter().chain(&self.cruft) {
+            stdin.push_str(&format!("{name}\n"));
+        }
+        for name in &self.kept {
+            stdin.push_str(&format!("{}{name}\n", if exclude_kept { "^" } else { "" }));
+        }
+        stdin
+    }
 }
 
 /// The cruft pack's delta search, which is not the reachable pack's.
@@ -2125,18 +2168,22 @@ fn cruft_delta_override(repo: &gix::Repository, key: &str) -> Option<String> {
     repo.config_snapshot().string(key).map(|v| v.to_string())
 }
 
+/// Encode `entries` as a pack under the pack *prefix* `base_prefix`, which
+/// `pack-objects` completes with `-<hash>` and the extension of each artifact,
+/// and hand back the path of the `.idx`.
 #[allow(clippy::too_many_arguments)]
-fn write_pack_with(
+fn write_pack(
     repo: &gix::Repository,
     st: &State,
-    ids: &[ObjectId],
+    entries: PackEntries<'_>,
     base_prefix: &Path,
     write_rev: bool,
     progress: bool,
     write_bitmap: bool,
-    main: bool,
-    cruft: bool,
+    child: PackChild,
 ) -> Result<PathBuf> {
+    let PackEntries { ids, names } = entries;
+    let cruft = child == PackChild::Cruft;
     let allow_ofs_delta = repo
         .config_snapshot()
         .boolean("repack.useDeltaBaseOffset")
@@ -2147,7 +2194,7 @@ fn write_pack_with(
     // child only (:503-504). A geometric run hands that child `--stdin-packs`
     // instead of `--all` (:480-494, :532-540), which never reaches
     // `load_delta_islands()` (builtin/pack-objects.c:4955-4956).
-    let use_delta_islands = main
+    let use_delta_islands = child == PackChild::Main
         && st.geometric_factor == 0.0
         && st.delta_islands.unwrap_or_else(|| {
             repo.config_snapshot().boolean("repack.useDeltaIslands").unwrap_or(false)
@@ -2159,6 +2206,11 @@ fn write_pack_with(
             allow_ofs_delta,
             progress,
             use_delta_islands,
+            names,
+            // `--name-hash-version` is in `po_args` alone, and a bitmap takes
+            // it back (`validate_name_hash_version()`,
+            // builtin/pack-objects.c:300-308).
+            name_hash_version: if cruft || write_bitmap { 1 } else { st.name_hash_version },
             // `-f` and `-F` reach the main, promisor and filtered children
             // through `po_args`, but not the cruft child: `cruft_po_args` copies
             // the window, depth, threads, size limit, `--local`, `--quiet` and
@@ -2232,7 +2284,7 @@ fn write_pack_with(
         let mut options = super::pack_objects::BitmapOptions::from_repo(repo);
         options.write = true;
         if let Some(bytes) = super::pack_objects::bitmap_file(repo, &packed, &options) {
-            fs::write(suffixed(&base, ".bitmap"), bytes)?;
+            install(&suffixed(&base, ".bitmap"), &bytes)?;
         }
     }
     Ok(index_path)
@@ -2274,25 +2326,36 @@ fn write_mtimes(
 /// wrong-length file. Only hash ids 1 (SHA-1) and 2 (SHA-256) are known, and
 /// their raw sizes are what the expected length is built from.
 pub(super) fn read_mtimes(path: &Path, num_objects: u32) -> Option<Vec<u32>> {
+    load_pack_mtimes(path, num_objects).ok()
+}
+
+/// [`read_mtimes`] with the reason a file is refused: what git's `error()` says
+/// behind `mtimes file <path> `, or `None` for a file that does not open, which
+/// it does not report.
+pub(super) fn load_pack_mtimes(path: &Path, num_objects: u32) -> Result<Vec<u32>, Option<String>> {
     const HEADER: usize = 12;
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() < HEADER || &bytes[..4] != b"MTME" {
-        return None;
+    let bytes = fs::read(path).map_err(|_| None)?;
+    let refuse = |why: &str| Err(Some(why.to_string()));
+    if bytes.len() < HEADER {
+        return refuse("is too small");
+    }
+    if &bytes[..4] != b"MTME" {
+        return refuse("has unknown signature");
     }
     let be32 = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
     if be32(4) != 1 {
-        return None;
+        return refuse(&format!("has unsupported version {}", be32(4)));
     }
     let raw_hash_size = match be32(8) {
         1 => 20,
         2 => 32,
-        _ => return None,
+        other => return refuse(&format!("has unsupported hash id {other}")),
     };
     let count = num_objects as usize;
     if bytes.len() != HEADER + 4 * count + 2 * raw_hash_size {
-        return None;
+        return refuse("is corrupt");
     }
-    Some((0..count).map(|i| be32(HEADER + 4 * i)).collect())
+    Ok((0..count).map(|i| be32(HEADER + 4 * i)).collect())
 }
 
 /// Put one pack artifact in place, `0444` and by rename, as git installs them.
@@ -2512,141 +2575,141 @@ fn push_filter_spec(previous: Option<String>, spec: &str) -> String {
     }
 }
 
-/// Whether `-d` may remove the pack whose index is at `index_path`: a `.keep`
-/// beside it, or a `--keep-pack` naming it, pins it in place.
-/// `struct pack_geometry` (builtin/repack.c:298-302): the packs a
-/// `--geometric=<factor>` run weighs, ordered by object count, and the index
-/// that separates the ones being rolled into a new pack from the ones left
-/// alone.
-///
-/// The entries are positions in the caller's `existing` slice rather than the
-/// index files themselves, so nothing here borrows the pack set the rest of
-/// [`execute`] still needs to move around.
-struct Geometry {
-    /// `geometry->pack`: positions into `existing`, sorted by
-    /// `geometry_cmp()` — ascending object count.
-    packs: Vec<usize>,
-    /// `geometry->split`. `packs[..split]` roll up; `packs[split..]` survive.
-    split: usize,
+/// One pack of a [`Geometry`].
+struct GeometryPack {
+    /// `pack_basename(p)`.
+    basename: String,
+    /// The `.idx`.
+    path: PathBuf,
+    local: bool,
+    /// `pack_geometry_weight()` (repack-geometry.c:10-15): what its index says
+    /// it holds.
+    weight: u64,
 }
 
-/// `geometry_pack_weight()` (builtin/repack.c:304-309): a pack weighs what its
-/// index says it holds.
-fn geometry_pack_weight(index: &pack::index::File) -> u64 {
-    u64::from(index.num_objects())
+/// `struct pack_geometry`: the packs a `--geometric=<factor>` run weighs,
+/// ordered by object count, and the index that separates the ones being rolled
+/// into a new pack from the ones left alone. Promisor packs are weighed on
+/// their own.
+struct Geometry {
+    packs: Vec<GeometryPack>,
+    /// `packs[..split]` roll up; `packs[split..]` survive.
+    split: usize,
+    promisor: Vec<GeometryPack>,
+    promisor_split: usize,
 }
 
 impl Geometry {
-    /// `init_pack_geometry()` (builtin/repack.c:323-368) followed by
-    /// `split_pack_geometry()` (:370-445).
-    fn compute(st: &State, existing: &[pack::index::File], pack_dir: &Path, factor: f64) -> Self {
-        // `for (p = get_all_packs(...))`, minus the two skips the loop makes:
-        // a kept pack — `p->pack_keep` or a `--keep-pack` name, which is
-        // exactly what [`droppable`] answers — and a cruft pack, which is the
-        // one carrying a `.mtimes` sidecar.
-        let mut packs: Vec<usize> = (0..existing.len())
-            .filter(|&i| {
-                let path = existing[i].path();
-                path.parent() == Some(pack_dir)
-                    && droppable(st, path)
-                    && !path.with_extension("mtimes").exists()
-            })
-            .collect();
-        // `QSORT(geometry->pack, geometry->pack_nr, geometry_cmp)`. git's
-        // comparator looks at the weight alone and leaves ties in whatever
-        // order the pack list had; the path breaks them here so a run is
-        // reproducible.
-        packs.sort_by_key(|&i| {
-            (
-                geometry_pack_weight(&existing[i]),
-                existing[i].path().to_path_buf(),
-            )
-        });
-
-        // `--geometric=<n>` is an integer option in git, so the factor is whole;
-        // a negative one cannot reach here because `if (geometric_factor)` is
-        // the gate and the parser has already rejected what is not a number.
-        let factor = factor.max(0.0) as u64;
-        let weight = |slot: usize| geometry_pack_weight(&existing[packs[slot]]);
-
-        let split = if packs.is_empty() {
-            0
-        } else {
-            // "First, count the number of packs (in descending order of size)
-            // which already form a geometric progression." (:383-395)
-            let mut i = packs.len() - 1;
-            while i > 0 {
-                if weight(i) < factor.saturating_mul(weight(i - 1)) {
-                    break;
-                }
-                i -= 1;
+    /// `pack_geometry_init()` and `pack_geometry_split()`
+    /// (repack-geometry.c:29-111, :191-212), without the incremental MIDX's
+    /// layer threshold.
+    fn compute(st: &State, repo: &gix::Repository) -> Self {
+        let inventory = super::pack_objects::PackInventory::load(repo, &Default::default());
+        let skip_kept = honor_pack_keep(st, repo);
+        let (mut packs, mut promisor) = (Vec::new(), Vec::new());
+        for p in inventory.packs {
+            if (st.local && !p.local)
+                || (skip_kept && (p.keep || (p.local && st.keep_packs.contains(&p.basename))))
+                || p.cruft
+            {
+                continue;
             }
-            let mut split = i;
-            // "Move the split one to the right, since the top element in the
-            // last-compared pair can't be in the progression." (:397-406)
-            if split > 0 {
-                split += 1;
-            }
-            // "creating that new pack may cause packs in the heavy half to no
-            // longer form a geometric progression" — roll up as many of them as
-            // it takes to restore it. (:408-443)
-            let mut total: u64 = (0..split).map(weight).sum();
-            for slot in split..packs.len() {
-                if weight(slot) >= factor.saturating_mul(total) {
-                    break;
-                }
-                total += weight(slot);
-                split += 1;
-            }
-            split
-        };
-
-        Geometry { packs, split }
+            let path = p.index.path().to_path_buf();
+            let list = if path.with_extension("promisor").exists() { &mut promisor } else { &mut packs };
+            list.push(GeometryPack {
+                basename: p.basename,
+                path,
+                local: p.local,
+                weight: u64::from(p.index.num_objects()),
+            });
+        }
+        let factor = st.geometric_factor.max(0.0) as u64;
+        let (packs, split) = split_by_weight(packs, factor);
+        let (promisor, promisor_split) = split_by_weight(promisor, factor);
+        Geometry { packs, split, promisor, promisor_split }
     }
 
-    /// Every object the packs below the split hold: the include half of what
-    /// `cmd_repack()` writes to `pack-objects --stdin-packs`
-    /// (builtin/repack.c:960-961).
-    fn rolled_up_objects(&self, existing: &[pack::index::File]) -> Vec<ObjectId> {
-        self.packs[..self.split]
-            .iter()
-            .flat_map(|&i| existing[i].iter().map(|e| e.oid))
-            .collect()
+    /// What `cmd_repack()` writes to `pack-objects --stdin-packs`
+    /// (builtin/repack.c:561-588). Under `repack.midxMustContainCruft=false` a
+    /// surviving pack outside the MIDX, whose `.idx` names `in_midx` then are,
+    /// is not assumed closed under reachability and gets a `!`.
+    fn stdin(&self, in_midx: Option<&[String]>) -> String {
+        let mut out = String::new();
+        for p in &self.packs[..self.split] {
+            out.push_str(&format!("{}\n", p.basename));
+        }
+        for p in &self.packs[self.split..] {
+            let stem = p.basename.strip_suffix(".pack").unwrap_or(&p.basename);
+            let closed = in_midx.is_none_or(|names| names.iter().any(|n| n.strip_suffix(".idx") == Some(stem)));
+            out.push_str(&format!("{}{}\n", if closed { '^' } else { '!' }, p.basename));
+        }
+        out
     }
 
-    /// Every object the packs at or above the split hold: the `^` half of the
-    /// same list (builtin/repack.c:962-963), which `pack-objects` turns into
-    /// kept-in-core packs so their objects stay out of the new pack.
-    fn surviving_objects(&self, existing: &[pack::index::File]) -> HashSet<ObjectId> {
-        self.packs[self.split..]
-            .iter()
-            .flat_map(|&i| existing[i].iter().map(|e| e.oid))
-            .collect()
+    /// What `pack_geometry_repack_promisors()` writes to its child, when there
+    /// is a promisor pack to roll up (repack-promisor.c:112-140).
+    fn promisor_stdin(&self) -> Option<String> {
+        (self.promisor_split > 0).then(|| {
+            let (rolled_up, surviving) = self.promisor.split_at(self.promisor_split);
+            let rolled_up = rolled_up.iter().map(|p| format!("{}\n", p.basename));
+            rolled_up.chain(surviving.iter().map(|p| format!("^{}\n", p.basename))).collect()
+        })
     }
 
-    /// The index paths of the packs at or above the split, which
-    /// `midx_included_packs()` puts in the MIDX (repack-midx.c:164-182).
-    fn surviving_paths(&self, existing: &[pack::index::File]) -> Vec<PathBuf> {
-        self.packs[self.split..].iter().map(|&i| existing[i].path().to_path_buf()).collect()
+    /// The packs `pack_geometry_remove_redundant()` looks at for `-d`
+    /// (repack-geometry.c:281-291).
+    fn rolled_up(&self) -> impl Iterator<Item = &GeometryPack> {
+        self.packs[..self.split].iter().chain(&self.promisor[..self.promisor_split])
     }
 
-    /// `pack_geometry_preferred_pack()` (repack-geometry.c:214-248): the
-    /// largest pack above the split, as the `pack-<hash>.pack` basename
-    /// `--preferred-pack` takes, or `None` when every pack rolls up.
-    fn preferred_pack(&self, existing: &[pack::index::File]) -> Option<String> {
-        let &last = self.packs[self.split..].last()?;
-        let path = existing[last].path().with_extension("pack");
-        path.file_name().map(|n| n.to_string_lossy().into_owned())
+    /// The index paths of the local packs at or above the split, which
+    /// `midx_included_packs()` puts in the MIDX (repack-midx.c:164-187).
+    fn surviving_paths(&self) -> Vec<PathBuf> {
+        self.packs[self.split..].iter().filter(|p| p.local).map(|p| p.path.clone()).collect()
     }
 
-    /// The index paths `-d` may remove: the rolled-up packs, and only those.
-    fn rolled_up_paths(&self, existing: &[pack::index::File], pack_dir: &Path) -> Vec<PathBuf> {
-        self.packs[..self.split]
-            .iter()
-            .map(|&i| existing[i].path().to_path_buf())
-            .filter(|p| p.parent() == Some(pack_dir))
-            .collect()
+    /// `pack_geometry_preferred_pack()` (repack-geometry.c:214-247): the
+    /// largest local pack above the split, as the `pack-<hash>.pack` basename
+    /// `--preferred-pack` takes.
+    fn preferred_pack(&self) -> Option<String> {
+        self.packs[self.split..].iter().rev().find(|p| p.local).map(|p| p.basename.clone())
     }
+}
+
+/// `QSORT(pack, pack_nr, pack_geometry_cmp)` and `compute_pack_geometry_split()`
+/// (repack-geometry.c:113-189).
+fn split_by_weight(packs: Vec<GeometryPack>, factor: u64) -> (Vec<GeometryPack>, usize) {
+    // The comparator looks at the weight alone, so the C library's sort decides
+    // where packs of one weight go.
+    let mut order: Vec<usize> = (0..packs.len()).collect();
+    super::pack_objects::platform_qsort(&mut order, &|a, b| packs[a].weight.cmp(&packs[b].weight));
+    let mut slots: Vec<Option<GeometryPack>> = packs.into_iter().map(Some).collect();
+    let packs: Vec<GeometryPack> = order.into_iter().filter_map(|at| slots[at].take()).collect();
+    let weight = |slot: usize| packs[slot].weight;
+    if packs.is_empty() {
+        return (packs, 0);
+    }
+
+    // "First, count the number of packs (in descending order of size) which
+    // already form a geometric progression."
+    let mut split = packs.len() - 1;
+    while split > 0 && weight(split) >= factor.saturating_mul(weight(split - 1)) {
+        split -= 1;
+    }
+    // "Move the split one to the right, since the top element in the
+    // last-compared pair can't be in the progression."
+    if split > 0 {
+        split += 1;
+    }
+    // "creating that new pack may cause packs in the heavy half to no longer
+    // form a geometric progression": roll up as many of them as it takes to
+    // restore it.
+    let mut total: u64 = (0..split).map(weight).sum();
+    while split < packs.len() && weight(split) < factor.saturating_mul(total) {
+        total += weight(split);
+        split += 1;
+    }
+    (packs, split)
 }
 
 /// `p->pack_local`: whether a pack [`super::prune::pack_indices`] listed lives in
@@ -2812,6 +2875,8 @@ fn pushes_keep_unreachable(st: &State, existing: &[pack::index::File], pack_dir:
             .any(|file| is_existing_local(pack_dir, file.path()) && droppable(st, file.path()))
 }
 
+/// Whether `-d` may remove the pack whose index is at `index_path`: a `.keep`
+/// beside it, or a `--keep-pack` naming it, pins it in place.
 fn droppable(st: &State, index_path: &Path) -> bool {
     if index_path.with_extension("keep").exists() {
         return false;
@@ -3254,6 +3319,12 @@ fn set_long(idx: usize, negated: bool, value: Option<&str>, st: &mut State) {
         // back to `--max-pack-size` when unset (builtin/repack.c:496-497).
         "max-cruft-size" => {
             st.max_cruft_size = value
+                .filter(|_| on)
+                .and_then(scaled)
+                .and_then(|n| u64::try_from(n).ok())
+        }
+        "combine-cruft-below-size" => {
+            st.combine_cruft_below_size = value
                 .filter(|_| on)
                 .and_then(scaled)
                 .and_then(|n| u64::try_from(n).ok())

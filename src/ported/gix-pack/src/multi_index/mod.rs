@@ -42,7 +42,7 @@ pub struct File<T = MMap> {
 
 ///
 pub mod write;
-pub use write::function::write_from_index_paths;
+pub use write::function::{write_from_index_paths, write_from_sources};
 
 ///
 mod access;

@@ -1117,8 +1117,9 @@ impl Drop for LockFile {
 }
 
 /// `unable_to_lock_message()` (lockfile.c:254-300) without a pid file.
-fn unable_to_lock_message(path: &Path, err: &std::io::Error) -> String {
-    let abs = crate::pathspec::absolute_path(path);
+pub(super) fn unable_to_lock_message(path: &Path, err: &std::io::Error) -> String {
+    // `absolute_path()` on git's own spelling, which has no `./` in front.
+    let abs = crate::pathspec::absolute_path(path.strip_prefix(".").unwrap_or(path));
     if err.kind() == std::io::ErrorKind::AlreadyExists {
         format!(
             "Unable to create '{}.lock': {}.\n\n\

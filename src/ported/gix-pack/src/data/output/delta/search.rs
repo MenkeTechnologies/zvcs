@@ -281,6 +281,25 @@ pub fn name_hash(path: &[u8]) -> u32 {
     hash
 }
 
+/// git's `pack_name_hash_v2()` (pack-objects.h:224-250), what
+/// `--name-hash-version=2` selects: each path component is hashed from its
+/// bit-reversed bytes and folded into the hash of the directories above it.
+pub fn name_hash_v2(path: &[u8]) -> u32 {
+    let (mut hash, mut base) = (0u32, 0u32);
+    for &c in path {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if c == b'/' {
+            base = (base >> 6) ^ hash;
+            hash = 0;
+        } else {
+            hash = (hash >> 2).wrapping_add(u32::from(c.reverse_bits()) << 24);
+        }
+    }
+    (base >> 6) ^ hash
+}
+
 /// git's numbering of object types, which `type_size_sort` compares directly.
 fn type_rank(kind: gix_object::Kind) -> u8 {
     use gix_object::Kind::*;

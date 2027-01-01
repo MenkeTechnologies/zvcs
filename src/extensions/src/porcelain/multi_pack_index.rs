@@ -1,28 +1,24 @@
 //! `git multi-pack-index` — write, verify, expire and compact a multi-pack-index (MIDX).
 //!
-//! Covered: the `write`, `verify` and `expire` sub-commands in their default
-//! (v1, non-incremental) form and `write --bitmap`, `compact`'s argument handling and
+//! Covered: `write`, `verify`, `expire` and `repack` in their default (v1,
+//! non-incremental) form and `write --bitmap`, `compact`'s argument handling and
 //! chain lookup, the global `--object-dir=<dir>` / `--object-dir <dir>` /
 //! `--no-object-dir` and `--progress` / `--no-progress` options, and the `-h`
 //! usage blocks for the top level and for `write`, `verify`, `expire`,
-//! `repack` and `compact` — each reproduced byte-for-byte along with git's exit
-//! code 129. `write`, `verify` and `expire` print nothing on success, so the
-//! interesting comparison is the on-disk artifact: the MIDX produced here is
-//! byte-identical to stock git's for the default case, because
-//! `gix_pack::multi_index::write_from_index_paths` emits the same header
-//! (`MIDX`, version 1, hash id, chunk count, zero base files, pack count), the
-//! same four chunks in the same order (`PNAM`, `OIDF`, `OIDL`, `OOFF`, plus
-//! `LOFF` when a pack exceeds 2 GiB, and `RIDX` + `BTMP` for `--bitmap`), the
-//! same 4-byte `PNAM` padding, the same pack ordering (index basenames sorted), and the same duplicate resolution
-//! (highest `.idx` mtime wins, ties broken by ascending pack index) that
-//! `midx-write.c`'s `midx_oid_compare()` uses when no preferred pack is given.
+//! `repack` and `compact`, along with git's exit code 129.
 //!
-//! `expire` is a direct port of `midx.c`'s `expire_midx_packs()`: tally how many
-//! MIDX entries name each pack, drop every pack with a zero tally unless it is
-//! `.keep`-protected or a cruft pack (`.mtimes`), unlink those pack files, and
-//! only then rewrite the MIDX from what is left — leaving the MIDX untouched
-//! when nothing was dropped, which is what git does and what a differential
-//! state comparison notices.
+//! `write` is a port of `write_midx_internal()` (midx-write.c): the packs an
+//! existing MIDX names come first and keep their objects without their `.idx`
+//! being opened, a damaged MIDX is diagnosed and ignored, and the file is left
+//! alone when it already covers the packs found.
+//! `gix_pack::multi_index::write_from_sources` emits it, with the preferred
+//! pack's copy of a duplicate first, then the newest pack's, then the lowest
+//! pack number's, as `midx_oid_compare()` orders them.
+//!
+//! `expire` is a port of `expire_midx_packs()`: tally how many MIDX entries
+//! name each pack, drop every pack with a zero tally unless it is
+//! `.keep`-protected or a cruft pack (`.mtimes`), and rewrite the MIDX without
+//! them, leaving it untouched when nothing was dropped.
 //!
 //! `compact <from> <to>` collapses a range of MIDX chain layers. Its argument
 //! handling and endpoint lookup are ported exactly (wrong argument count →
@@ -51,19 +47,14 @@
 //! non-cruft pack when `--batch-size` is absent, and
 //! `fill_included_packs_batch()` oldest-first under the size budget when it is
 //! given. Otherwise every MIDX entry belonging to a picked pack is written into
-//! one new pack, in MIDX order, and the MIDX is rewritten over the enlarged pack
-//! set. The old packs stay: `midx_repack()` unlinks nothing, which is what
-//! leaves `expire` a job. The new pack carries this port's undeltified pack
-//! bytes, so on a repository whose objects git also stores undeltified the file
-//! is byte-identical, and on any other it is larger and differently named while
-//! covering the same object set.
+//! one new pack by a `pack-objects` child, and the MIDX is rewritten over the
+//! enlarged pack set. The old packs stay: `midx_repack()` unlinks nothing, which
+//! is what leaves `expire` a job.
 //!
 //! `write --stdin-packs` reads a set of `.idx` basenames from stdin (git's
-//! `read_packs_from_stdin` + `write_midx_file_only`) and indexes only the packs
-//! it names whose `.pack` sibling exists, ignoring any existing MIDX. The `.idx`
-//! list is fed straight to `write_from_index_paths`, so the artifact is
-//! byte-identical to a full `write` restricted to that pack set (and an empty
-//! resulting set reproduces `error: no pack files to index.` / exit 255).
+//! `read_packs_from_stdin()`) and indexes only the packs it names, ignoring any
+//! existing MIDX; an empty resulting set is `error: no pack files to index.`
+//! and exit 255.
 //!
 //! `write --refs-snapshot=<path>` (and its separate-argument form) is an
 //! `OPT_FILENAME`, `:(optional)` and all. git only consults the snapshot when it
@@ -75,16 +66,10 @@
 //! leaving no MIDX behind. The snapshot does not touch the preferred pack:
 //! `find_commits_for_midx_bitmap()` is its only reader (midx-write.c:1706).
 //!
-//! `write --preferred-pack=<name>` is honoured where it is observable:
-//! duplicate-object resolution, and — with `--bitmap` — the pseudo-pack order
-//! the `RIDX` chunk and the bitmap's bits are laid out in. When the named pack
-//! is not among those being indexed, git warns `unknown preferred pack: '<name>'` and
-//! falls back to its default resolution (newest `.idx` mtime, then lowest pack
-//! index) — exactly what `write_from_index_paths` already does — so that path is
-//! reproduced warning-for-warning and byte-for-byte. A *known* preferred pack
-//! only changes the winner when an object id is shared across the indexed packs;
-//! with `--bitmap` the writer puts that pack's copy first, as
-//! `midx_oid_compare()` does, and without it that single case bails (see below).
+//! `write --preferred-pack=<name>` decides which copy of a duplicate object the
+//! MIDX names and, with `--bitmap`, the pseudo-pack order the `RIDX` chunk and
+//! the bitmap's bits are laid out in. A name that is not among the packs being
+//! indexed is warned about, `unknown preferred pack: '<name>'`, and ignored.
 //!
 //! git's two `write` cross-flag validations run before any artifact is produced
 //! and are reproduced as usage errors (exit 129): `--no-write-chain-file`
@@ -96,11 +81,6 @@
 //!
 //! Not covered — these `bail!` rather than producing a diverging artifact:
 //!
-//!   * `write --preferred-pack=<name>` without `--bitmap` when the named pack is
-//!     present *and* the indexed packs share an object id — the only case the
-//!     value changes which copy of the object the MIDX names.
-//!     `write_from_index_paths` takes the preferred pack only through its
-//!     `--bitmap` order, so without one it has no hook for that tie-break.
 //!   * `write --incremental` (with or without `--base=` /
 //!     `--no-write-chain-file`), and the actual collapsing step of `compact`
 //!     once both endpoints resolve — these read and write MIDX chain layers
@@ -382,7 +362,7 @@ pub fn multi_pack_index(args: &[String]) -> Result<ExitCode> {
         Some("verify") => verify(&rest, object_dir, progress),
         Some("expire") => expire(&rest, object_dir),
         Some("compact") => compact(&rest, object_dir),
-        Some("repack") => repack(&rest, object_dir),
+        Some("repack") => repack(&rest, object_dir, progress),
         Some(other) => Ok(usage_error(
             Some(&format!("unknown subcommand: `{other}'")),
             USAGE,
@@ -548,250 +528,295 @@ fn write_with(
     let (repo, pack_dir) = object_store(object_dir)?;
     reject_chain(&pack_dir)?;
 
-    // The existing MIDX is not merely something to compare against at the end:
-    // `write_midx_internal()` *starts* from it, and both ways that can go wrong
-    // are observable.
-    //
-    // ```c
-    // if (!opts->packs_to_include || ctx.incremental) {
-    //         struct multi_pack_index *m = get_multi_pack_index(opts->source);
-    //         if (m && !midx_checksum_valid(m)) {
-    //                 warning(_("ignoring existing multi-pack-index; checksum mismatch"));
-    //                 m = NULL;
-    //         }
-    //         [...]
-    //                 if (!opts->packs_to_include)
-    //                         ctx.m = m;
-    // }
-    // [...]
-    // } else if (ctx.m && !ctx.compact && fill_packs_from_midx(&ctx)) {
-    //         goto cleanup;
-    // }
-    // ```
-    //
-    // (midx-write.c:1311-1330 and :1376-1378, git 2.55.0.) `packs_to_include` is
-    // `--stdin-packs`, which is why neither happens under it: that write starts
-    // from the named packs and never reads what is already there.
-    //
-    // The first is a *warning* and the write carries on from scratch; the second
-    // is fatal. `fill_packs_from_midx()` walks the pack names the MIDX records
-    // and opens each one through `prepare_midx_pack()`, whose failure becomes
-    // `error(_("could not load pack %d"), pack_int_id)` (:957-970). That returns
-    // -1 into the `goto cleanup` that leaves `result` at its `-1` initializer
-    // (:1270), so git exits 255 having written nothing. A MIDX naming a pack
-    // somebody deleted is exactly that case, and answering it by quietly
-    // rewriting the MIDX is the port claiming a repair git does not perform.
-    if !stdin_packs {
-        if let Ok(existing) = multi_index::File::at(pack_dir.join("multi-pack-index"), None) {
-            if existing
-                .verify_checksum(&mut gix::progress::Discard, &AtomicBool::new(false))
-                .is_err()
-            {
-                eprintln!("warning: ignoring existing multi-pack-index; checksum mismatch");
-            } else if let Some(id) = unloadable_midx_pack(&pack_dir, &existing) {
+    write_midx_internal(
+        &repo,
+        &pack_dir,
+        WriteMidx {
+            to_include: stdin_packs.then(|| stdin_input.unwrap_or_else(read_stdin_pack_names)),
+            preferred: preferred.as_deref(),
+            bitmap,
+            refs_snapshot: refs_snapshot.as_deref(),
+            to_drop: None,
+        },
+    )
+}
+
+/// `struct write_midx_opts`, for a flat, non-compacting write.
+#[derive(Default)]
+struct WriteMidx<'a> {
+    /// `packs_to_include`, as `.idx` names.
+    to_include: Option<std::collections::HashSet<String>>,
+    preferred: Option<&'a str>,
+    bitmap: bool,
+    refs_snapshot: Option<&'a str>,
+    /// `packs_to_drop`, as `.idx` names.
+    to_drop: Option<Vec<PathBuf>>,
+}
+
+/// One pack of `ctx.info`.
+struct PackInfo {
+    /// The `.idx` name.
+    name: String,
+    index: PathBuf,
+    /// `p->mtime`.
+    mtime: u64,
+    /// `p->num_objects`, which `open_pack_index()` fills: `None` until then, and
+    /// when it fails.
+    num_objects: Option<u32>,
+}
+
+impl PackInfo {
+    /// `add_packed_git()` (packfile.c): the pack has to be there, its index need not be.
+    fn add(pack_dir: &Path, name: String) -> Option<Self> {
+        let index = pack_dir.join(&name);
+        let meta = fs::metadata(index.with_extension("pack")).ok().filter(fs::Metadata::is_file)?;
+        Some(PackInfo { name, index, mtime: mtime_seconds(&meta), num_objects: None })
+    }
+
+    /// `open_pack_index()`, `label` being git's spelling of the pack directory.
+    fn open_index(&mut self, label: &str, hash: gix::hash::Kind) -> bool {
+        if self.num_objects.is_none() {
+            self.num_objects = open_pack_index(&self.index, label, hash).map(|idx| idx.num_objects());
+        }
+        self.num_objects.is_some()
+    }
+}
+
+/// `st_mtime`.
+fn mtime_seconds(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `open_pack_index()` (packfile.c:265-283) on the index at `path`, after the
+/// `error()` of `check_packed_git_idx()` when it will not load.
+fn open_pack_index(path: &Path, label: &str, hash: gix::hash::Kind) -> Option<gix::odb::pack::index::File> {
+    match gix::odb::pack::index::File::at(path, hash) {
+        Ok(index) => Some(index),
+        Err(_) => {
+            let shown = Path::new(label).join(path.file_name().unwrap_or_default());
+            super::index_pack::report_bad_idx_size(if shown.exists() { &shown } else { path }, hash);
+            None
+        }
+    }
+}
+
+/// `get_multi_pack_index()`, or `load_multi_pack_index()` on its own: the flat
+/// MIDX in `pack_dir` after what loading it printed, with whether its checksum
+/// holds (`midx_checksum_valid()`). A `die()` on the way comes back as `Err`.
+struct ExistingMidx {
+    valid: bool,
+    version: u8,
+    pack_names: Vec<String>,
+}
+
+fn load_existing(repo: &gix::Repository, pack_dir: &Path) -> Result<Option<ExistingMidx>> {
+    let label = format!("{}/pack/multi-pack-index", source_label(repo, pack_dir));
+    let mut log = MidxLog::default();
+    let mut layers = load_midx_layers(pack_dir, &label, repo.object_hash(), &mut log)?;
+    for line in &log.lines {
+        eprintln!("{line}");
+    }
+    if let Some(message) = log.died {
+        return Err(crate::fatal::die(message));
+    }
+    Ok(layers.pop().map(|m| {
+        let (body, trailer) = m.data.split_at(m.data.len() - m.hash_len);
+        let mut hasher = gix::hash::hasher(repo.object_hash());
+        hasher.update(body);
+        ExistingMidx {
+            valid: hasher.try_finalize().is_ok_and(|id| id.as_slice() == trailer),
+            version: m.data[4],
+            pack_names: m.pack_names,
+        }
+    }))
+}
+
+/// Open the MIDX [`load_existing()`] vouched for with the reader that has its entries.
+fn open_valid(pack_dir: &Path) -> Result<multi_index::File> {
+    Ok(multi_index::File::at(pack_dir.join("multi-pack-index"), None)?)
+}
+
+/// `write_midx_internal()` (midx-write.c:1254-1849) for a flat MIDX. Its
+/// `result` of -1 is exit 255.
+fn write_midx_internal(repo: &gix::Repository, pack_dir: &Path, opts: WriteMidx<'_>) -> Result<ExitCode> {
+    let failed = Ok(ExitCode::from(255));
+    let hash = repo.object_hash();
+    let label = format!("{}/pack", source_label(repo, pack_dir));
+
+    // An existing MIDX is where the write starts from unless the packs are
+    // given: its packs are carried forward and its entries copied (:1311-1330).
+    let mut existing = match &opts.to_include {
+        None => load_existing(repo, pack_dir)?,
+        Some(_) => None,
+    };
+    if existing.as_ref().is_some_and(|m| !m.valid) {
+        eprintln!("warning: ignoring existing multi-pack-index; checksum mismatch");
+        existing = None;
+    }
+
+    // `fill_packs_from_midx()` (:972-990).
+    let mut info: Vec<PackInfo> = Vec::new();
+    for (id, name) in existing.iter().flat_map(|m| &m.pack_names).enumerate() {
+        match PackInfo::add(pack_dir, name.clone()) {
+            Some(pack) => info.push(pack),
+            // Expiration has just removed these, with the packs still open.
+            None if opts.to_drop.as_ref().is_some_and(|drop| drop.iter().any(|d| d.as_os_str() == name.as_str())) => {
+                info.push(PackInfo { name: name.clone(), index: pack_dir.join(name), mtime: 0, num_objects: None });
+            }
+            None => {
                 eprintln!("error: could not load pack {id}");
-                return Ok(ExitCode::from(255));
+                return failed;
+            }
+        }
+    }
+    let start_pack = info.len();
+    // `for_each_file_in_pack_dir(..., add_pack_to_midx, ...)` (:162-193), in
+    // `readdir()` order.
+    for entry in fs::read_dir(pack_dir).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !name.ends_with(".idx")
+            || info[..start_pack].iter().any(|p| p.name == name)
+            || opts.to_include.as_ref().is_some_and(|wanted| !wanted.contains(&name))
+        {
+            continue;
+        }
+        let Some(mut pack) = PackInfo::add(pack_dir, name) else {
+            eprintln!("warning: failed to add packfile '{label}/{}'", entry.file_name().to_string_lossy());
+            continue;
+        };
+        if !pack.open_index(&label, hash) {
+            eprintln!("warning: failed to open pack-index '{label}/{}'", pack.name);
+            continue;
+        }
+        info.push(pack);
+    }
+
+    // "If there is no MIDX then either it doesn't exist, or we're doing a
+    // geometric repack. Try to load it from the source" (:1403-1436). One that
+    // covers exactly these packs is left alone, `RIDX` and `BTMP` chunks
+    // included; only its bitmap goes when none is wanted.
+    if opts.to_drop.is_none() {
+        let reloaded = match &existing {
+            Some(_) => None,
+            None => load_existing(repo, pack_dir)?,
+        };
+        if let Some(midx) = existing.as_ref().or(reloaded.as_ref()) {
+            if !midx_needs_update(midx, &info) {
+                if !opts.bitmap {
+                    clear_midx_bitmaps(pack_dir, None);
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if midx_bitmap_present(pack_dir) {
+                    return Ok(ExitCode::SUCCESS);
+                }
             }
         }
     }
 
-    // The pack set: every pack in the object store, or — with `--stdin-packs` —
-    // only those whose `.idx` basename git read from stdin (existing MIDX
-    // ignored, matching `write_midx_file_only`).
-    let mut index_paths = pack_indices(&pack_dir);
-    if stdin_packs {
-        let wanted = stdin_input.unwrap_or_else(read_stdin_pack_names);
-        index_paths.retain(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| wanted.contains(n))
-        });
-    }
-
-    if index_paths.is_empty() {
-        // `midx-write.c`: `error(_("no pack files to index."))`, and cmd_* hands
-        // the -1 straight back to git, which exits 255.
-        eprintln!("error: no pack files to index.");
-        return Ok(ExitCode::from(255));
-    }
-    // `--preferred-pack` steers duplicate-object resolution and, when the
-    // reverse-index chunks are written, the pseudo-pack order they encode. git
-    // warns and falls back to its default resolution when the named pack is not
-    // among those being indexed; that default is exactly the
-    // `write_from_index_paths` tie-break (newest `.idx` mtime, then lowest pack
-    // index), so an unknown preferred pack stays byte-identical. A *known*
-    // preferred pack changes the winner only when the same object id appears in
-    // more than one of the indexed packs. gix-pack's writer applies
-    // `midx_oid_compare()`'s preferred-first rule only when the pack reaches it
-    // through the `--bitmap` order, so a duplicate without `--bitmap` is the one
-    // case it cannot reproduce, and it bails there and nowhere else.
-    let mut preferred_index_name: Option<std::ffi::OsString> = None;
-    if let Some(name) = &preferred {
-        if preferred_pack_present(name, &index_paths) {
-            if !bitmap && has_cross_pack_duplicates(&index_paths, repo.object_hash())? {
-                anyhow::bail!(
-                    "multi-pack-index write --preferred-pack={name} cannot be reproduced here — the indexed packs share at least one object id and gix_pack::multi_index::write_from_index_paths does not expose the preferred-pack tie-break git uses to resolve the duplicate"
-                );
+    // (:1443-1503.) Without a name only a bitmap has a preferred pack: the
+    // oldest, `ctx.info` order deciding between packs of one age.
+    let preferred = match opts.preferred {
+        Some(name) => {
+            let found = info.iter().position(|p| {
+                p.name == name || p.name.strip_suffix("idx").is_some_and(|base| name.strip_suffix("pack") == Some(base))
+            });
+            if found.is_none() {
+                eprintln!("warning: unknown preferred pack: '{name}'");
             }
-            preferred_index_name = index_name_of(name, &index_paths);
-        } else {
-            eprintln!("warning: unknown preferred pack: '{name}'");
+            found
         }
-    } else if bitmap {
-        // ```c
-        // } else if (ctx.nr &&
-        //            (opts->flags & (MIDX_WRITE_REV_INDEX | MIDX_WRITE_BITMAP))) {
-        //         struct packed_git *oldest = ctx.info[0].p;
-        //         ctx.preferred_pack_idx = 0;
-        // ```
-        //
-        // (midx-write.c:1458-1497, v2.55.0.) `--bitmap` always picks a preferred
-        // pack, so that "the pack from which the first object is selected in
-        // pseudo pack-order has all of its objects selected from that pack".
-        preferred_index_name = default_preferred_pack(&pack_dir, &index_paths);
-    }
-
-    // `--bitmap` is `OPT_BIT(0, "bitmap", &opts.flags, ..., MIDX_WRITE_BITMAP |
-    // MIDX_WRITE_REV_INDEX)` (builtin/multi-pack-index.c:155-156), and the two
-    // reverse-index chunks are planned for either bit
-    // (midx-write.c:1674-1682) — so a bitmap write is also the only write whose
-    // MIDX carries `RIDX` and `BTMP`. The separate `multi-pack-index-<hash>.rev`
-    // file is *not* written: that is gated on `GIT_TEST_MIDX_WRITE_REV`
-    // (midx-write.c:1691-1693).
-    let bitmap_order = bitmap.then(|| multi_index::write::BitmapOrder {
-        preferred_index_name,
-    });
-
-    // ```c
-    // if (midx && !midx_needs_update(midx, &ctx)) {
-    //         [...]
-    //         if (bitmap_exists || !want_bitmap) {
-    //                 if (!want_bitmap)
-    //                         clear_midx_files_ext(ctx.source, "bitmap", NULL);
-    //                 result = 0;
-    //                 goto cleanup;
-    //         }
-    // }
-    // ```
-    //
-    // (midx-write.c:1405-1435, v2.55.0.) A MIDX that already covers exactly this
-    // pack set is left alone, bytes and mtime both — so a plain `write` after a
-    // `write --bitmap` does *not* strip the `RIDX` and `BTMP` chunks the bitmap
-    // write added; it only drops the bitmap itself. Rewriting instead would
-    // leave a MIDX stock never produces from this sequence.
-    if !midx_needs_update(&pack_dir, &index_paths) {
-        if bitmap {
-            if midx_bitmap_present(&pack_dir) {
-                return Ok(ExitCode::SUCCESS);
+        None if opts.bitmap && !info.is_empty() => {
+            let mut oldest = 0;
+            info[0].open_index(&label, hash);
+            for i in 1..info.len() {
+                if info[oldest].num_objects.unwrap_or(0) == 0 || info[i].mtime < info[oldest].mtime {
+                    oldest = i;
+                    info[i].open_index(&label, hash);
+                }
             }
-        } else {
-            clear_midx_bitmaps(&pack_dir, None);
-            return Ok(ExitCode::SUCCESS);
+            info[oldest].num_objects.is_some_and(|n| n > 0).then_some(oldest)
         }
-    }
-
-    let Some(staged) = write_midx_from(&pack_dir, repo.object_hash(), index_paths, bitmap_order)?
-    else {
-        // `midx-write.c`: `error(_("no pack files to index."))`, and cmd_* hands
-        // the -1 straight back to git, which exits 255.
-        eprintln!("error: no pack files to index.");
-        return Ok(ExitCode::from(255));
+        None => None,
     };
+    if let Some(at) = preferred {
+        let pack = &mut info[at];
+        if !pack.open_index(&label, hash) {
+            crate::git_fatal!("failed to open preferred pack {}", pack.name);
+        }
+        if pack.num_objects == Some(0) {
+            let base = pack.name.strip_suffix(".idx").unwrap_or(&pack.name);
+            eprintln!("error: cannot select preferred pack {label}/{base}.pack with no objects");
+            return failed;
+        }
+    }
 
-    // git holds the MIDX in a lock file for the whole of `write_midx_internal()`
-    // and only calls `commit_lock_file()` once the bitmap is on disk
-    // (midx-write.c:1700-1725, 1820-1825). A bitmap that cannot be built
-    // therefore leaves *no* MIDX behind, not a MIDX without one — measured on
-    // stock 2.55.0, whose `--stdin-packs` write of one pack of a two-pack
-    // repository reports `Packfile doesn't have full closure` and leaves the
-    // pack directory exactly as it found it.
-    //
-    // A `die()` on the way — `read_refs_snapshot()`'s among them — runs the
-    // lock file's atexit cleanup, which likewise leaves no MIDX behind.
-    let built = if bitmap {
-        write_midx_bitmap(&repo, &pack_dir, &staged.checksum, &staged.written, refs_snapshot.as_deref())
-    } else {
-        Ok(true)
+    // `packs_to_drop` against the packs there are (:1536-1563).
+    let dropped = opts.to_drop.unwrap_or_default();
+    let mut missing = false;
+    for name in &dropped {
+        if !info.iter().any(|p| name.as_os_str() == p.name.as_str()) {
+            eprintln!("error: did not see pack-file {} to drop", name.display());
+            missing = true;
+        }
+    }
+    if missing {
+        return failed;
+    }
+    if info.len() == dropped.len() {
+        eprintln!("error: no pack files to index.");
+        return failed;
+    }
+
+    let file = existing.as_ref().map(|_| open_valid(pack_dir)).transpose()?;
+    let sources = multi_index::write::Sources {
+        existing: file.as_ref().map(|file| (file, pack_dir)),
+        dropped: &dropped,
+        index_paths: info[start_pack..].iter().map(|p| p.index.clone()).collect(),
+        preferred_index_name: preferred.map(|at| info[at].name.clone().into()),
     };
-    let built = match built {
-        Ok(built) => built,
+    let staged = StagedMidx::write(pack_dir, hash, sources, opts.bitmap)?;
+    // "refusing to write multi-pack .bitmap without any objects" (:1619-1623).
+    let bitmap = opts.bitmap && !staged.written.entries.is_empty();
+    if opts.bitmap && !bitmap {
+        eprintln!("warning: refusing to write multi-pack .bitmap without any objects");
+    }
+
+    // git holds the MIDX in its lock file until the bitmap is on disk
+    // (:1697-1727, :1820-1825), so a bitmap that cannot be built, or a `die()`
+    // on the way, leaves no new MIDX behind.
+    let built = match bitmap {
+        true => write_midx_bitmap(repo, pack_dir, &staged.checksum, &staged.written, opts.refs_snapshot),
+        false => Ok(true),
+    };
+    match built {
+        Ok(true) => {
+            staged.commit(pack_dir)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(false) => {
+            staged.roll_back();
+            eprintln!("error: could not write multi-pack bitmap");
+            failed
+        }
         Err(e) => {
             staged.roll_back();
-            return Err(e);
+            Err(e)
         }
-    };
-    if !built {
-        staged.roll_back();
-        // `error(_("could not write multi-pack bitmap"))` and the `goto cleanup`
-        // that leaves `result` at its initial `-1` (midx-write.c:1270, 1717-1722).
-        eprintln!("error: could not write multi-pack bitmap");
-        return Ok(ExitCode::from(255));
     }
-    staged.commit(&pack_dir)?;
-    Ok(ExitCode::SUCCESS)
 }
 
-/// The `pack_int_id` of the first pack an existing MIDX names that
-/// `prepare_midx_pack()` could not open, or `None` when every one of them loads.
-///
-/// ```c
-/// strbuf_addf(&pack_name, "%s/pack/%s", files->base.path,
-///             m->pack_names[pack_int_id]);
-/// p = packfile_store_load_pack(files->packed, pack_name.buf, files->base.local);
-/// [...]
-/// if (!p) {
-///         m->packs[pack_int_id] = MIDX_PACK_ERROR;
-///         return 1;
-/// }
-/// ```
-///
-/// (`prepare_midx_pack()`, midx.c:456-485, git 2.55.0.) The name a MIDX records
-/// is the `.idx`, and loading it needs the `.pack` beside it, so either file
-/// missing is a pack that cannot be loaded. The id is the position in the MIDX's
-/// own pack list — `pack_int_id` counts from `m->num_packs_in_base`, which is
-/// zero for the single flat layer this port reads and writes.
-fn unloadable_midx_pack(pack_dir: &Path, midx: &multi_index::File) -> Option<usize> {
-    midx.index_names().iter().position(|name| {
-        let index = pack_dir.join(name);
-        !index.is_file() || !index.with_extension("pack").is_file()
-    })
-}
-
-/// `midx_needs_update()` (midx-write.c:1147-1229, v2.55.0), for the flat,
-/// non-compacting write this port performs.
-///
-/// An existing MIDX may be left alone when its checksum verifies, its version is
-/// the one about to be written, and it covers *exactly* the pack set being
-/// indexed — compared by basename with the extension stripped, since the MIDX
-/// tracks `.idx` names and the pack list tracks `.pack` files.
-///
-/// Anything unreadable answers "yes, update": that is `midx_checksum_valid()`
-/// failing, which is the case git treats as no usable MIDX at all.
-fn midx_needs_update(pack_dir: &Path, index_paths: &[PathBuf]) -> bool {
-    let Ok(midx) = multi_index::File::at(pack_dir.join("multi-pack-index"), None) else {
-        return true;
-    };
-    if midx.version() != multi_index::Version::V1 {
-        return true;
-    }
-    if midx.verify_checksum(&mut gix::progress::Discard, &AtomicBool::new(false)).is_err() {
-        return true;
-    }
-    if midx.num_indices() as usize != index_paths.len() {
-        return true;
-    }
-    let stem = |name: &std::ffi::OsStr| {
-        Path::new(name)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
-    let have: std::collections::HashSet<String> = index_paths
-        .iter()
-        .filter_map(|p| p.file_name())
-        .map(stem)
-        .collect();
-    midx.index_names().iter().any(|name| !have.contains(&stem(name.as_os_str())))
+/// `midx_needs_update()` (midx-write.c:1147-1229) for a flat, non-compacting
+/// write: an existing MIDX may be left alone when its checksum verifies, its
+/// version is the one about to be written, and it covers exactly the packs being
+/// indexed.
+fn midx_needs_update(midx: &ExistingMidx, info: &[PackInfo]) -> bool {
+    !midx.valid
+        || midx.version != MIDX_VERSION_V1
+        || midx.pack_names.len() != info.len()
+        || midx.pack_names.iter().any(|name| !info.iter().any(|p| p.name == *name))
 }
 
 /// Whether a multi-pack `.bitmap` sits beside the MIDX; git's
@@ -817,94 +842,6 @@ fn clear_midx_bitmaps(pack_dir: &Path, keep: Option<&str>) {
         }
         fs::remove_file(pack_dir.join(name)).ok();
     }
-}
-
-/// The `.idx` file name of the pack a `--preferred-pack` value names.
-///
-/// git's `cmp_idx_or_pack_name()` accepts either spelling; [`preferred_pack_present`]
-/// has already decided that one of the indexed packs answers to it.
-fn index_name_of(name: &str, index_paths: &[PathBuf]) -> Option<std::ffi::OsString> {
-    let base = name.strip_suffix(".idx").or_else(|| name.strip_suffix(".pack"))?;
-    let idx = format!("{base}.idx");
-    index_paths
-        .iter()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(idx.as_str()))
-        .and_then(|p| p.file_name().map(ToOwned::to_owned))
-}
-
-/// The preferred pack a `--bitmap` write picks for itself: the **oldest** of the
-/// indexed packs by `.pack` mtime.
-///
-/// ```c
-/// struct packed_git *oldest = ctx.info[0].p;
-/// ctx.preferred_pack_idx = 0;
-/// [...]
-/// for (size_t i = 1; i < ctx.nr; i++) {
-///         struct packed_git *p = ctx.info[i].p;
-///         if (!oldest->num_objects || p->mtime < oldest->mtime) {
-///                 oldest = p;
-///                 open_pack_index(oldest);
-///                 ctx.preferred_pack_idx = i;
-///         }
-/// }
-/// if (!oldest->num_objects)
-///         ctx.preferred_pack_idx = NO_PREFERRED_PACK;
-/// ```
-///
-/// (midx-write.c:1458-1497, v2.55.0.) Three details are load-bearing and each is
-/// reproduced here rather than tidied:
-///
-///  * **The order is `readdir`'s, not sorted.** `ctx.info` is filled by
-///    `for_each_file_in_pack_dir()`, which is a bare `readdir` loop
-///    (packfile.c:944-977), and is only sorted by name later
-///    (midx-write.c:1533) — after this choice is made. So the pack that seeds
-///    `oldest`, and therefore wins every mtime tie, is whichever `.idx` the
-///    directory happens to hand out first.
-///  * **The comparison is `<`, so ties keep the incumbent** — which is what
-///    makes the seed matter at all. Two packs written in the same second tie.
-///  * **`mtime` is `st_mtime`**, whole seconds, so a sub-second difference is
-///    not one.
-///
-/// `None` is git's `NO_PREFERRED_PACK`, reached when the pack that won holds no
-/// objects at all.
-fn default_preferred_pack(pack_dir: &Path, index_paths: &[PathBuf]) -> Option<std::ffi::OsString> {
-    let wanted: std::collections::HashSet<&std::ffi::OsStr> =
-        index_paths.iter().filter_map(|p| p.file_name()).collect();
-    let mut candidates: Vec<std::ffi::OsString> = Vec::new();
-    for entry in fs::read_dir(pack_dir).ok()?.filter_map(std::result::Result::ok) {
-        let name = entry.file_name();
-        if wanted.contains(name.as_os_str()) {
-            candidates.push(name);
-        }
-    }
-
-    /// `(st_mtime of the pack, objects in the index)`, git's `packed_git` pair.
-    fn probe(pack_dir: &Path, idx: &std::ffi::OsStr) -> (u64, u32) {
-        let idx_path = pack_dir.join(idx);
-        let mtime = idx_path
-            .with_extension("pack")
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        let objects = gix::odb::pack::index::File::at(&idx_path, gix::hash::Kind::Sha1)
-            .map(|f| f.num_objects())
-            .unwrap_or(0);
-        (mtime, objects)
-    }
-
-    let mut chosen = candidates.first()?.clone();
-    let (mut mtime, mut objects) = probe(pack_dir, &chosen);
-    for candidate in candidates.iter().skip(1) {
-        let (candidate_mtime, candidate_objects) = probe(pack_dir, candidate);
-        if objects == 0 || candidate_mtime < mtime {
-            chosen = candidate.clone();
-            mtime = candidate_mtime;
-            objects = candidate_objects;
-        }
-    }
-    (objects != 0).then_some(chosen)
 }
 
 /// `write_midx_bitmap()` (midx-write.c:881-952, v2.55.0): the multi-pack
@@ -1194,73 +1131,6 @@ fn read_stdin_pack_names() -> std::collections::HashSet<String> {
     names
 }
 
-/// Whether `name` (a `--preferred-pack` value) identifies one of the packs about
-/// to be indexed. git's `cmp_idx_or_pack_name` matches the stored `<base>.idx`
-/// name against the value's `.idx` *or* `.pack` form; a value with no such
-/// extension never matches.
-fn preferred_pack_present(name: &str, index_paths: &[PathBuf]) -> bool {
-    let base = match name
-        .strip_suffix(".idx")
-        .or_else(|| name.strip_suffix(".pack"))
-    {
-        Some(b) => b,
-        None => return false,
-    };
-    let idx = format!("{base}.idx");
-    index_paths
-        .iter()
-        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(idx.as_str()))
-}
-
-/// Whether any object id appears in more than one of `index_paths`. Every pack
-/// index lists unique ids, so a repeat across the set is a cross-pack duplicate —
-/// the only situation in which `--preferred-pack` changes the MIDX bytes.
-fn has_cross_pack_duplicates(index_paths: &[PathBuf], object_hash: gix::hash::Kind) -> Result<bool> {
-    let mut seen: std::collections::HashSet<gix::ObjectId> = std::collections::HashSet::new();
-    for path in index_paths {
-        let idx = gix::odb::pack::index::File::at(path, object_hash)?;
-        for entry in idx.iter() {
-            if !seen.insert(entry.oid) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Rewrite `<pack_dir>/multi-pack-index` from every pack currently present in
-/// `pack_dir`, returning `false` when there is nothing to index.
-///
-/// git writes through `multi-pack-index.lock` and renames on success, so a
-/// failed write never replaces a good index; this does the same.
-pub(crate) fn write_midx(pack_dir: &Path, object_hash: gix::hash::Kind) -> Result<bool> {
-    match write_midx_from(pack_dir, object_hash, pack_indices(pack_dir), None)? {
-        Some(staged) => {
-            staged.commit(pack_dir)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
-}
-
-/// [`write_midx`] over an explicit set of `.idx` paths — the include list
-/// `midx_included_packs()` (repack-midx.c:140-251) hands the `multi-pack-index
-/// write --stdin-packs` child of `repack --write-midx`, rather than every pack
-/// in the directory.
-pub(crate) fn write_midx_of(
-    pack_dir: &Path,
-    object_hash: gix::hash::Kind,
-    index_paths: Vec<PathBuf>,
-) -> Result<bool> {
-    match write_midx_from(pack_dir, object_hash, index_paths, None)? {
-        Some(staged) => {
-            staged.commit(pack_dir)?;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
-}
-
 /// The `.idx` names an already-written `<pack_dir>/multi-pack-index` lists, or
 /// `None` when there is no readable MIDX there.
 ///
@@ -1271,58 +1141,6 @@ pub(crate) fn write_midx_of(
 pub(crate) fn midx_pack_names(pack_dir: &Path) -> Option<Vec<String>> {
     let file = multi_index::File::at(pack_dir.join("multi-pack-index"), None).ok()?;
     Some(file.index_names().iter().map(|n| n.to_string_lossy().into_owned()).collect())
-}
-
-/// Write `<pack_dir>/multi-pack-index` from an explicit index-path set (used by
-/// `--stdin-packs`, which indexes only the packs named on stdin); otherwise
-/// identical to [`write_midx`].
-fn write_midx_from(
-    pack_dir: &Path,
-    object_hash: gix::hash::Kind,
-    index_paths: Vec<PathBuf>,
-    bitmap_order: Option<multi_index::write::BitmapOrder>,
-) -> Result<Option<StagedMidx>> {
-    if index_paths.is_empty() {
-        return Ok(None);
-    }
-
-    let lock = pack_dir.join("multi-pack-index.lock");
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)
-        .map_err(|e| anyhow::anyhow!("unable to create {:?}: {e}", lock))?;
-    let mut out = BufWriter::new(file);
-
-    let result = multi_index::write_from_index_paths(
-        index_paths,
-        &mut out,
-        &mut gix::progress::Discard,
-        &AtomicBool::new(false),
-        multi_index::write::Options {
-            object_hash,
-            bitmap_order,
-        },
-    );
-
-    let flushed = out.flush();
-    drop(out);
-    let written = match result {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            fs::remove_file(&lock).ok();
-            return Err(e.into());
-        }
-    };
-    if let Err(e) = flushed {
-        fs::remove_file(&lock).ok();
-        return Err(e.into());
-    }
-    Ok(Some(StagedMidx {
-        lock,
-        checksum: written.multi_index_checksum,
-        written,
-    }))
 }
 
 /// A MIDX written into `multi-pack-index.lock` and not yet in place.
@@ -1338,6 +1156,45 @@ struct StagedMidx {
 }
 
 impl StagedMidx {
+    /// `repo_hold_lock_file_for_update(..., LOCK_DIE_ON_ERROR)` and the chunks
+    /// written into the lock file (midx-write.c:1650-1690).
+    fn write(
+        pack_dir: &Path,
+        hash: gix::hash::Kind,
+        sources: multi_index::write::Sources<'_>,
+        reverse_index: bool,
+    ) -> Result<Self> {
+        let midx = pack_dir.join("multi-pack-index");
+        let lock = pack_dir.join("multi-pack-index.lock");
+        let file = match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+            Ok(file) => file,
+            Err(e) => {
+                return Err(crate::fatal::die(super::maintenance_schedule::unable_to_lock_message(&midx, &e)));
+            }
+        };
+        let mut out = BufWriter::new(file);
+        let written = multi_index::write_from_sources(
+            sources,
+            &mut out,
+            &mut gix::progress::Discard,
+            &AtomicBool::new(false),
+            hash,
+            reverse_index,
+        )
+        .map_err(anyhow::Error::from)
+        .and_then(|written| {
+            out.flush()?;
+            Ok(written)
+        });
+        match written {
+            Ok(written) => Ok(StagedMidx { lock, checksum: written.multi_index_checksum, written }),
+            Err(e) => {
+                fs::remove_file(&lock).ok();
+                Err(e)
+            }
+        }
+    }
+
     /// `commit_lock_file()` followed by `clear_midx_files()`
     /// (midx-write.c:1821-1824): the MIDX takes its place, and every
     /// `multi-pack-index-<hash>.{bitmap,rev}` whose hash is not the one just
@@ -1495,24 +1352,21 @@ fn expire(rest: &[&str], mut object_dir: Option<PathBuf>) -> Result<ExitCode> {
     let (repo, pack_dir) = object_store(object_dir)?;
     reject_chain(&pack_dir)?;
 
-    // `expire_midx_packs()` opens the MIDX with `load_multi_pack_index()` and
-    // returns 0 without a word when there is none.
-    let midx = pack_dir.join("multi-pack-index");
-    if !midx.exists() {
+    // `expire_midx_packs()` (midx-write.c:1902-1970).
+    let Some(midx) = load_existing(&repo, &pack_dir)? else {
         return Ok(ExitCode::SUCCESS);
-    }
-    let file = multi_index::File::at(&midx, None)?;
+    };
+    let file = multi_index::File::at(pack_dir.join("multi-pack-index"), None)?;
 
     // `count[pack_int_id]++` over every entry: a pack no entry resolves to is a
     // pack whose objects are all reachable through some other pack in the MIDX.
-    // A pack id past the end of the name list means the MIDX is damaged; that is
-    // `verify`'s business, and expire must not delete packs on the strength of a
-    // tally it could not complete.
-    let mut counts = vec![0u32; file.num_indices() as usize];
+    let mut counts = vec![0u32; midx.pack_names.len()];
     for entry in 0..file.num_objects() {
         let (pack, _offset) = file.pack_id_and_pack_offset_at_index(entry);
         match counts.get_mut(pack as usize) {
             Some(count) => *count += 1,
+            // `nth_midxed_pack_int_id()` is unchecked there; packs must not be
+            // deleted on the strength of a tally that could not be completed.
             None => crate::git_fatal!(
                 "multi-pack-index entry {entry} names pack {pack}, but only {} packs are recorded",
                 counts.len()
@@ -1520,39 +1374,25 @@ fn expire(rest: &[&str], mut object_dir: Option<PathBuf>) -> Result<ExitCode> {
         }
     }
 
-    let mut dropped = false;
-    for (i, index_name) in file.index_names().iter().enumerate() {
-        if counts[i] != 0 {
-            continue;
-        }
-        let Some(base) = index_name.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        // `unlink_pack_path()` refuses a `.keep` pack, and `expire_midx_packs()`
-        // skips cruft packs (`.mtimes`) outright — both hold objects that are
-        // not represented anywhere else even though the MIDX prefers a copy.
-        if pack_dir.join(format!("{base}.keep")).exists()
-            || pack_dir.join(format!("{base}.mtimes")).exists()
+    let mut dropped: Vec<PathBuf> = Vec::new();
+    for (name, _) in midx.pack_names.iter().zip(&counts).filter(|(_, count)| **count == 0) {
+        let index = pack_dir.join(name);
+        if PackInfo::add(&pack_dir, name.clone()).is_none()
+            || index.with_extension("keep").exists()
+            || index.with_extension("mtimes").exists()
         {
             continue;
         }
-        for ext in ["pack", "idx", "rev", "bitmap", "promisor"] {
-            fs::remove_file(pack_dir.join(format!("{base}.{ext}"))).ok();
+        for ext in ["idx", "pack", "rev", "bitmap", "promisor"] {
+            fs::remove_file(index.with_extension(ext)).ok();
         }
-        dropped = true;
+        dropped.push(PathBuf::from(name));
     }
-
-    if dropped {
-        drop(file);
-        // `write_midx_internal(object_dir, NULL, &packs_to_drop, ...)` rescans the
-        // pack directory, which by now no longer holds the dropped packs.
-        if !write_midx(&pack_dir, repo.object_hash())? {
-            // Every pack went away, so there is nothing left to index and git's
-            // `clear_midx_files()` takes the MIDX with it.
-            fs::remove_file(&midx).ok();
-        }
+    drop(file);
+    if dropped.is_empty() {
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(ExitCode::SUCCESS)
+    write_midx_internal(&repo, &pack_dir, WriteMidx { to_drop: Some(dropped), ..WriteMidx::default() })
 }
 
 /// `compact <from> <to>`: collapse the MIDX chain layers between two endpoints.
@@ -1688,7 +1528,7 @@ fn compact(rest: &[&str], mut object_dir: Option<PathBuf>) -> Result<ExitCode> {
 /// writes a pack: `gix-pack` stores every object undeltified, so the pack is
 /// larger than git's and, since a pack is named after its own checksum, carries
 /// a different name. The object set it covers is the same.
-fn repack(rest: &[&str], mut object_dir: Option<PathBuf>) -> Result<ExitCode> {
+fn repack(rest: &[&str], mut object_dir: Option<PathBuf>, mut progress: Option<bool>) -> Result<ExitCode> {
     // `midx_repack()`'s `batch_size` parameter: `builtin/multi-pack-index.c`
     // leaves it 0 when `--batch-size` is absent, and 0 selects
     // `fill_included_packs_all()` over `fill_included_packs_batch()`.
@@ -1723,6 +1563,11 @@ fn repack(rest: &[&str], mut object_dir: Option<PathBuf>) -> Result<ExitCode> {
             }
         };
         let a = resolved.as_ref();
+        match a {
+            "--progress" => progress = Some(true),
+            "--no-progress" => progress = Some(false),
+            _ => {}
+        }
         match take_common(a, &mut it, &mut object_dir)? {
             Common::Consumed => continue,
             Common::MissingValue(name) => {
@@ -1773,139 +1618,124 @@ fn repack(rest: &[&str], mut object_dir: Option<PathBuf>) -> Result<ExitCode> {
         return Ok(usage_error(None, REPACK_USAGE));
     }
 
-    // `midx_repack()` (midx.c:2024): `lookup_multi_pack_index()` returning NULL
-    // is a silent `return 0` — no output, no state change — which is the state of
-    // every repository that has never run `multi-pack-index write`.
+    // `midx_repack()` (midx-write.c:2089-2181). No MIDX is a silent success.
     let (repo, pack_dir) = object_store(object_dir)?;
-    let midx = pack_dir.join("multi-pack-index");
-    if !midx.exists() {
-        return Ok(ExitCode::SUCCESS);
-    }
-    let file = multi_index::File::at(&midx, None)?;
-
-    // Both fill functions end in "fewer than two packs picked" -> nonzero ->
-    // `goto cleanup`, so a MIDX naming one pack can never reach the writer.
-    if file.num_indices() < 2 {
-        return Ok(ExitCode::SUCCESS);
-    }
-    let packs = midx_pack_stats(&file, &pack_dir);
-    let include = if batch_size != 0 {
-        included_packs_batch(&repo, &file, &packs, batch_size)
-    } else {
-        included_packs_all(&repo, &packs)
-    };
-    let Some(include) = include else {
+    let Some(midx) = load_existing(&repo, &pack_dir)? else {
         return Ok(ExitCode::SUCCESS);
     };
+    if !pack_dir.join("multi-pack-index").exists() {
+        crate::git_fatal!("cannot repack an incremental multi-pack-index");
+    }
+    let file = multi_index::File::at(pack_dir.join("multi-pack-index"), None)?;
+    let label = format!("{}/pack", source_label(&repo, &pack_dir));
+    let packs = midx_pack_stats(&midx.pack_names, &pack_dir, &label, repo.object_hash());
+    let config = repo.config_snapshot();
+    let pack_kept_objects = config.boolean("repack.packKeptObjects").unwrap_or(false);
+    let include = match batch_size {
+        0 => packs.iter().map(|p| p.wanted(pack_kept_objects)).collect(),
+        _ => included_packs_batch(&file, &packs, batch_size, pack_kept_objects),
+    };
+    if include.iter().filter(|on| **on).count() <= 1 {
+        return Ok(ExitCode::SUCCESS);
+    }
 
-    // git streams every included object id into `pack-objects` in MIDX entry
-    // order (`midx.c:2067`), which is object-id order.
-    let mut ids: Vec<gix::ObjectId> = Vec::new();
+    // The ids go to the child in MIDX entry order, which is object-id order.
+    let mut ids = String::new();
     for entry in 0..file.num_objects() {
         let (pack, _offset) = file.pack_id_and_pack_offset_at_index(entry);
         if include.get(pack as usize).copied().unwrap_or(false) {
-            ids.push(file.oid_at_index(entry).to_owned());
+            ids.push_str(&format!("{}\n", file.oid_at_index(entry)));
         }
     }
-    if ids.is_empty() {
-        return Ok(ExitCode::SUCCESS);
+    drop(file);
+    let mut child = std::process::Command::new(crate::hosted::git_exe()?);
+    child.arg("pack-objects").arg(pack_dir.join("pack"));
+    if config.boolean("repack.useDeltaBaseOffset").unwrap_or(true) {
+        child.arg("--delta-base-offset");
+    }
+    if config.boolean("repack.useDeltaIslands").unwrap_or(false) {
+        child.arg("--delta-islands");
+    }
+    // `MIDX_PROGRESS`, which `cmd_multi_pack_index()` sets for a terminal.
+    let progress = progress.unwrap_or_else(|| std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    child.arg(if progress { "--progress" } else { "-q" });
+    child.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null());
+    let Ok(mut child) = child.spawn() else {
+        eprintln!("error: could not start pack-objects");
+        return Ok(ExitCode::from(1));
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // A child that died has said why; git ignores the failed write as well.
+        let _ = stdin.write_all(ids.as_bytes());
+    }
+    if !child.wait()?.success() {
+        eprintln!("error: could not finish pack-objects");
+        return Ok(ExitCode::from(1));
     }
 
-    write_batched_pack(&repo, &pack_dir, &ids)?;
-
-    // `write_midx_internal(object_dir, NULL, NULL, NULL, NULL, flags)`
-    // (midx.c:2085) rescans the pack directory, which now also holds the pack
-    // just written. The old packs stay: `midx_repack()` unlinks nothing.
-    drop(file);
-    write_midx(&pack_dir, repo.object_hash())?;
-    Ok(ExitCode::SUCCESS)
+    // The old packs stay: `midx_repack()` unlinks nothing.
+    write_midx_internal(&repo, &pack_dir, WriteMidx::default())
 }
 
 /// What `fill_included_packs_*` need to know about one pack a MIDX names: the
 /// fields `struct packed_git` supplies them.
+#[derive(Default)]
 struct MidxPack {
-    /// Missing when the pack file the MIDX names is gone — git's
-    /// `prepare_midx_pack()` failing, which both fill functions `continue` past.
+    /// `prepare_midx_pack()`: the pack file the MIDX names is there.
     present: bool,
     /// `p->pack_size`.
     pack_size: u64,
-    /// `p->num_objects`, from the pack's own `.idx`.
+    /// `p->num_objects`, 0 when `open_pack_index()` fails.
     num_objects: u64,
     /// `p->mtime`, the sort key of `compare_by_mtime()`.
-    mtime: std::time::SystemTime,
+    mtime: u64,
     /// `p->pack_keep`: a `.keep` file sits beside the pack.
     keep: bool,
     /// `p->is_cruft`: a `.mtimes` file sits beside the pack.
     cruft: bool,
 }
 
+impl MidxPack {
+    /// `want_included_pack()` (midx-write.c:1992-2007).
+    fn wanted(&self, pack_kept_objects: bool) -> bool {
+        self.present && (pack_kept_objects || !self.keep) && !self.cruft && self.num_objects > 0
+    }
+}
+
 /// Read the `struct packed_git` fields of every pack the MIDX names, in MIDX pack
 /// order, which is the order both fill functions index `include_pack` by.
-fn midx_pack_stats(file: &multi_index::File, pack_dir: &Path) -> Vec<MidxPack> {
-    file.index_names()
+fn midx_pack_stats(names: &[String], pack_dir: &Path, label: &str, hash: gix::hash::Kind) -> Vec<MidxPack> {
+    names
         .iter()
-        .map(|index_name| {
-            let stem = index_name
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_owned();
-            let pack = pack_dir.join(format!("{stem}.pack"));
-            let meta = fs::metadata(&pack).ok();
-            let num_objects = gix::odb::pack::index::File::at(
-                pack_dir.join(format!("{stem}.idx")),
-                file.object_hash(),
-            )
-            .map(|idx| u64::from(idx.num_objects()))
-            .unwrap_or(0);
+        .map(|name| {
+            let index = pack_dir.join(name);
+            let Some(meta) = fs::metadata(index.with_extension("pack")).ok().filter(fs::Metadata::is_file) else {
+                return MidxPack::default();
+            };
             MidxPack {
-                present: meta.is_some(),
-                pack_size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                num_objects,
-                mtime: meta
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(std::time::UNIX_EPOCH),
-                keep: pack_dir.join(format!("{stem}.keep")).exists(),
-                cruft: pack_dir.join(format!("{stem}.mtimes")).exists(),
+                present: true,
+                pack_size: meta.len(),
+                num_objects: open_pack_index(&index, label, hash).map_or(0, |idx| u64::from(idx.num_objects())),
+                mtime: mtime_seconds(&meta),
+                keep: index.with_extension("keep").exists(),
+                cruft: index.with_extension("mtimes").exists(),
             }
         })
         .collect()
 }
 
-/// `fill_included_packs_all()` (midx.c:1916): every present, non-`.keep`,
-/// non-cruft pack. `None` when it picked fewer than two, which is the C's
-/// `return count < 2` telling `midx_repack()` to do nothing.
-fn included_packs_all(repo: &gix::Repository, packs: &[MidxPack]) -> Option<Vec<bool>> {
-    let pack_kept_objects = repo
-        .config_snapshot()
-        .boolean("repack.packKeptObjects")
-        .unwrap_or(false);
-    let include: Vec<bool> = packs
-        .iter()
-        .map(|p| p.present && (pack_kept_objects || !p.keep) && !p.cruft)
-        .collect();
-    (include.iter().filter(|on| **on).count() >= 2).then_some(include)
-}
-
-/// `fill_included_packs_batch()` (midx.c:1940): walk the packs oldest first and
-/// take those whose *referenced* share of their own bytes is under `batch_size`,
-/// stopping once the taken bytes reach it. `None` when fewer than two were taken.
+/// `fill_included_packs_batch()` (midx-write.c:2026-2087): walk the packs oldest
+/// first and take those whose *referenced* share of their own bytes is under
+/// `batch_size`, stopping once the taken bytes reach it.
 ///
 /// "Referenced" is the count of MIDX entries that resolve to the pack, so a pack
-/// the MIDX has mostly superseded is charged only for the part still in use:
-/// `expected_size = pack_size * referenced_objects / num_objects`.
+/// the MIDX has mostly superseded is charged only for the part still in use.
 fn included_packs_batch(
-    repo: &gix::Repository,
     file: &multi_index::File,
     packs: &[MidxPack],
     batch_size: u64,
-) -> Option<Vec<bool>> {
-    let pack_kept_objects = repo
-        .config_snapshot()
-        .boolean("repack.packKeptObjects")
-        .unwrap_or(false);
-
+    pack_kept_objects: bool,
+) -> Vec<bool> {
     let mut referenced = vec![0u64; packs.len()];
     for entry in 0..file.num_objects() {
         let (pack, _offset) = file.pack_id_and_pack_offset_at_index(entry);
@@ -1914,92 +1744,33 @@ fn included_packs_batch(
         }
     }
 
-    // `QSORT(pack_info, ..., compare_by_mtime)`. A pack whose file is missing
-    // keeps the zeroed mtime `CALLOC_ARRAY` gave it, so it sorts first — and is
-    // then skipped by the `if (!p) continue` in the loop below.
+    // A pack whose file is missing keeps the zeroed mtime of `CALLOC_ARRAY()`.
     let mut order: Vec<usize> = (0..packs.len()).collect();
-    order.sort_by_key(|&i| {
-        if packs[i].present {
-            packs[i].mtime
-        } else {
-            std::time::UNIX_EPOCH
-        }
-    });
+    super::pack_objects::platform_qsort(&mut order, &|a, b| packs[a].mtime.cmp(&packs[b].mtime));
 
     let mut include = vec![false; packs.len()];
     let mut total_size: u64 = 0;
-    let mut picked = 0usize;
-    for &i in &order {
+    for i in order {
         if total_size >= batch_size {
             break;
         }
         let p = &packs[i];
-        if !p.present || (!pack_kept_objects && p.keep) || p.cruft || p.num_objects == 0 {
+        if !p.wanted(pack_kept_objects) {
             continue;
         }
-        let expected_size = p.pack_size.saturating_mul(referenced[i]) / p.num_objects;
+        // "Use shifted integer arithmetic to calculate the expected pack size to
+        // ~4 significant digits".
+        let expected_size = ((referenced[i] << 14) / p.num_objects)
+            .saturating_mul(p.pack_size)
+            .saturating_add(1 << 13)
+            >> 14;
         if expected_size >= batch_size {
             continue;
         }
-        picked += 1;
-        total_size += expected_size;
+        total_size = total_size.saturating_add(expected_size);
         include[i] = true;
     }
-
-    (picked >= 2).then_some(include)
-}
-
-/// The `pack-objects <object_dir>/pack/pack -q --delta-base-offset` step
-/// (midx.c:2038): write one pack, its `.idx` and — unless
-/// `pack.writeReverseIndex` is off — its `.rev`, named after the pack's own
-/// checksum.
-fn write_batched_pack(
-    repo: &gix::Repository,
-    pack_dir: &Path,
-    ids: &[gix::ObjectId],
-) -> Result<()> {
-    // git reads the same two `repack.*` keys `builtin/repack.c` does, and
-    // defaults them the same way (midx-write.c:2130-2140). The child is fed a
-    // bare object list on stdin, though, so its `--delta-islands` never reaches
-    // `load_delta_islands()`, which only `get_object_list()` calls
-    // (builtin/pack-objects.c:4955-4956): the islands stay off.
-    let allow_ofs_delta = repo
-        .config_snapshot()
-        .boolean("repack.useDeltaBaseOffset")
-        .unwrap_or(true);
-    let packed = super::pack_objects::packed_for(
-        repo,
-        ids,
-        super::pack_objects::WriteOptions {
-            allow_ofs_delta,
-            ..super::pack_objects::WriteOptions::default()
-        },
-    )?;
-    if packed.entries.is_empty() {
-        bail!("pack writer produced no files for {} objects", ids.len());
-    }
-
-    let kind = repo.object_hash();
-    let base = pack_dir.join(format!("pack-{}", packed.id));
-    fs::write(base.with_extension("pack"), &packed.bytes)?;
-    // Both companions index into the pack in object-id order.
-    let mut by_oid = packed.entries.clone();
-    by_oid.sort_unstable_by_key(|entry| entry.id);
-    fs::write(
-        base.with_extension("idx"),
-        super::pack_objects::index_file(kind, 2, &packed.id, &by_oid)?,
-    )?;
-    if repo
-        .config_snapshot()
-        .boolean("pack.writeReverseIndex")
-        .unwrap_or(true)
-    {
-        fs::write(
-            base.with_extension("rev"),
-            super::pack_objects::reverse_index_file(kind, &packed.id, &by_oid)?,
-        )?;
-    }
-    Ok(())
+    include
 }
 
 /// Classify a `--batch-size` value the way git's `OPT_MAGNITUDE` does and return
@@ -2233,24 +2004,6 @@ fn take_common<'a>(
 /// `OPT_CALLBACK` hands the raw string over.
 fn real_pathdup(arg: &str) -> Result<PathBuf> {
     crate::pathspec::real_path_strict(arg).map_err(crate::fatal::die)
-}
-
-/// Every `*.idx` in `dir` whose `.pack` sibling exists, sorted — the set
-/// `for_each_file_in_pack_dir()` feeds to `add_pack_to_midx()`, minus the
-/// entries `add_packed_git()` would reject for a missing pack. The writer sorts
-/// again internally, so the final `PNAM` order is git's name order either way.
-fn pack_indices(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for name in dir_names(dir) {
-        let Some(base) = name.strip_suffix(".idx") else {
-            continue;
-        };
-        if dir.join(format!("{base}.pack")).is_file() {
-            out.push(dir.join(&name));
-        }
-    }
-    out.sort();
-    out
 }
 
 /// Remove `<pack_dir>/multi-pack-index` when it still names a pack that is gone.

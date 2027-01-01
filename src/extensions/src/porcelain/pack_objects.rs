@@ -84,14 +84,11 @@
 //! in the order it arrives in, and git's own order is its revision walk's. Given
 //! the same revisions in the same order this module reproduces git's pack byte
 //! for byte, so an order a caller chooses for itself is the one thing that still
-//! separates two otherwise identical packs. Two callers currently choose one:
-//! `repack` sorts its ids by object id for reproducibility rather than handing
-//! over the traversal, and `upload-pack` presents its `want`s in the order the
-//! client listed them rather than the order git's walk would. Neither is a
-//! defect in this module and neither can be repaired here.
+//! separates two otherwise identical packs: `upload-pack` presents its `want`s
+//! in the order the client listed them rather than the order git's walk would.
 //!
 //! The knobs with nothing to steer are the ones tied to substrate that is still
-//! missing: `--name-hash-version`, `--path-walk`, `--sparse`
+//! missing: `--path-walk`, `--sparse`
 //! and `--shallow`. `--write-bitmap-index` *does* write a `.bitmap` — see
 //! [`bitmap_file`] — unless the pack is missing part of the closure a bitmap
 //! must cover, in which case it warns as git does and writes none.
@@ -160,11 +157,9 @@
 //!     the moment the config is read (ahead of parse-options, so a bad value is
 //!     fatal even for `-h`), and warns below git's 1 MiB floor — but, like
 //!     `--max-pack-size` itself, does not split the output.
-//!   * `--exclude-promisor-objects` marks nothing `UNINTERESTING`, and
-//!     `--exclude-promisor-objects-best-effort` only switches `--missing` to
-//!     `allow-any`: neither leaves a promisor pack's objects out of the walk.
-//!   * `--cruft-expiration=<time>` is parsed but does not filter by mtime; every
-//!     cruft object is written with its current mtime.
+//!   * `--exclude-promisor-objects` leaves a promisor pack's objects out of the
+//!     `--stdin-packs` walk alone, and `--exclude-promisor-objects-best-effort`
+//!     only switches `--missing` to `allow-any`.
 //!   * `<rev>^!` and `<rev>^@` among the revision arguments on stdin are
 //!     validated and then dropped, and `--shallow <oid>` registers no boundary.
 //!   * `--include-tag` only follows an enumeration from a revision walk or an
@@ -523,6 +518,12 @@ struct State {
     shallow: bool,
     cruft: bool,
     stdin_packs: bool,
+    /// `--stdin-packs=follow`: `STDIN_PACKS_MODE_FOLLOW`
+    /// (builtin/pack-objects.c:290-294).
+    stdin_packs_follow: bool,
+    /// `--cruft-expiration=<time>`, as typed: `option_parse_cruft_expiration()`
+    /// stores `approxidate(arg)`, and the negated form clears it.
+    cruft_expiration: Option<String>,
     unpacked: bool,
     keep_unreachable: bool,
     unpack_unreachable: bool,
@@ -630,6 +631,25 @@ struct State {
 }
 
 impl State {
+    /// `if (pack_to_stdout || !rev_list_all) write_bitmap_index = 0;`
+    /// (builtin/pack-objects.c:5432-5433).
+    fn writes_bitmap(&self) -> bool {
+        self.write_bitmap_index && !self.stdout && self.all
+    }
+
+    /// `name_hash_version` once `cmd_pack_objects()` has settled it
+    /// (:5435-5438): `GIT_TEST_NAME_HASH_VERSION` fills an unset or negative
+    /// one, and a bitmap forces version 1 (`validate_name_hash_version()`).
+    fn settled_name_hash_version(&self) -> i64 {
+        self.name_hash_version.filter(|version| *version >= 0).unwrap_or_else(|| {
+            std::env::var("GIT_TEST_NAME_HASH_VERSION").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+        })
+    }
+
+    fn entry_name_hash_version(&self) -> i64 {
+        if self.writes_bitmap() { 1 } else { self.settled_name_hash_version() }
+    }
+
     /// The internal-rev-list flag as the `--stdin-packs` check sees it.
     ///
     /// `--thin` is part of it: `cmd_pack_objects()` sets `use_internal_rev_list`
@@ -1013,8 +1033,8 @@ fn execute(st: &State) -> Result<ExitCode> {
     std::io::stdin().read_to_end(&mut stdin).ok();
 
     let mut edges: Vec<ObjectId> = Vec::new();
-    let counts = match collect_counts(&repo, st, &stdin, &mut edges) {
-        Ok(counts) => counts,
+    let enumeration = match collect_counts(&repo, st, &stdin, &mut edges) {
+        Ok(enumeration) => enumeration,
         Err(message) => {
             // `vreportf()` appends its newline unconditionally, so a message
             // that already ends in one — this one echoes the offending line
@@ -1047,6 +1067,14 @@ fn execute(st: &State) -> Result<ExitCode> {
     // `no_try_delta()` (builtin/pack-objects.c:1891, 3859, 4179), so the first
     // object added reaches the attribute source; the cruft entries are added
     // without a name and never do.
+    let counts: Vec<pack::data::output::Count> = enumeration
+        .ids
+        .iter()
+        .map(|id| pack::data::output::Count {
+            id: *id,
+            entry_pack_location: pack::data::output::count::PackLocation::NotLookedUp,
+        })
+        .collect();
     if !st.cruft && !counts.is_empty() {
         if let Some(message) = bad_default_attr_source(&repo) {
             eprintln!("fatal: {message}");
@@ -1059,17 +1087,11 @@ fn execute(st: &State) -> Result<ExitCode> {
     // per object (builtin/pack-objects.c:1875) and `stop_progress()` closes it
     // (:5410); with no object shown `last_value` stays `-1` and the phase ends
     // without a line (progress.c:375-376).
-    {
-        // With edges the preferred bases join the count too, and they are known
-        // only once the pack writer has walked the boundary trees, so the meter
-        // is drawn there instead.
-        let mut enumerating =
-            crate::progress::Meter::unknown("Enumerating objects", st.progress != 0 && edges.is_empty());
-        for _ in 0..counts.len() {
-            enumerating.tick();
-        }
-        enumerating.stop("done");
-    }
+    //
+    // With edges the preferred bases join the count too, and they are known only
+    // once the pack writer has walked the boundary trees, so the meter is drawn
+    // there instead.
+    enumeration.draw_meters(st.cruft, st.progress != 0 && edges.is_empty());
 
     // git skips the pack entirely rather than writing an empty one, and says so
     // by writing nothing at all.
@@ -1125,8 +1147,10 @@ fn execute(st: &State) -> Result<ExitCode> {
         st.progress > 1,
         st.stdout,
         &edges,
-        Some(counts.len()),
+        Some(enumeration.seen),
         islands,
+        &enumeration.names,
+        st.entry_name_hash_version(),
     )?;
 
     if st.stdout {
@@ -1181,11 +1205,11 @@ fn execute(st: &State) -> Result<ExitCode> {
     if st.cruft {
         files.push((
             format!("{base}-{hex_id}.mtimes"),
-            mtimes_file(&repo, kind, &packed.id, &by_oid)?,
+            super::gc::mtimes_bytes(kind, &enumeration.stamps(&by_oid), packed.id.as_slice())?,
             PackMetadata,
         ));
     }
-    if st.write_bitmap_index {
+    if st.writes_bitmap() {
         let mut bitmap = BitmapOptions::from_repo(&repo);
         bitmap.write = true;
         if let Some(bytes) = bitmap_file(&repo, &packed, &bitmap) {
@@ -1443,7 +1467,7 @@ pub(crate) fn pack_for_push(
 /// What a caller outside this module can steer the pack writer with. Everything
 /// left unset comes from the repository's `pack.*` config, as it does for
 /// `pack-objects` itself.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct WriteOptions {
     /// `repack.useDeltaBaseOffset`: emit `OBJ_OFS_DELTA` rather than
     /// `OBJ_REF_DELTA`.
@@ -1489,6 +1513,56 @@ pub(crate) struct WriteOptions {
     /// `Enumerating objects` itself: a thin pack counts its preferred bases
     /// there too, and only the writer knows them.
     pub(crate) enumerated: Option<usize>,
+    /// Where `add_object_entry()`'s `name` arguments come from.
+    pub(crate) names: EntryNames,
+    /// `--name-hash-version`; 0, like git's unset, is version 1.
+    pub(crate) name_hash_version: i64,
+}
+
+/// The `name` each object was added to the packing list under, which
+/// `create_object_entry()` turns into `entry->hash` and `entry->no_try_delta`
+/// (builtin/pack-objects.c:1896-1898).
+#[derive(Debug, Clone)]
+pub(crate) enum EntryNames {
+    /// A revision traversal added the objects: every one carries the path
+    /// `show_object()` met it under ([`traversal_paths`]) except `unnamed`,
+    /// which came after the walk (`add_objects_in_unpacked_packs()`,
+    /// `add_unreachable_loose_objects()`, `add_ref_tag()`) with no path.
+    Traversal { unnamed: HashSet<ObjectId> },
+    /// The enumeration named them itself; an object missing from the map was
+    /// added with a NULL name.
+    Listed(std::collections::HashMap<ObjectId, Vec<u8>>),
+}
+
+impl Default for EntryNames {
+    fn default() -> Self {
+        EntryNames::Traversal { unnamed: HashSet::new() }
+    }
+}
+
+impl EntryNames {
+    /// The name of each of `objects`, indexed like it.
+    fn resolve(
+        &self,
+        repo: &gix::Repository,
+        objects: &[pack::data::output::delta::Object],
+    ) -> Vec<Option<Vec<u8>>> {
+        match self {
+            EntryNames::Traversal { unnamed } => {
+                let ids: Vec<(ObjectId, gix::object::Kind)> = objects.iter().map(|o| (o.id, o.kind)).collect();
+                traversal_paths(repo, &ids, unnamed)
+            }
+            EntryNames::Listed(names) => objects.iter().map(|o| names.get(&o.id).cloned()).collect(),
+        }
+    }
+}
+
+/// `pack_name_hash_fn()` (builtin/pack-objects.c:310-330).
+fn name_hash_fn(version: i64) -> fn(&[u8]) -> u32 {
+    match version {
+        2 => pack::data::output::delta::name_hash_v2,
+        _ => pack::data::output::delta::name_hash,
+    }
 }
 
 /// Build the pack for `ids` and hand back its bytes together with the per-entry
@@ -1555,6 +1629,8 @@ pub(crate) fn packed_for_thin(
         boundary,
         options.enumerated,
         islands,
+        &options.names,
+        options.name_hash_version,
     )
 }
 
@@ -1793,6 +1869,8 @@ fn write_pack(
     boundary: &[ObjectId],
     enumerated: Option<usize>,
     islands: Option<IslandMarks>,
+    names: &EntryNames,
+    name_hash_version: i64,
 ) -> Result<Packed> {
     use crate::progress::Meter;
     use pack::data::output::delta;
@@ -1862,7 +1940,10 @@ fn write_pack(
             preferred_base: false,
         });
     }
-    let pbase_entries = interleave_preferred_bases(repo, boundary, delta.search.window, &mut objects);
+    let hash_of = name_hash_fn(name_hash_version);
+    let mut names = names.resolve(repo, &objects);
+    let pbase_entries =
+        interleave_preferred_bases(repo, boundary, delta.search.window, hash_of, &mut objects, &mut names);
     if !boundary.is_empty() {
         // `add_object_entry()` ticks `Enumerating objects` before `have_duplicate_entry()`
         // (builtin/pack-objects.c:1875-1884), so each preferred base
@@ -1904,7 +1985,16 @@ fn write_pack(
         counting.tick();
     }
     counting.stop("done");
-    assign_name_hashes(repo, &mut objects);
+    // `create_object_entry(oid, type, pack_name_hash_fn(name), ...)`. A
+    // preferred base already carries the hash `add_preferred_base_object()` gave
+    // it, and `have_duplicate_entry()` returns before a later mention could
+    // revise that: a boundary root tree keeps the zero of its NULL name.
+    for (object, name) in objects.iter_mut().zip(&names) {
+        if !object.preferred_base {
+            object.name_hash = name.as_deref().map_or(0, hash_of);
+        }
+    }
+    let no_try_delta = no_try_delta(repo, &names);
 
     // Phase 2: the delta search, steered by `pack.island` when asked. git
     // announces the thread count first, then reports the search itself as
@@ -1934,14 +2024,15 @@ fn write_pack(
     // length, so this is where `--depth` gets applied to them.
     break_delta_chains(&mut reused, delta.search.depth as u32);
     // `should_attempt_deltas()`: an object that kept a delta is not a candidate,
-    // and neither is one over `core.bigFileThreshold` — `get_object_details()`
-    // sets `entry->no_try_delta` for those. The size floor of 50 bytes is the
-    // search's own.
+    // and neither is one whose path has the `delta` attribute unset or one over
+    // `core.bigFileThreshold`, for which `get_object_details()` sets
+    // `entry->no_try_delta`. The size floor of 50 bytes is the search's own.
     let threshold = super::fsck::big_file_threshold(repo);
     let already_deltified: Vec<bool> = objects
         .iter()
         .zip(&reused)
-        .map(|(object, reused)| reused.is_some() || object.size > threshold)
+        .zip(&no_try_delta)
+        .map(|((object, reused), no_try_delta)| reused.is_some() || *no_try_delta || object.size > threshold)
         .collect();
     // A preferred base is never written, so it is in neither of git's two
     // remaining totals: `Compressing objects` counts `nr_deltas` and `Writing
@@ -2030,9 +2121,7 @@ fn write_pack(
     compressing.stop("done");
 
     // Phase 3: serialise, base before delta. `write_entry` recurses into an
-    // object's base first, so the meter counts positions reached rather than
-    // entries appended — the same total, and monotone, which is what the display
-    // needs.
+    // object's base first.
     let kept_delta: Vec<bool> = reused.iter().map(Option::is_some).collect();
     // `compute_pack_layers()` runs inside `compute_write_order()`
     // (builtin/pack-objects.c:1024-1027) and is the islands' last use.
@@ -2055,7 +2144,6 @@ fn write_pack(
         if objects[at].preferred_base {
             continue;
         }
-        writing.tick();
         write_entry(
             repo,
             at,
@@ -2069,6 +2157,9 @@ fn write_pack(
             &mut entries,
             &mut summary,
         )?;
+        // `display_progress(progress_state, written)`, which the bases that
+        // went ahead of their delta have moved on as well (:1391).
+        writing.set(entries.len());
     }
     if to_stdout {
         // `stop_progress()` runs after `finalize_hashfile()`, so the total the
@@ -2983,11 +3074,7 @@ fn deflate_into(data: &[u8], level: gix::zlib::Compression, out: &mut Vec<u8>) -
 ///
 /// # Departure
 ///
-/// git names a tag object with the ref it was pending under and calls
-/// `add_preferred_base_object()` with that, where the walk recovering paths here
-/// gives a tag no path at all. A ref name matching a top-level entry of a
-/// boundary tree is the only case that would differ, and it differs only in
-/// which paths the `done_pbase_paths` memo has already consumed.
+/// `names` is each object's `name`, kept parallel to `objects`.
 ///
 /// Returns how many preferred bases `add_pbase_object()` offered to
 /// `add_object_entry()`, repeats included: each one ticked `Enumerating objects`.
@@ -2995,24 +3082,26 @@ fn interleave_preferred_bases(
     repo: &gix::Repository,
     boundary: &[ObjectId],
     window: usize,
+    hash_of: fn(&[u8]) -> u32,
     objects: &mut Vec<pack::data::output::delta::Object>,
+    names: &mut Vec<Option<Vec<u8>>>,
 ) -> usize {
     if boundary.is_empty() {
         return 0;
     }
-    let mut bases = PreferredBases::new(repo, boundary, window);
+    let mut bases = PreferredBases::new(repo, boundary, window, hash_of);
     if bases.trees.is_empty() {
         return 0;
     }
     let mut offered = 0usize;
 
-    let ids: Vec<(ObjectId, gix::object::Kind)> = objects.iter().map(|o| (o.id, o.kind)).collect();
-    let paths = traversal_paths(repo, &ids);
     let mut position: std::collections::HashMap<ObjectId, usize> = std::collections::HashMap::new();
     let mut out: Vec<pack::data::output::delta::Object> = Vec::with_capacity(objects.len());
-    let push = |out: &mut Vec<pack::data::output::delta::Object>,
+    let mut out_names: Vec<Option<Vec<u8>>> = Vec::with_capacity(objects.len());
+    let mut push = |out: &mut Vec<pack::data::output::delta::Object>,
                     position: &mut std::collections::HashMap<ObjectId, usize>,
-                    object: pack::data::output::delta::Object| {
+                    object: pack::data::output::delta::Object,
+                    name: Option<Vec<u8>>| {
         match position.get(&object.id) {
             // `have_duplicate_entry()`: an id already in the list is never a
             // second entry. An exclusion still takes hold of the one that is
@@ -3021,11 +3110,12 @@ fn interleave_preferred_bases(
             None => {
                 position.insert(object.id, out.len());
                 out.push(object);
+                out_names.push(name);
             }
         }
     };
 
-    for (object, path) in std::mem::take(objects).into_iter().zip(paths) {
+    for (object, path) in std::mem::take(objects).into_iter().zip(std::mem::take(names)) {
         if let Some(path) = &path {
             for base in bases.for_name(repo, path) {
                 offered += 1;
@@ -3045,12 +3135,15 @@ fn interleave_preferred_bases(
                         name_hash: base.name_hash,
                         preferred_base: true,
                     },
+                    // `add_object_entry(..., fullname, 1)`, or NULL for a root tree.
+                    Some(path.clone()).filter(|path| name_cmp_len(path) != 0),
                 );
             }
         }
-        push(&mut out, &mut position, object);
+        push(&mut out, &mut position, object, path);
     }
     *objects = out;
+    *names = out_names;
     offered
 }
 
@@ -3108,6 +3201,8 @@ struct PreferredBases {
     considered: usize,
     /// `done_pbase_paths`: the name hashes already answered for.
     done: HashSet<u32>,
+    /// `pack_name_hash_fn()`.
+    hash_of: fn(&[u8]) -> u32,
 }
 
 /// One entry `add_preferred_base_object()` produced: an object the receiver is
@@ -3130,8 +3225,9 @@ fn name_cmp_len(name: &[u8]) -> usize {
 impl PreferredBases {
     /// `add_preferred_base()` for each boundary commit, in the order
     /// `mark_edges_uninteresting()` reported them.
-    fn new(repo: &gix::Repository, boundary: &[ObjectId], window: usize) -> Self {
+    fn new(repo: &gix::Repository, boundary: &[ObjectId], window: usize, hash_of: fn(&[u8]) -> u32) -> Self {
         let mut out = PreferredBases {
+            hash_of,
             trees: Vec::new(),
             considered: 0,
             done: HashSet::new(),
@@ -3190,10 +3286,8 @@ impl PreferredBases {
     /// the first tree of a `main..div` bundle come out as a delta against the
     /// tree the receiver already has.
     fn for_name(&mut self, repo: &gix::Repository, name: &[u8]) -> Vec<PreferredBase> {
-        use pack::data::output::delta::name_hash;
-
         let mut out = Vec::new();
-        if self.considered == 0 || !self.done.insert(name_hash(name)) {
+        if self.considered == 0 || !self.done.insert((self.hash_of)(name)) {
             return out;
         }
         let cmplen = name_cmp_len(name);
@@ -3205,7 +3299,7 @@ impl PreferredBases {
                     name_hash: 0,
                 });
             } else {
-                add_pbase_object(repo, data, name, cmplen, name, &mut out);
+                add_pbase_object(repo, data, name, cmplen, name, self.hash_of, &mut out);
             }
         }
         out
@@ -3265,10 +3359,9 @@ fn add_pbase_object(
     name: &[u8],
     cmplen: usize,
     fullname: &[u8],
+    hash_of: fn(&[u8]) -> u32,
     out: &mut Vec<PreferredBase>,
 ) {
-    use pack::data::output::delta::name_hash;
-
     let Ok(tree) = gix::objs::TreeRef::from_bytes(tree, repo.object_hash()) else {
         return;
     };
@@ -3293,7 +3386,7 @@ fn add_pbase_object(
                     true => gix::object::Kind::Tree,
                     false => gix::object::Kind::Blob,
                 },
-                name_hash: name_hash(fullname),
+                name_hash: hash_of(fullname),
             });
             return;
         }
@@ -3305,122 +3398,188 @@ fn add_pbase_object(
                 return;
             };
             let sub = object.data.to_owned();
-            add_pbase_object(repo, &sub, down, downlen, fullname, out);
+            add_pbase_object(repo, &sub, down, downlen, fullname, hash_of, out);
         }
     }
 }
 
-/// Attach git's `pack_name_hash()` to every object that a tree in this set names.
-///
-/// The hash is what makes the delta search's sort put successive revisions of
-/// one file next to each other; without it the sort falls back to size alone and
-/// the window rarely holds two related objects at once. git computes it during
-/// its object walk, where the path is already in hand; the walk that produced
-/// `objects` here keeps no paths, so this recovers them by descending the trees
-/// in the set once.
-///
-/// Objects no tree names — commits, tags, and root trees — keep a hash of zero,
-/// which is what git gives them too.
-fn assign_name_hashes(repo: &gix::Repository, objects: &mut [pack::data::output::delta::Object]) {
-    use pack::data::output::delta::name_hash;
+/// `no_try_delta()` (builtin/pack-objects.c:1521-1531) for each of `names`: the
+/// path's `delta` gitattribute is unset, so the object is neither deltified nor
+/// offered as a base. An object added with a NULL name is never asked about.
+fn no_try_delta(repo: &gix::Repository, names: &[Option<Vec<u8>>]) -> Vec<bool> {
+    use gix::bstr::ByteSlice;
+    use gix::worktree::stack::state::attributes::Source;
 
-    let ids: Vec<(ObjectId, gix::object::Kind)> = objects.iter().map(|o| (o.id, o.kind)).collect();
-    for (object, path) in objects.iter_mut().zip(traversal_paths(repo, &ids)) {
-        // A preferred base already carries the hash `add_preferred_base_object()`
-        // gave it, and git never revises it: an id already in the list makes
-        // `have_duplicate_entry()` return before `add_object_entry()` reaches the
-        // hash, so a boundary root tree keeps the zero `pack_name_hash(NULL)`
-        // returned for it even when the walk goes on to meet the same tree under
-        // a name.
-        //
-        // A root tree of this set has the empty path, whose hash is zero too, so
-        // the `== 0` guard leaves it alone either way.
-        if object.name_hash == 0 && !object.preferred_base {
-            if let Some(path) = path {
-                object.name_hash = name_hash(&path);
-            }
-        }
+    let mut out = vec![false; names.len()];
+    if names.iter().all(Option::is_none) {
+        return out;
     }
-}
+    // `default_attr_source()` (attr.c:1201-1243): a tree named by
+    // `GIT_ATTR_SOURCE` or `attr.tree` stands in for the worktree and the index.
+    let source = std::env::var("GIT_ATTR_SOURCE")
+        .ok()
+        .or_else(|| repo.config_snapshot().string("attr.tree").map(|v| v.to_string()))
+        .and_then(|spec| crate::objname::resolve(repo, &spec))
+        .and_then(|id| repo.find_object(id).ok()?.peel_to_tree().ok())
+        .and_then(|tree| repo.index_from_tree(&tree.id).ok());
+    let stack = match &source {
+        Some(index) => repo.attributes_only(index, Source::IdMapping),
+        None => match repo.index_or_empty() {
+            Ok(index) => repo.attributes_only(&index, Source::WorktreeThenIdMapping),
+            Err(_) => return out,
+        },
+    };
+    let Ok(mut stack) = stack else { return out };
 
-/// The path each object was reached at, indexed like `objects` — git's `name`
-/// argument to `show_object()`, which is both what `pack_name_hash()` hashes and
-/// what `add_preferred_base_object()` looks up in the boundary trees.
-///
-/// A root tree is reached at the empty path, which is the name
-/// `add_pending_tree()` gives it and the one case `add_preferred_base_object()`
-/// answers with the boundary root trees themselves. Commits, tags and anything
-/// no tree in the set names have no path at all.
-fn traversal_paths(
-    repo: &gix::Repository,
-    objects: &[(ObjectId, gix::object::Kind)],
-) -> Vec<Option<Vec<u8>>> {
-    use std::collections::VecDeque;
-
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; objects.len()];
-    let mut position: std::collections::HashMap<ObjectId, usize> = std::collections::HashMap::new();
-    for (at, (id, _)) in objects.iter().enumerate() {
-        position.insert(*id, at);
-    }
-
-    // Seed with the root tree of every commit in the set; those are the only
-    // trees whose path is known without a parent.
-    let mut queue: VecDeque<(ObjectId, Vec<u8>)> = VecDeque::new();
-    let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut roots: Vec<ObjectId> = Vec::new();
-    for (id, kind) in objects.iter() {
-        if *kind != gix::object::Kind::Commit {
-            continue;
+    let mode = Some(gix::index::entry::Mode::FILE);
+    let mut outcome = gix::attrs::search::Outcome::default();
+    let mut unset = |name: &[u8]| {
+        // A root tree, a loose object and a commit of `--stdin-packs=follow` are
+        // asked about under the empty path, which only a pattern matching every
+        // name covers. The stack has no entry for it, so a name no written
+        // pattern spells stands in.
+        let path = if name.is_empty() { b"\x01\x02\x01".as_bstr() } else { name.as_bstr() };
+        // The stack knows an attribute only once a file declaring it is parsed:
+        // descend first, size the outcome, then match.
+        if stack.at_entry(path, mode).is_err() {
+            return false;
         }
-        let Ok(commit) = repo.find_commit(*id) else {
-            continue;
-        };
-        if let Ok(tree) = commit.tree_id() {
-            roots.push(tree.detach());
-            if seen.insert(tree.detach()) {
-                queue.push_back((tree.detach(), Vec::new()));
-            }
-        }
-    }
-
-    let mut buf = Vec::new();
-    while let Some((id, prefix)) = queue.pop_front() {
-        let Ok((object, _location)) = repo.objects.find(&id, &mut buf) else {
-            continue;
-        };
-        if object.kind != gix::object::Kind::Tree {
-            continue;
-        }
-        let Ok(tree) = gix::objs::TreeRef::from_bytes(object.data, repo.object_hash()) else {
-            continue;
-        };
-        for entry in &tree.entries {
-            let mut path = prefix.clone();
-            if !path.is_empty() {
-                path.push(b'/');
-            }
-            path.extend_from_slice(entry.filename);
-            let child = entry.oid.to_owned();
-            if let Some(&at) = position.get(&child) {
-                if out[at].is_none() {
-                    out[at] = Some(path.clone());
-                }
-            }
-            if entry.mode.is_tree() && seen.insert(child) {
-                queue.push_back((child, path));
-            }
-        }
-    }
-    // A root tree no other tree in the set names is reached at the empty path.
-    // Doing this after the walk rather than as its seed keeps a tree that is
-    // *also* an entry somewhere under the path it was found at, which is where
-    // git's own single `show_object()` per object leaves it.
-    for root in roots {
-        if let Some(&at) = position.get(&root) {
-            out[at].get_or_insert_with(Vec::new);
+        outcome.initialize_with_selection(stack.attributes_collection(), ["delta"]);
+        let Ok(platform) = stack.at_entry(path, mode) else { return false };
+        platform.matching_attributes(&mut outcome);
+        let unset = outcome
+            .iter_selected()
+            .next()
+            .is_some_and(|m| m.assignment.state == gix::attrs::StateRef::Unset);
+        unset
+    };
+    let mut asked: std::collections::HashMap<&[u8], bool> = std::collections::HashMap::new();
+    for (out, name) in out.iter_mut().zip(names) {
+        if let Some(name) = name {
+            *out = *asked.entry(name).or_insert_with(|| unset(name));
         }
     }
     out
+}
+
+/// The name each object was reached at, indexed like `objects` — git's `name`
+/// argument to `show_object()`, which is what `pack_name_hash()` hashes, what
+/// `no_try_delta()` looks up and what `add_preferred_base_object()` finds in the
+/// boundary trees.
+///
+/// The walk that produced `objects` keeps no names, so they are recovered by
+/// running `traverse_non_commits()` (list-objects.c:344-375) over the set's
+/// commits again: each commit's root tree under the empty path, its entries
+/// depth first, the first path an object is met at being the one it is shown
+/// under. A tag is pending under its own `tag` header
+/// (`add_pending_object(revs, object, tag->tag)`, revision.c), and an index
+/// entry or cache tree no commit reaches under its index path. A commit is
+/// shown with a NULL name, and `unnamed` objects were never shown at all.
+fn traversal_paths(
+    repo: &gix::Repository,
+    objects: &[(ObjectId, gix::object::Kind)],
+    unnamed: &HashSet<ObjectId>,
+) -> Vec<Option<Vec<u8>>> {
+    use gix::object::Kind;
+
+    struct Descent<'a> {
+        repo: &'a gix::Repository,
+        position: std::collections::HashMap<ObjectId, usize>,
+        seen: HashSet<ObjectId>,
+        out: Vec<Option<Vec<u8>>>,
+    }
+    impl Descent<'_> {
+        fn show(&mut self, id: ObjectId, path: &[u8]) {
+            if let Some(&at) = self.position.get(&id) {
+                self.out[at] = Some(path.to_vec());
+            }
+        }
+        fn tree(&mut self, id: ObjectId, path: &mut Vec<u8>) {
+            if !self.seen.insert(id) {
+                return;
+            }
+            let Some(entries) = tree_entries(self.repo, id) else { return };
+            self.show(id, path);
+            for (child, name, is_tree) in entries {
+                let base = path.len();
+                if base != 0 {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(&name);
+                if is_tree {
+                    self.tree(child, path);
+                } else if self.seen.insert(child) {
+                    self.show(child, path);
+                }
+                path.truncate(base);
+            }
+        }
+    }
+
+    let mut walk = Descent {
+        repo,
+        position: objects
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, _))| !unnamed.contains(id))
+            .map(|(at, (id, _))| (*id, at))
+            .collect(),
+        seen: HashSet::new(),
+        out: vec![None; objects.len()],
+    };
+    for (id, kind) in objects {
+        if !walk.position.contains_key(id) {
+            continue;
+        }
+        match kind {
+            Kind::Commit => {
+                if let Some((tree, _)) = commit_tree_and_parents(repo, *id) {
+                    walk.tree(tree, &mut Vec::new());
+                }
+            }
+            Kind::Tag => {
+                if let Some(name) = tag_name(repo, *id) {
+                    walk.show(*id, &name);
+                }
+            }
+            Kind::Tree | Kind::Blob => {}
+        }
+    }
+
+    // What only `--indexed-objects` reached: `add_index_objects_to_pending()`
+    // pends each entry under its name and each cache tree under its path.
+    let unreached = |walk: &Descent<'_>, id: &ObjectId| walk.position.get(id).is_some_and(|&at| walk.out[at].is_none());
+    let any_unreached = objects.iter().any(|(id, kind)| matches!(kind, Kind::Tree | Kind::Blob) && unreached(&walk, id));
+    if let Some(index) = any_unreached.then(|| repo.index_or_empty().ok()).flatten() {
+        for entry in index.entries() {
+            if unreached(&walk, &entry.id) {
+                walk.show(entry.id, entry.path(&index));
+            }
+        }
+        let mut trees: Vec<(&gix::index::extension::Tree, Vec<u8>)> =
+            index.tree().into_iter().map(|tree| (tree, Vec::new())).collect();
+        while let Some((tree, path)) = trees.pop() {
+            if tree.num_entries.is_some() && unreached(&walk, &tree.id) {
+                walk.show(tree.id, &path);
+            }
+            for child in &tree.children {
+                let mut below = path.clone();
+                if !below.is_empty() {
+                    below.push(b'/');
+                }
+                below.extend_from_slice(&child.name);
+                trees.push((child, below));
+            }
+        }
+    }
+    walk.out
+}
+
+/// The `tag` header of the tag object `id`.
+pub(super) fn tag_name(repo: &gix::Repository, id: ObjectId) -> Option<Vec<u8>> {
+    let tag = repo.find_object(id).ok()?.try_into_tag().ok()?;
+    let name = tag.decode().ok()?.name.to_vec();
+    Some(name)
 }
 
 /// The `.idx` for a pack, in version 1 or 2.
@@ -4058,7 +4217,7 @@ impl IslandMarks {
 /// from the comparator. With islands that is what decides the order, since
 /// `island_delta_cmp()` puts each of two objects on unrelated islands ahead of
 /// the other.
-fn platform_qsort(list: &mut [usize], cmp: &dyn Fn(usize, usize) -> std::cmp::Ordering) {
+pub(super) fn platform_qsort(list: &mut [usize], cmp: &dyn Fn(usize, usize) -> std::cmp::Ordering) {
     struct Entry<'a> {
         at: usize,
         cmp: &'a dyn Fn(usize, usize) -> std::cmp::Ordering,
@@ -5136,57 +5295,15 @@ fn fill_tree(
     Some(())
 }
 
-/// The `.mtimes` a cruft pack carries: `MTME`, the format version, the hash
-/// identifier, then one 32-bit mtime per entry in index (object id) order.
-///
-/// git records the mtime of the loose file or the value the object's previous
-/// cruft pack carried, so that a second `--cruft` run does not reset the clock.
-/// Only the loose half is available here; an object with no loose file on disk
-/// falls back to the current time, exactly as git does for one it has no record
-/// for.
-fn mtimes_file(
-    repo: &gix::Repository,
-    kind: gix::hash::Kind,
-    pack_id: &ObjectId,
-    sorted: &[PackedEntry],
-) -> Result<Vec<u8>> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0);
-    let objects = repo.objects.store_ref().path().to_path_buf();
-
-    let mut bytes = Vec::with_capacity(12 + 4 * sorted.len() + 2 * kind.len_in_bytes());
-    bytes.extend_from_slice(b"MTME");
-    bytes.extend_from_slice(&1u32.to_be_bytes());
-    bytes.extend_from_slice(&hash_id(kind).to_be_bytes());
-    for entry in sorted {
-        let hex = entry.id.to_string();
-        let path = objects.join(&hex[..2]).join(&hex[2..]);
-        let mtime = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(now, |d| d.as_secs() as u32);
-        bytes.extend_from_slice(&mtime.to_be_bytes());
-    }
-    bytes.extend_from_slice(pack_id.as_slice());
-    append_checksum(&mut bytes, kind)?;
-    Ok(bytes)
-}
-
 /// Work out which objects this invocation packs, in the order they are written.
 ///
 /// git has three mutually exclusive ways of naming an object set, and this
 /// mirrors them:
 ///
 ///   1. **`--stdin-packs`** — the named packs' objects, plus every loose object
-///      when `--unpacked` is also given. No reachability walk is involved, which
-///      is why `--stdin-packs` rejects every other rev-list option.
-///   2. **`--cruft`** — everything the object database holds that the packs
-///      named on stdin do not already cover. That is the set git carries into a
-///      cruft pack, and it is deliberately *not* filtered by reachability: the
-///      caller has already decided these objects are the leftovers.
+///      when `--unpacked` is also given; see [`super::pack_enumeration::read_stdin_packs`].
+///   2. **`--cruft`** — what the packs named on stdin do not already cover; see
+///      [`super::pack_enumeration::read_cruft_objects`].
 ///   3. **the rev list** — `--all`, `--reflog` and `--revs` supply commit tips
 ///      whose full ancestry is walked, `--indexed-objects` adds the index's
 ///      blobs and cache-tree, and an invocation with none of those reads a plain
@@ -5210,87 +5327,141 @@ fn collect_counts(
     st: &State,
     stdin: &[u8],
     edges: &mut Vec<ObjectId>,
-) -> Result<Vec<pack::data::output::Count>, String> {
-    let mut ids: Vec<ObjectId> = if st.stdin_packs {
-        // Here `--unpacked` *adds* the loose objects rather than restricting the
-        // set: it is the one rev-list-implying option `--stdin-packs` accepts,
-        // and it means "the named packs, plus whatever no pack covers".
-        let named = resolve_named_packs(repo, stdin, b'^')?;
-        let mut ids = objects_in_packs(repo, &named.include);
-        if st.unpacked {
-            ids.extend(loose_objects(repo));
-        }
-        // `ignore_packed_keep_in_core = 1` before either enumeration, so
-        // `want_object_in_pack()` refuses anything an excluded pack also holds —
-        // a loose copy added by `--unpacked` included.
-        let excluded: HashSet<ObjectId> = objects_in_packs(repo, &named.exclude).into_iter().collect();
-        ids.retain(|id| !excluded.contains(id));
-        ids
-    } else if st.cruft {
-        // `read_cruft_objects()`: a `-` line names a discard pack, anything else
-        // a fresh one; fresh packs are kept in core, so their objects stay out.
-        let named = resolve_named_packs(repo, stdin, b'-')?;
-        let covered: HashSet<ObjectId> = objects_in_packs(repo, &named.include).into_iter().collect();
-        let mut ids = loose_objects(repo);
-        for index in super::prune::pack_indices(repo, repo.objects.store_ref().path()) {
-            ids.extend((0..index.num_objects()).map(|n| index.oid_at_index(n).to_owned()));
-        }
-        ids.retain(|id| !covered.contains(id));
-        ids
-    } else {
-        // `read_object_list_from_stdin()` or `get_object_list()`: every object
-        // either one shows goes through `add_object_entry()`, which drops a
-        // repeat and asks `want_object_in_pack()` about the rest.
-        let inventory = PackInventory::load(repo, st);
-        let mut ids = rev_list_objects(repo, st, stdin, edges, &inventory)?;
-        dedup(&mut ids);
-        ids.retain(|id| inventory.want(id));
-        after_traversal(repo, st, &inventory, &mut ids)?;
-        return Ok(ids
-            .into_iter()
-            .map(|id| pack::data::output::Count {
-                id,
-                entry_pack_location: pack::data::output::count::PackLocation::NotLookedUp,
-            })
-            .collect());
-    };
-
-    if st.local {
-        drop_borrowed(repo, &mut ids);
+) -> Result<Enumeration, String> {
+    let mut inventory = PackInventory::load(
+        repo,
+        &PackScan {
+            keep_packs: &st.keep_packs,
+            honor_pack_keep: st.honor_pack_keep,
+            local: st.local,
+            incremental: st.incremental,
+        },
+    );
+    if st.stdin_packs {
+        return super::pack_enumeration::read_stdin_packs(
+            repo,
+            &mut inventory,
+            stdin,
+            st.stdin_packs_follow,
+            st.unpacked,
+            st.exclude_promisor,
+        );
     }
+    if st.cruft {
+        let expiration = st.cruft_expiration.as_deref().map_or(0, crate::date::approxidate);
+        return super::pack_enumeration::read_cruft_objects(repo, &mut inventory, stdin, expiration);
+    }
+    // `read_object_list_from_stdin()` or `get_object_list()`: every object
+    // either one shows goes through `add_object_entry()`, which drops a repeat
+    // and asks `want_object_in_pack()` about the rest.
+    let mut listed = (!st.internal_rev_list_at_stdin()).then(std::collections::HashMap::new);
+    let mut ids = rev_list_objects(repo, st, stdin, edges, &inventory, listed.as_mut())?;
     dedup(&mut ids);
+    ids.retain(|id| inventory.want(id));
+    let traversed = ids.len();
+    after_traversal(repo, st, &inventory, &mut ids)?;
+    let names = match listed {
+        Some(names) => EntryNames::Listed(names),
+        None => EntryNames::Traversal { unnamed: ids[traversed..].iter().copied().collect() },
+    };
+    Ok(Enumeration { seen: ids.len(), ids, names, ..Enumeration::default() })
+}
 
-    Ok(ids
-        .into_iter()
-        .map(|id| pack::data::output::Count {
-            id,
-            entry_pack_location: pack::data::output::count::PackLocation::NotLookedUp,
-        })
-        .collect())
+/// What one of `cmd_pack_objects()`'s enumerations
+/// (builtin/pack-objects.c:5479-5496) leaves in the packing list.
+#[derive(Default)]
+pub(super) struct Enumeration {
+    /// `to_pack.objects`, in the order they were added.
+    pub(super) ids: Vec<ObjectId>,
+    pub(super) names: EntryNames,
+    /// `oe_cruft_mtime()`, for a cruft pack's `.mtimes`.
+    pub(super) mtimes: std::collections::HashMap<ObjectId, u32>,
+    /// `nr_seen`: how often `add_object_entry()` and its siblings ticked the
+    /// enumeration's meter.
+    pub(super) seen: usize,
+    /// `nr_seen` of the second phase of a cruft pack with an expiration,
+    /// `Traversing cruft objects` (:4311-4317).
+    pub(super) traversed: Option<usize>,
+}
+
+impl Enumeration {
+    /// The `.mtimes` table for a pack of these objects: each one's date, in
+    /// object id order like `sorted`.
+    pub(super) fn stamps(&self, sorted: &[PackedEntry]) -> Vec<u32> {
+        sorted.iter().map(|entry| self.mtimes.get(&entry.id).copied().unwrap_or(0)).collect()
+    }
+
+    /// The meters the enumeration closes with: `Enumerating objects`, or for a
+    /// cruft pack `Enumerating cruft objects` and, under an expiration,
+    /// `Traversing cruft objects` (:4262-4317, :5476-5478, :5501).
+    pub(super) fn draw_meters(&self, cruft: bool, progress: bool) {
+        let phase = |title: &'static str, seen: usize| {
+            let mut meter = crate::progress::Meter::unknown(title, progress);
+            for _ in 0..seen {
+                meter.tick();
+            }
+            meter.stop("done");
+        };
+        phase(if cruft { "Enumerating cruft objects" } else { "Enumerating objects" }, self.seen);
+        if let Some(traversed) = self.traversed {
+            phase("Traversing cruft objects", traversed);
+        }
+    }
 }
 
 /// One entry of the pack list `repo_for_each_pack()` walks: this repository's
 /// packs and every alternate's, each with the flags `want_found_object()`,
 /// `add_objects_in_unpacked_packs()` and `loosen_unused_packed_objects()` read.
-struct KnownPack {
-    index: pack::index::File,
+pub(super) struct KnownPack {
+    pub(super) index: pack::index::File,
+    /// `pack_basename(p)`, the `.pack` file's name.
+    pub(super) basename: String,
     /// `p->pack_local`: the pack lives in this repository's own object directory.
-    local: bool,
+    pub(super) local: bool,
     /// `p->pack_keep`: a `.keep` file sits beside it.
-    keep: bool,
-    /// `p->pack_keep_in_core`: `--keep-pack` named it (`add_extra_kept_packs()`).
-    keep_in_core: bool,
+    pub(super) keep: bool,
+    /// `p->pack_keep_in_core`: `--keep-pack` named it (`add_extra_kept_packs()`),
+    /// or the pack list on stdin marked it.
+    pub(super) keep_in_core: bool,
+    /// `p->pack_keep_in_core_open`: a `!` line of `--stdin-packs=follow`.
+    pub(super) keep_in_core_open: bool,
+    /// `p->is_cruft`: a `.mtimes` file sits beside it.
+    pub(super) cruft: bool,
     /// `p->mtime`, the `.pack` file's modification time.
-    mtime: i64,
+    pub(super) mtime: i64,
+}
+
+impl KnownPack {
+    /// `for_each_object_in_pack(..., ODB_FOR_EACH_OBJECT_PACK_ORDER)`
+    /// (packfile.c:1957-1999): the objects by pack offset, each with its
+    /// position in the index.
+    pub(super) fn in_pack_order(&self) -> Vec<(ObjectId, usize)> {
+        let mut entries: Vec<(u64, ObjectId, usize)> =
+            self.index.iter().enumerate().map(|(pos, e)| (e.pack_offset, e.oid, pos)).collect();
+        entries.sort_unstable_by_key(|(offset, _, _)| *offset);
+        entries.into_iter().map(|(_, id, pos)| (id, pos)).collect()
+    }
+}
+
+/// The options that steer [`PackInventory::load`].
+#[derive(Default)]
+pub(super) struct PackScan<'a> {
+    /// `--keep-pack`.
+    pub(super) keep_packs: &'a [String],
+    pub(super) honor_pack_keep: bool,
+    pub(super) local: bool,
+    pub(super) incremental: bool,
 }
 
 /// The packs and the switches that decide `want_object_in_pack()`
 /// (builtin/pack-objects.c:1622-1829) for every object `add_object_entry()` is
 /// offered.
-struct PackInventory {
-    /// In `sort_pack()`'s order (packfile.c): local packs first, then the
-    /// youngest first.
-    packs: Vec<KnownPack>,
+pub(super) struct PackInventory {
+    /// In `repo_for_each_pack()`'s order: source by source, this repository's
+    /// own first, and in each the packs no MIDX covers, youngest first
+    /// (`sort_pack()`, odb/source-packed.c:805-830), then the MIDX's packs in
+    /// its order, which `packfile_store_get_packs()` opens only then.
+    pub(super) packs: Vec<KnownPack>,
     /// The alternates' object directories, for `--local`'s loose-object check.
     alternates: Vec<std::path::PathBuf>,
     incremental: bool,
@@ -5299,12 +5470,17 @@ struct PackInventory {
     /// (:5447-5455).
     ignore_keep_on_disk: bool,
     /// `ignore_packed_keep_in_core`, set by `add_extra_kept_packs()` when a
-    /// `--keep-pack` name matched (:5002-5025).
-    ignore_keep_in_core: bool,
+    /// `--keep-pack` name matched (:5002-5025) and by every pack list on stdin
+    /// (:4125, :4328).
+    pub(super) ignore_keep_in_core: bool,
+    /// `ignore_packed_keep_in_core_open`, set by `--stdin-packs=follow` (:4132).
+    pub(super) ignore_keep_in_core_open: bool,
+    /// `ignore_packed_keep_in_core_has_cruft` (:4254-4255).
+    pub(super) keep_in_core_has_cruft: bool,
 }
 
 impl PackInventory {
-    fn load(repo: &gix::Repository, st: &State) -> Self {
+    pub(super) fn load(repo: &gix::Repository, scan: &PackScan<'_>) -> Self {
         let hash = repo.object_hash();
         let own = repo.objects.store_ref().path().to_path_buf();
         let alternates = repo.objects.store_ref().alternate_db_paths().unwrap_or_default();
@@ -5314,9 +5490,14 @@ impl PackInventory {
         let mut ignore_keep_in_core = false;
         for (objdir, local) in std::iter::once((&own, true)).chain(alternates.iter().map(|d| (d, false))) {
             let dir = objdir.join("pack");
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+            let midx = super::multi_pack_index::midx_pack_names(&dir).unwrap_or_default();
+            let in_midx = |basename: &str| {
+                let stem = basename.strip_suffix(".pack").unwrap_or(basename);
+                midx.iter().position(|name| name.strip_suffix(".idx") == Some(stem))
+            };
+            let mut found: Vec<KnownPack> = Vec::new();
+            for name in super::prune::read_dir_raw(&dir).unwrap_or_default() {
+                let name = name.to_string_lossy().into_owned();
                 let Some(base) = name.strip_suffix(".idx") else { continue };
                 let pack_name = format!("{base}.pack");
                 let Some(mtime) = super::prune::mtime_of(&dir.join(&pack_name)) else { continue };
@@ -5324,39 +5505,48 @@ impl PackInventory {
                 // `add_extra_kept_packs()` compares `basename(p->pack_name)` and
                 // only ever marks a local pack.
                 let keep_in_core = local
-                    && st.keep_packs.iter().any(|want| match ignore_case {
+                    && scan.keep_packs.iter().any(|want| match ignore_case {
                         true => want.eq_ignore_ascii_case(&pack_name),
                         false => *want == pack_name,
                     });
                 ignore_keep_in_core |= keep_in_core;
-                packs.push(KnownPack {
+                found.push(KnownPack {
                     index,
+                    basename: pack_name,
                     local,
                     keep: dir.join(format!("{base}.keep")).exists(),
                     keep_in_core,
+                    keep_in_core_open: false,
+                    cruft: dir.join(format!("{base}.mtimes")).exists(),
                     mtime,
                 });
             }
+            found.sort_by(|a, b| match (in_midx(&a.basename), in_midx(&b.basename)) {
+                (None, None) => b.mtime.cmp(&a.mtime),
+                (a, b) => a.cmp(&b),
+            });
+            packs.append(&mut found);
         }
-        packs.sort_by(|a, b| b.local.cmp(&a.local).then(b.mtime.cmp(&a.mtime)));
-        let ignore_keep_on_disk = st.honor_pack_keep && packs.iter().any(|p| p.local && p.keep);
+        let ignore_keep_on_disk = scan.honor_pack_keep && packs.iter().any(|p| p.local && p.keep);
         PackInventory {
             packs,
             alternates,
-            incremental: st.incremental,
-            local: st.local,
+            incremental: scan.incremental,
+            local: scan.local,
             ignore_keep_on_disk,
             ignore_keep_in_core,
+            ignore_keep_in_core_open: false,
+            keep_in_core_has_cruft: false,
         }
     }
 
-    fn containing<'a>(&'a self, id: &'a ObjectId) -> impl Iterator<Item = &'a KnownPack> + 'a {
+    pub(super) fn containing<'a>(&'a self, id: &'a ObjectId) -> impl Iterator<Item = &'a KnownPack> + 'a {
         self.packs.iter().filter(move |p| p.index.lookup(id).is_some())
     }
 
     /// `has_object_pack()` (packfile.c:1922-1933): some pack, ours or an
     /// alternate's, holds `id`.
-    fn has_object_pack(&self, id: &ObjectId) -> bool {
+    pub(super) fn has_object_pack(&self, id: &ObjectId) -> bool {
         self.containing(id).next().is_some()
     }
 
@@ -5370,6 +5560,28 @@ impl PackInventory {
     /// pack git happens to find first does not change the answer. An object no
     /// pack holds is wanted.
     fn want(&self, id: &ObjectId) -> bool {
+        self.want_dated(id, 0)
+    }
+
+    /// `p->pack_keep_in_core` and friends, for the switches that are on: the
+    /// packs `packfile_store_get_kept_pack_cache()` gathers for
+    /// `want_found_object()`.
+    fn ignored(&self, p: &KnownPack) -> bool {
+        (self.ignore_keep_on_disk && p.keep)
+            || (self.ignore_keep_in_core && p.keep_in_core)
+            || (self.ignore_keep_in_core_open && p.keep_in_core_open)
+    }
+
+    /// `has_object_kept_pack(..., KEPT_PACK_IN_CORE)` (packfile.c:1935-1955).
+    pub(super) fn in_core_kept_pack(&self, id: &ObjectId) -> bool {
+        self.containing(id).any(|p| p.keep_in_core)
+    }
+
+    /// `want_object_in_pack_mtime()` (:1750-1833), [`Self::want`] for an object
+    /// dated `mtime`. Once a cruft pack is among the in-core kept ones, a kept
+    /// copy only refuses the object when it is no older than `mtime`
+    /// (`want_cruft_object_mtime()`, :1565-1618).
+    pub(super) fn want_dated(&self, id: &ObjectId, mtime: u32) -> bool {
         if self.local {
             let hex = id.to_hex().to_string();
             if self.alternates.iter().any(|objdir| objdir.join(&hex[..2]).join(&hex[2..]).is_file()) {
@@ -5379,8 +5591,8 @@ impl PackInventory {
         !self.containing(id).any(|p| {
             self.incremental
                 || (self.local && !p.local)
-                || (self.ignore_keep_on_disk && p.keep)
-                || (self.ignore_keep_in_core && p.keep_in_core)
+                || (self.ignored(p)
+                    && (!self.keep_in_core_has_cruft || !p.cruft || cruft_copy_mtime(p, id) >= mtime))
         })
     }
 
@@ -5393,9 +5605,23 @@ impl PackInventory {
     /// `add_objects_in_unpacked_packs()` (its `ODB_FOR_EACH_OBJECT_LOCAL_ONLY |
     /// SKIP_IN_CORE_KEPT_PACKS | SKIP_ON_DISK_KEPT_PACKS` walk, :4513-4539) and
     /// `loosen_unused_packed_objects()` (:4555-4558) read.
-    fn unkept_local(&self) -> impl Iterator<Item = &KnownPack> {
+    pub(super) fn unkept_local(&self) -> impl Iterator<Item = &KnownPack> {
         self.packs.iter().filter(|p| p.local && !p.keep && !p.keep_in_core)
     }
+}
+
+/// The date `want_cruft_object_mtime()` gives the copy of `id` in the cruft pack
+/// `p` (:1599-1606): `nth_packed_mtime()` at the object's position *in the
+/// pack*, though `.mtimes` is in index order, or the pack's own date when its
+/// `.mtimes` does not load.
+fn cruft_copy_mtime(p: &KnownPack, id: &ObjectId) -> u32 {
+    let own = p.mtime.clamp(0, i64::from(u32::MAX)) as u32;
+    super::repack::read_mtimes(&p.index.path().with_extension("mtimes"), p.index.num_objects())
+        .and_then(|mtimes| {
+            let position = p.in_pack_order().iter().position(|(other, _)| other == id)?;
+            mtimes.get(position).copied()
+        })
+        .unwrap_or(own)
 }
 
 /// The tail of `get_object_list()` (builtin/pack-objects.c:4980-4998) and the
@@ -5417,9 +5643,7 @@ fn after_traversal(repo: &gix::Repository, st: &State, inventory: &PackInventory
     // pack by pack, each in pack order (`ODB_FOR_EACH_OBJECT_PACK_ORDER`).
     if st.keep_unreachable {
         for p in inventory.unkept_local() {
-            let mut entries: Vec<(u64, ObjectId)> = p.index.iter().map(|e| (e.pack_offset, e.oid)).collect();
-            entries.sort_unstable();
-            for (_, id) in entries {
+            for (id, _) in p.in_pack_order() {
                 add(id, ids, &mut packed);
             }
         }
@@ -6082,17 +6306,24 @@ pub(crate) fn drop_borrowed(repo: &gix::Repository, ids: &mut Vec<ObjectId>) {
 /// `read_object_list_from_stdin()`: the object list git reads when its internal
 /// rev list is off.
 ///
-/// Each `fgets` line is a raw object id — `parse_oid_hex`, never a rev — with an
-/// optional path after it that only steers the delta search. A `-` prefix names
-/// a *preferred base*, an object the search may delta against without packing
-/// it; nothing here has preferred bases, so such a line is validated and then
-/// ignored. Anything that is not a hex id is fatal, and the returned message
-/// carries git's own two-line wording, the offending line included verbatim.
+/// Each `fgets` line is a raw object id — `parse_oid_hex`, never a rev — and the
+/// rest of the line past one separator, its newline included, is the `name` the
+/// object is added under (`add_object_entry(&oid, OBJ_NONE, p + 1, 0)`), first
+/// mention winning; it goes to `names`. A `-` prefix names a *preferred base*,
+/// whose tree the search may delta against without packing it
+/// (`add_preferred_base()`); it goes to `edges`. Anything that is not a hex id
+/// is fatal, and the returned message carries git's own two-line wording, the
+/// offending line included verbatim.
 ///
 /// Ids are *not* checked against the object database: git does not check them
 /// here either, and one that names nothing is carried all the way to the write,
 /// where it becomes `unable to read <oid>`.
-fn read_object_list_from_stdin(stdin: &[u8], hex_len: usize) -> Result<Vec<ObjectId>, String> {
+fn read_object_list_from_stdin(
+    stdin: &[u8],
+    hex_len: usize,
+    edges: &mut Vec<ObjectId>,
+    names: &mut std::collections::HashMap<ObjectId, Vec<u8>>,
+) -> Result<Vec<ObjectId>, String> {
     let mut out = Vec::new();
     // `split_inclusive` hands back exactly what `fgets` would: every line keeps
     // its newline, a final unterminated line is still a line, and the empty
@@ -6111,7 +6342,10 @@ fn read_object_list_from_stdin(stdin: &[u8], hex_len: usize) -> Result<Vec<Objec
         };
         // A preferred base is never packed, only deltified against.
         if what == "object ID" {
+            names.entry(id).or_insert_with(|| body.get(hex_len + 1..).unwrap_or_default().to_vec());
             out.push(id);
+        } else {
+            edges.push(id);
         }
     }
     Ok(out)
@@ -6274,6 +6508,7 @@ fn rev_list_objects(
     stdin: &[u8],
     edges: &mut Vec<ObjectId>,
     inventory: &PackInventory,
+    names: Option<&mut std::collections::HashMap<ObjectId, Vec<u8>>>,
 ) -> Result<Vec<ObjectId>, String> {
     // `sparse = git_env_bool("GIT_TEST_PACK_SPARSE", -1)`, else
     // `pack.useSparse` (builtin/pack-objects.c:5255-5259), and `--[no-]sparse`
@@ -6326,7 +6561,12 @@ fn rev_list_objects(
     if st.internal_rev_list_at_stdin() {
         from_stdin_revs(repo, stdin, &mut pending, &mut paths, &mut hidden)?;
     } else {
-        from_stdin = read_object_list_from_stdin(stdin, repo.object_hash().len_in_hex())?;
+        from_stdin = read_object_list_from_stdin(
+            stdin,
+            repo.object_hash().len_in_hex(),
+            edges,
+            names.unwrap_or(&mut std::collections::HashMap::new()),
+        )?;
     }
 
     // An id read off stdin becomes a pack entry *as it stands*: with no internal
@@ -6488,15 +6728,56 @@ pub(crate) fn traverse_commit_list_topo(repo: &gix::Repository, pending: Vec<Obj
 }
 
 fn traverse(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> Vec<ObjectId> {
-    let CommitWalk {
-        commits: mut out,
-        objects,
-        mut seen,
-    } = walk_commits(repo, pending, topo);
-    // Phase 2: `traverse_trees_and_blobs()`. `objects` grows only in phase 1, so
-    // the index walk is over a fixed list; subtrees are expanded in place.
-    for id in objects {
-        expand_tree(repo, id, &mut seen, &mut out);
+    walk_named(repo, pending, topo, &WalkLimits::default()).into_iter().map(|shown| shown.id).collect()
+}
+
+/// One object `traverse_commit_list()` shows, with the arguments its callbacks
+/// get.
+pub(super) struct Shown {
+    pub(super) id: ObjectId,
+    pub(super) kind: gix::object::Kind,
+    /// `show_object()`'s `name`; `None` for a commit, whose callback has none.
+    pub(super) name: Option<Vec<u8>>,
+}
+
+/// What a `rev_info` a pack list set up keeps the walk from doing.
+pub(super) struct WalkLimits<'a> {
+    /// `revs.no_kept_objects`: `commit_early_ignore()` passes the commit over,
+    /// its tree included, but its parents are still walked (revision.c:4233).
+    pub(super) ignore_commit: &'a dyn Fn(&ObjectId) -> bool,
+    /// `revs.include_check` and `include_check_obj`, answered "no": a commit's
+    /// parents are not queued (revision.c:1133-1135) and a tree is not entered
+    /// (list-objects.c:166-168).
+    pub(super) stop_at: &'a dyn Fn(&ObjectId) -> bool,
+    /// The objects `prepare_revision_walk()` marks `UNINTERESTING | SEEN` once
+    /// the pending commits are in the list (revision.c:4043-4045, :3726-3734).
+    /// None is shown or entered; a commit among them that was pending passes
+    /// the mark on to its ancestors, and any other ends the walk there.
+    pub(super) uninteresting: &'a dyn Fn(&ObjectId) -> bool,
+}
+
+impl Default for WalkLimits<'_> {
+    fn default() -> Self {
+        WalkLimits { ignore_commit: &|_| false, stop_at: &|_| false, uninteresting: &|_| false }
+    }
+}
+
+/// [`traverse_commit_list`] under `limits`, each object with the name it is
+/// shown under.
+pub(super) fn walk_named(
+    repo: &gix::Repository,
+    pending: Vec<ObjectId>,
+    topo: bool,
+    limits: &WalkLimits<'_>,
+) -> Vec<Shown> {
+    let CommitWalk { commits, objects } = walk_commits(repo, pending, topo, limits);
+    let mut out: Vec<Shown> =
+        commits.into_iter().map(|id| Shown { id, kind: gix::object::Kind::Commit, name: None }).collect();
+    // Phase 2: `traverse_non_commits()` (list-objects.c:344-375). `objects`
+    // grows only in phase 1, so the walk is over a fixed list.
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    for (id, name) in objects {
+        show_non_commit(repo, id, name, &mut seen, limits, &mut out);
     }
     out
 }
@@ -6506,7 +6787,7 @@ fn traverse(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> Vec<O
 /// `find_commits_for_midx_bitmap()` (midx-write.c:836-878) runs this walk with a
 /// callback that only looks at commits.
 pub(crate) fn traversal_commits(repo: &gix::Repository, pending: Vec<ObjectId>) -> Vec<ObjectId> {
-    walk_commits(repo, pending, false).commits
+    walk_commits(repo, pending, false, &WalkLimits::default()).commits
 }
 
 /// What phase 1 of [`traverse_commit_list`] leaves behind.
@@ -6514,24 +6795,25 @@ struct CommitWalk {
     /// The commits, in the order `show_commit()` sees them.
     commits: Vec<ObjectId>,
     /// `pending` after `prepare_revision_walk()` and the commit loop: the tags,
-    /// trees and blobs named directly, then each shown commit's tree.
-    objects: Vec<ObjectId>,
-    /// Every id listed so far, which phase 2 keeps adding to.
-    seen: HashSet<ObjectId>,
+    /// trees and blobs named directly, then each shown commit's tree. Each has
+    /// the name it is pending under, which only a tag's is not empty.
+    objects: Vec<(ObjectId, Vec<u8>)>,
 }
 
 /// Phase 1 of [`traverse_commit_list`]: `prepare_revision_walk()` and the commit
 /// loop of `do_traverse()`.
-fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> CommitWalk {
+fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool, limits: &WalkLimits<'_>) -> CommitWalk {
     use gix::object::Kind;
 
+    // `SEEN` as `handle_commit()` and `process_parents()` set it, on commits. A
+    // tag, tree or blob gets it only once shown, by `traverse_non_commits()`.
     let mut seen: HashSet<ObjectId> = HashSet::new();
     let mut out: Vec<ObjectId> = Vec::new();
     // `revs->commits`: (id, committer date), kept in git's date order.
     let mut queue: Vec<(ObjectId, i64)> = Vec::new();
     // What `prepare_revision_walk()` leaves in `pending`, plus the trees the
     // commit loop appends to it.
-    let mut objects: Vec<ObjectId> = Vec::new();
+    let mut objects: Vec<(ObjectId, Vec<u8>)> = Vec::new();
 
     // Phase 1a: `handle_commit()` per pending object.
     for id in pending {
@@ -6543,11 +6825,12 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> C
                 Kind::Tag => {
                     // `add_pending_object(revs, object, tag->tag)`: the tag
                     // object itself joins `pending` before its target is followed.
-                    if seen.insert(id) {
-                        objects.push(id);
-                    }
                     let tag = object.into_tag();
-                    let Ok(target) = tag.decode().map(|t| t.target()) else { break };
+                    let Ok((name, target)) = tag.decode().map(|t| (t.name.to_vec(), t.target())) else {
+                        objects.push((id, Vec::new()));
+                        break;
+                    };
+                    objects.push((id, name));
                     id = target;
                 }
                 Kind::Commit => {
@@ -6558,9 +6841,7 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> C
                     break;
                 }
                 Kind::Tree | Kind::Blob => {
-                    if seen.insert(id) {
-                        objects.push(id);
-                    }
+                    objects.push((id, Vec::new()));
                     break;
                 }
             }
@@ -6575,9 +6856,12 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> C
     // the list is sorted.
     let mut parents_of: std::collections::HashMap<ObjectId, Vec<ObjectId>> = std::collections::HashMap::new();
     let mut trees: std::collections::HashMap<ObjectId, ObjectId> = std::collections::HashMap::new();
+    // The commits an uninteresting child marked, `mark_parents_uninteresting()`.
+    let mut marked: HashSet<ObjectId> = HashSet::new();
     let mut at = 0usize;
     while at < queue.len() {
         let (id, _) = queue[at];
+        let uninteresting = (limits.uninteresting)(&id) || marked.contains(&id);
         at += 1;
         let Ok(object) = repo.find_object(id) else { continue };
         // `parse_commit_buffer()` reads the tree and the parents whatever the
@@ -6589,15 +6873,22 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> C
         if topo {
             parents_of.insert(id, parents.clone());
             trees.insert(id, tree);
-        } else if seen.insert(tree) {
+            out.push(id);
+        } else if !uninteresting && !(limits.ignore_commit)(&id) {
             // `add_pending_tree()` runs *before* `show_commit()`, but the tree
             // joins `pending` while the commit joins the output, so the two
             // never interleave.
-            objects.push(tree);
+            objects.push((tree, Vec::new()));
+            out.push(id);
         }
-        out.push(id);
+        if (limits.stop_at)(&id) {
+            continue;
+        }
         for parent in parents {
-            if !seen.insert(parent) {
+            if uninteresting {
+                mark_uninteresting_from(repo, parent, &seen, limits, &mut marked);
+            }
+            if (limits.uninteresting)(&parent) || !seen.insert(parent) {
                 continue;
             }
             let date = commit_date(repo, parent);
@@ -6615,49 +6906,95 @@ fn walk_commits(repo: &gix::Repository, pending: Vec<ObjectId>, topo: bool) -> C
         out = super::rev_list::topo_sort(&out, &parents_of, None);
         for id in &out {
             if let Some(&tree) = trees.get(id) {
-                if seen.insert(tree) {
-                    objects.push(tree);
-                }
+                objects.push((tree, Vec::new()));
             }
         }
     }
-    CommitWalk {
-        commits: out,
-        objects,
-        seen,
+    CommitWalk { commits: out, objects }
+}
+
+/// `process_parents()` on a parent of an uninteresting commit
+/// (revision.c:1149-1162): mark it, then through `mark_parents_uninteresting()`
+/// its parents and, as far as the commits are parsed, which those in `seen`
+/// are, theirs.
+fn mark_uninteresting_from(
+    repo: &gix::Repository,
+    parent: ObjectId,
+    seen: &HashSet<ObjectId>,
+    limits: &WalkLimits<'_>,
+    marked: &mut HashSet<ObjectId>,
+) {
+    let parents_of = |id: ObjectId| -> Vec<ObjectId> {
+        repo.find_object(id)
+            .ok()
+            .and_then(|object| gix::objs::commit::walk::WalkInfo::from_bytes(&object.data, object.id.kind()).ok())
+            .map_or_else(Vec::new, |info| info.parents.into_vec())
+    };
+    marked.insert(parent);
+    let mut pending = parents_of(parent);
+    while let Some(id) = pending.pop() {
+        if !(limits.uninteresting)(&id) && marked.insert(id) && seen.contains(&id) {
+            pending.extend(parents_of(id));
+        }
     }
 }
 
-/// `process_tree()`/`process_blob()`: show `id`, and when it is a tree descend
-/// into it in entry order, recursing into each subtree as it is met. A gitlink
-/// names a commit in another repository and is not followed, exactly as
-/// `process_tree_contents()` skips it.
-fn expand_tree(repo: &gix::Repository, id: ObjectId, seen: &mut HashSet<ObjectId>, out: &mut Vec<ObjectId>) {
-    let Ok(object) = repo.find_object(id) else { return };
-    let kind = object.kind;
-    out.push(id);
-    if kind != gix::object::Kind::Tree {
+/// One entry of `revs->pending` as `traverse_non_commits()` shows it, under
+/// `name`: a tag or blob by itself, a tree with its contents. An object already
+/// shown, or that cannot be read, is passed over.
+fn show_non_commit(
+    repo: &gix::Repository,
+    id: ObjectId,
+    name: Vec<u8>,
+    seen: &mut HashSet<ObjectId>,
+    limits: &WalkLimits<'_>,
+    out: &mut Vec<Shown>,
+) {
+    if seen.contains(&id) || (limits.uninteresting)(&id) {
         return;
     }
-    let Ok(tree) = gix::objs::TreeRef::from_bytes(&object.data, repo.object_hash()) else {
-        return;
-    };
-    // The borrow of `object` has to end before the recursion re-enters the odb.
-    let entries: Vec<(ObjectId, bool)> = tree
-        .entries
-        .iter()
-        .filter(|e| e.mode.kind() != gix::objs::tree::EntryKind::Commit)
-        .map(|e| (e.oid.to_owned(), e.mode.is_tree()))
-        .collect();
+    let Ok(object) = repo.find_object(id) else { return };
+    let kind = object.kind;
     drop(object);
-    for (child, child_is_tree) in entries {
-        if !seen.insert(child) {
-            continue;
+    if kind == gix::object::Kind::Tree {
+        process_tree(repo, id, &mut name.clone(), seen, limits, out);
+    } else {
+        seen.insert(id);
+        out.push(Shown { id, kind, name: Some(name) });
+    }
+}
+
+/// `process_tree()` (list-objects.c:149-219): show the tree `id` under `path`
+/// and descend into it in entry order, recursing into each subtree as it is met.
+/// A gitlink names a commit in another repository and is not followed, exactly
+/// as `process_tree_contents()` skips it. `path` is restored on return.
+fn process_tree(
+    repo: &gix::Repository,
+    id: ObjectId,
+    path: &mut Vec<u8>,
+    seen: &mut HashSet<ObjectId>,
+    limits: &WalkLimits<'_>,
+    out: &mut Vec<Shown>,
+) {
+    use gix::object::Kind;
+    if seen.contains(&id) || (limits.uninteresting)(&id) || (limits.stop_at)(&id) {
+        return;
+    }
+    let Ok(object) = repo.find_object(id) else { return };
+    let is_tree = object.kind == Kind::Tree;
+    drop(object);
+    seen.insert(id);
+    out.push(Shown { id, kind: Kind::Tree, name: Some(path.clone()) });
+    let entries = is_tree.then(|| tree_entries(repo, id)).flatten().unwrap_or_default();
+    let baselen = path.len();
+    for (child, filename, child_is_tree) in entries {
+        if baselen != 0 {
+            path.push(b'/');
         }
+        path.extend_from_slice(&filename);
         if child_is_tree {
-            expand_tree(repo, child, seen, out);
-            continue;
-        }
+            process_tree(repo, child, path, seen, limits, out);
+        } else if !(limits.uninteresting)(&child) && seen.insert(child) {
         // ```c
         // else {
         //         struct blob *b = lookup_blob(ctx->revs->repo, &entry.oid);
@@ -6675,7 +7012,9 @@ fn expand_tree(repo: &gix::Repository, id: ObjectId, seen: &mut HashSet<ObjectId
         // refuses to build the pack — where dropping them here made
         // `upload-pack` answer a clone with a pack that silently lacked three
         // blobs.
-        out.push(child);
+            out.push(Shown { id: child, kind: Kind::Blob, name: Some(path.clone()) });
+        }
+        path.truncate(baselen);
     }
 }
 
@@ -6720,7 +7059,7 @@ pub(crate) fn filtered_walk(
         &mut pending,
         &mut paths,
     )?;
-    let inventory = unpacked.then(|| PackInventory::load(repo, &State::default()));
+    let inventory = unpacked.then(|| PackInventory::load(repo, &PackScan::default()));
     let shown = traverse_revs(
         repo,
         &pending,
@@ -6836,91 +7175,6 @@ fn push_cache_tree(
     }
 }
 
-/// The two pack lists a `--stdin-packs` or `--cruft` invocation reads, each
-/// resolved to the `.idx` of a pack the object store holds.
-struct NamedPacks {
-    /// `include_packs` (`--stdin-packs`) or `fresh_packs` (`--cruft`).
-    include: Vec<std::path::PathBuf>,
-    /// `exclude_packs` (`^name`) or `discard_packs` (`-name`).
-    exclude: Vec<std::path::PathBuf>,
-}
-
-/// `read_packs_list_from_stdin()` / `read_cruft_objects()` (builtin/pack-objects.c):
-/// read one pack name per `strbuf_getline()` line — `\n` and one preceding `\r`
-/// stripped, nothing else trimmed, empty lines skipped — splitting on the
-/// `prefix` byte, then match each name exactly against `pack_basename()` of every
-/// pack `get_all_packs()` knows, alternates included.
-///
-/// The name is matched whole, so `pack-<hash>.idx` or a bare `pack-<hash>`
-/// names nothing, and an unmatched one is `die(_("could not find pack '%s'"))`.
-/// Which unmatched name git reports depends on the mode:
-///
-///   * `--cruft` keeps two `string_list_sort()`ed lists and
-///     `mark_pack_kept_in_core()` walks fresh before discard, so it is the
-///     first unmatched name in byte order, fresh list first.
-///   * `--stdin-packs` (git 2.55.0 `stdin_packs_read_input()`) keys one `strmap`
-///     by name and `stdin_packs_add_pack_entries()` dies inside
-///     `strmap_for_each_entry()`, so it is the first unmatched name in hashmap
-///     iteration order — see [`strmap_iteration_order`].
-fn resolve_named_packs(repo: &gix::Repository, stdin: &[u8], prefix: u8) -> Result<NamedPacks, String> {
-    let mut include: Vec<Vec<u8>> = Vec::new();
-    let mut exclude: Vec<Vec<u8>> = Vec::new();
-    // `--stdin-packs` puts a name that is both included and `^`-excluded in one
-    // strmap entry; `strmap_put()` of a present key keeps its first position.
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    for line in stdin.split_inclusive(|b| *b == b'\n') {
-        let line = line.strip_suffix(b"\n").map_or(line, |l| l.strip_suffix(b"\r").unwrap_or(l));
-        let name = match line.split_first() {
-            None => continue,
-            Some((b, rest)) if *b == prefix => {
-                exclude.push(rest.to_vec());
-                rest
-            }
-            Some(_) => {
-                include.push(line.to_vec());
-                line
-            }
-        };
-        if !keys.iter().any(|k| k == name) {
-            keys.push(name.to_vec());
-        }
-    }
-    include.sort();
-    exclude.sort();
-
-    let mut dirs = vec![repo.objects.store_ref().path().to_path_buf()];
-    if let Ok(alternates) = repo.objects.store_ref().alternate_db_paths() {
-        dirs.extend(alternates);
-    }
-    // `prepare_packed_git_one()` registers a pack for each `.idx` whose `.pack`
-    // exists; `pack_basename()` answers the `.pack` file name.
-    let mut known: Vec<(Vec<u8>, std::path::PathBuf)> = Vec::new();
-    for dir in dirs {
-        let dir = dir.join("pack");
-        for name in super::prune::read_dir_raw(&dir).unwrap_or_default() {
-            let name = name.to_string_lossy().into_owned();
-            let Some(base) = name.strip_suffix(".idx") else { continue };
-            let pack_name = format!("{base}.pack");
-            if dir.join(&pack_name).is_file() {
-                known.push((pack_name.into_bytes(), dir.join(&name)));
-            }
-        }
-    }
-
-    let lookup = |name: &[u8]| known.iter().find(|(pack_name, _)| pack_name == name).map(|(_, idx)| idx.clone());
-    let missing = |name: &[u8]| format!("could not find pack '{}'", String::from_utf8_lossy(name));
-    let unmatched_first: Vec<&[u8]> = if prefix == b'^' {
-        strmap_iteration_order(&keys)
-    } else {
-        include.iter().chain(exclude.iter()).map(Vec::as_slice).collect()
-    };
-    if let Some(name) = unmatched_first.into_iter().find(|name| lookup(name).is_none()) {
-        return Err(missing(name));
-    }
-    let resolve = |names: &[Vec<u8>]| names.iter().filter_map(|name| lookup(name)).collect();
-    Ok(NamedPacks { include: resolve(&include), exclude: resolve(&exclude) })
-}
-
 /// The order `strmap_for_each_entry()` visits `keys`, inserted in the given
 /// order into a fresh `STRMAP_INIT` (git 2.55.0 hashmap.c, strmap.c).
 ///
@@ -6931,7 +7185,7 @@ fn resolve_named_packs(repo: &gix::Repository, stdin: &[u8], prefix: u8) -> Resu
 /// (:115-133) re-inserts old buckets in index order, head-first again.
 /// `hashmap_iter_next()` (:295-309) walks buckets in index order, each chain
 /// from its head.
-fn strmap_iteration_order(keys: &[Vec<u8>]) -> Vec<&[u8]> {
+pub(super) fn strmap_iteration_order(keys: &[Vec<u8>]) -> Vec<&[u8]> {
     fn strhash(key: &[u8]) -> u32 {
         key.iter().fold(0x811c_9dc5_u32, |hash, &c| hash.wrapping_mul(0x0100_0193) ^ u32::from(c))
     }
@@ -6968,49 +7222,6 @@ pub(crate) fn bad_default_attr_source(repo: &gix::Repository) -> Option<&'static
     crate::objname::resolve(repo, &spec)
         .is_none()
         .then_some("bad --attr-source or GIT_ATTR_SOURCE")
-}
-
-/// Every object id the given pack indices list, in index order.
-fn objects_in_packs(repo: &gix::Repository, indices: &[std::path::PathBuf]) -> Vec<ObjectId> {
-    let hash = repo.object_hash();
-    let mut out = Vec::new();
-    for path in indices {
-        let Ok(index) = pack::index::File::at(path, hash) else { continue };
-        out.extend((0..index.num_objects()).map(|n| index.oid_at_index(n).to_owned()));
-    }
-    out
-}
-
-/// Every loose object in this repository's own object directory, in fan-out
-/// order. Alternates are deliberately excluded: a loose object there is not this
-/// repository's to pack, which is what `--local` means and what `--unpacked`
-/// assumes.
-fn loose_objects(repo: &gix::Repository) -> Vec<ObjectId> {
-    let root = repo.objects.store_ref().path();
-    let hex_len = repo.object_hash().len_in_hex();
-    let mut out = Vec::new();
-    let Ok(fanout) = std::fs::read_dir(root) else {
-        return out;
-    };
-    for dir in fanout.flatten() {
-        let prefix = dir.file_name().to_string_lossy().into_owned();
-        if prefix.len() != 2 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(dir.path()) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let rest = entry.file_name().to_string_lossy().into_owned();
-            if rest.len() + 2 != hex_len {
-                continue;
-            }
-            if let Ok(id) = ObjectId::from_hex(format!("{prefix}{rest}").as_bytes()) {
-                out.push(id);
-            }
-        }
-    }
-    out
 }
 
 /// Drop `--filter`ed objects from the set, except the ones the caller asked for
@@ -7453,8 +7664,15 @@ fn set_long(long: &str, value: Option<&str>, on: bool, st: &mut State) {
         // git's `--cruft-expiration` callback sets the `cruft` flag itself, so
         // the expiration alone is enough to reach every `--cruft` diagnostic,
         // and `--no-cruft-expiration` clears it again.
-        "cruft" | "cruft-expiration" => st.cruft = on,
-        "stdin-packs" => st.stdin_packs = on,
+        "cruft" => st.cruft = on,
+        "cruft-expiration" => {
+            st.cruft = on;
+            st.cruft_expiration = value.filter(|_| on).map(str::to_string);
+        }
+        "stdin-packs" => {
+            st.stdin_packs = on;
+            st.stdin_packs_follow = on && value == Some("follow");
+        }
         "unpacked" => st.unpacked = on,
         "incremental" => st.incremental = on,
         "local" => st.local = on,
@@ -7743,12 +7961,12 @@ fn preflight(st: &State, settings: Option<&crate::repo_settings::RepoSettings>) 
 
     // Last: `--stdout --name-hash-version=9 --cruft --revs` reports the cruft
     // conflict. A negative value selects git's default and is accepted.
-    if let Some(version) = st.name_hash_version {
-        if version >= 0 && !(1..=2).contains(&version) {
-            return Some(fatal(&format!(
-                "invalid --name-hash-version option: {version}"
-            )));
-        }
+    let version = st.settled_name_hash_version();
+    if !(1..=2).contains(&version) {
+        return Some(fatal(&format!("invalid --name-hash-version option: {version}")));
+    }
+    if version != 1 && st.writes_bitmap() {
+        eprintln!("warning: currently, --write-bitmap-index requires --name-hash-version=1");
     }
 
     None

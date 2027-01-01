@@ -761,6 +761,7 @@ mod mv;
 mod name_rev;
 mod notes;
 mod p4;
+mod pack_enumeration;
 pub(crate) mod pack_objects;
 mod pack_redundant;
 mod pack_refs;
